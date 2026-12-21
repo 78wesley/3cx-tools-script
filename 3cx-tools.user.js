@@ -1,0 +1,2047 @@
+// ==UserScript==
+// @name         3CX Tools
+// @namespace    https://github.com/78wesley/3cx-tools-script
+// @version      3.6.1
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships, outbound rules manager and tester, department holidays
+// @author       @78wesley
+// @license      MIT
+// @match        https://*/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+// 3CX Tools
+//  - Uses the XAPI (/xapi/v1) with a token from your existing admin console session.
+//  - Only activates on the 3CX V20 admin console (#/office/...).
+//  - Tip: replace "@match https://*/*" with your own PBX hostnames, e.g.
+//      @match https://pbx.example.com/*
+//      @match https://*.3cx.eu/*
+
+(function () {
+  'use strict';
+  if (window.top !== window.self) return; // never inside iframes
+
+  const VERSION = '3.6.1';
+  const API = '/xapi/v1';
+
+  // =====================================================================
+  // API
+  // =====================================================================
+
+  // Token cache: reuse the access token until shortly before it expires.
+  // Concurrent callers share one in-flight refresh.
+  let tokenCache = { value: null, expires: 0 };
+  let tokenPromise = null;
+
+  async function fetchToken() {
+    const r = await fetch('/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'client_id=Webclient&grant_type=refresh_token',
+      credentials: 'include',
+    });
+    if (!r.ok) throw new Error('Failed to get token (' + r.status + '). Are you logged in?');
+    const j = await r.json();
+    const ttl = Number(j.expires_in) || 60; // seconds
+    tokenCache = { value: j.access_token, expires: Date.now() + Math.max(ttl - 15, 5) * 1000 };
+    return tokenCache.value;
+  }
+
+  async function getToken() {
+    if (tokenCache.value && Date.now() < tokenCache.expires) return tokenCache.value;
+    if (!tokenPromise) tokenPromise = fetchToken().finally(() => { tokenPromise = null; });
+    return tokenPromise;
+  }
+
+  async function api(path, opts = {}, retried = false) {
+    const token = await getToken();
+    const r = await fetch(API + path, {
+      ...opts,
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json; charset=utf-8', ...(opts.headers || {}) },
+    });
+    if (r.status === 401 && !retried) { // token rejected: refresh once and retry
+      tokenCache = { value: null, expires: 0 };
+      return api(path, opts, true);
+    }
+    const text = await r.text();
+    if (!r.ok) throw new Error(`${opts.method || 'GET'} ${path} -> ${r.status}: ${text}`);
+    if (!text) return null;
+    try { return JSON.parse(text); } catch { return text; }
+  }
+
+  // XAPI allows max $top=100 -> page with $skip
+  async function getAll(path, pageSize = 100) {
+    const sep = path.includes('?') ? '&' : '?';
+    const all = [];
+    for (let skip = 0; ; skip += pageSize) {
+      const j = await api(`${path}${sep}$top=${pageSize}&$skip=${skip}`);
+      const page = (j && j.value) || [];
+      all.push(...page);
+      if (page.length < pageSize) break;
+    }
+    return all;
+  }
+
+  // Try queries in order; fall through on 400/404/501 (unknown field on this 3CX version).
+  // The query that worked is remembered, so a rejected one is not sent again until the page is reloaded.
+  const workingQuery = new Map();
+  async function firstWorking(paths) {
+    let last;
+    for (let i = workingQuery.get(paths[0]) || 0; i < paths.length; i++) {
+      try {
+        const data = await getAll(paths[i]);
+        workingQuery.set(paths[0], i);
+        return data;
+      } catch (e) { last = e; if (!/-> (400|404|501)/.test(e.message)) throw e; }
+    }
+    throw last;
+  }
+
+  // Remove OData annotations (@odata.*) recursively
+  function stripOdata(o) {
+    if (Array.isArray(o)) return o.map(stripOdata);
+    if (o && typeof o === 'object') {
+      const r = {};
+      for (const [k, v] of Object.entries(o)) if (!k.includes('@odata')) r[k] = stripOdata(v);
+      return r;
+    }
+    return o;
+  }
+
+  // Internal departments 3CX creates for favorites: filtered out by the server, never useful here
+  const NO_FAVORITES = "not startsWith(Name,'___FAVORITES___')";
+  const isHiddenDept = (name) => String(name || '').startsWith('___FAVORITES___');
+
+  let deptCache = null;
+  async function getDepartments() {
+    if (deptCache) return deptCache;
+    const data = await getAll(`/Groups?$select=Id,Name&$filter=${NO_FAVORITES}&$orderby=Name`);
+    deptCache = data.map((g) => ({ id: g.Id, name: g.Name || '#' + g.Id })).sort((a, b) => cmp(a.name, b.name));
+    return deptCache;
+  }
+
+  // =====================================================================
+  // Helpers
+  // =====================================================================
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const pad = (n) => String(n).padStart(2, '0');
+  const cmp = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+  const refs = (root) => (name) => root.querySelector(`[data-r="${name}"]`);
+
+  function download(filename, text) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+
+  // =====================================================================
+  // Styles
+  // =====================================================================
+  // Icons: Feather (MIT)
+  const ICONS = {
+    pencil: '<path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>',
+    users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    out: '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
+    check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+    calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+  };
+  const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
+
+  const css = `
+    #tx-btn{position:fixed;bottom:14px;right:14px;z-index:99998;width:42px;height:42px;padding:0;border:0;border-radius:50%;
+      background:transparent;color:#0596d4;opacity:.3;cursor:pointer;display:flex;align-items:center;justify-content:center;
+      transition:opacity .15s,background .15s,box-shadow .15s}
+    #tx-btn:hover,#tx-btn:focus-visible{opacity:1;background:rgba(5,150,212,.14);box-shadow:0 2px 10px rgba(0,0,0,.18);outline:none}
+
+    #tx-overlay{
+      --tx-accent:#0596d4; --tx-accent-fg:#fff;
+      --tx-bg:#fff; --tx-bg-alt:#fafafa; --tx-fg:#222; --tx-muted:#666; --tx-faint:#888;
+      --tx-border:#e5e5e5; --tx-border-row:#f0f0f0; --tx-input-bg:#fff; --tx-input-border:#ccc;
+      --tx-btn-bg:#f7f7f7; --tx-btn-hover:#eee; --tx-hover:#f3f9fd;
+      --tx-add:#e9f7ee; --tx-del:#fdecec; --tx-on:#e3f1fb;
+      --tx-member-bg:#e3f1fb; --tx-member-fg:#0577a8; --tx-new-bg:#c9ecd5; --tx-new-fg:#1d7a3d; --tx-rem-bg:#f6caca; --tx-rem-fg:#a32020;
+      --tx-warn:#9a6700; --tx-danger:#c62828;
+      --tx-shadow:0 10px 40px rgba(0,0,0,.35); --tx-backdrop:rgba(0,0,0,.45);
+      color-scheme:light;
+    }
+    #tx-overlay[data-theme="dark"]{
+      --tx-accent:#1a9fdb; --tx-accent-fg:#fff;
+      --tx-bg:#1e2227; --tx-bg-alt:#252a30; --tx-fg:#e4e6e9; --tx-muted:#a3a9b1; --tx-faint:#7d848d;
+      --tx-border:#353b43; --tx-border-row:#2b3036; --tx-input-bg:#15181c; --tx-input-border:#414852;
+      --tx-btn-bg:#2c323a; --tx-btn-hover:#363d46; --tx-hover:#263240;
+      --tx-add:#1d3326; --tx-del:#3a2224; --tx-on:#1b2f3d;
+      --tx-member-bg:#173547; --tx-member-fg:#6cc4f0; --tx-new-bg:#1f4a2e; --tx-new-fg:#7fdc9c; --tx-rem-bg:#552a2c; --tx-rem-fg:#ff9a9a;
+      --tx-warn:#e3b341; --tx-danger:#ff7b72;
+      --tx-shadow:0 10px 40px rgba(0,0,0,.7); --tx-backdrop:rgba(0,0,0,.6);
+      color-scheme:dark;
+    }
+    #tx-overlay{position:fixed;inset:0;background:var(--tx-backdrop);z-index:99999;display:none;align-items:center;justify-content:center;font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--tx-fg)}
+    #tx-overlay *{box-sizing:border-box}
+    #tx-modal{background:var(--tx-bg);color:var(--tx-fg);width:min(1200px,94vw);height:min(760px,88vh);border-radius:10px;box-shadow:var(--tx-shadow);display:flex;flex-direction:column;overflow:hidden}
+    #tx-modal header{display:flex;align-items:center;gap:10px;padding:12px 18px;background:var(--tx-accent);color:var(--tx-accent-fg);flex:none}
+    #tx-modal header h2{margin:0;font-size:16px;font-weight:600;flex:1;color:inherit}
+    #tx-modal header button{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);color:#fff;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px}
+    #tx-modal header button:hover{background:rgba(255,255,255,.3)}
+    #tx-modal header #tx-close{background:none;border:0;font-size:22px;line-height:1;padding:0 4px}
+    #tx-body{flex:1;display:flex;flex-direction:column;min-height:0}
+
+    /* Home */
+    #tx-modal.home{width:min(400px,94vw);height:auto;max-height:88vh}
+    .tx-home{padding:8px;overflow:auto}
+    #tx-overlay .tx-item{display:flex;width:100%;gap:14px;align-items:center;text-align:left;padding:12px;border:0;border-radius:6px;background:none;color:var(--tx-fg);cursor:pointer;font:14px system-ui,sans-serif;margin:0}
+    #tx-overlay .tx-item:hover,#tx-overlay .tx-item:focus-visible{background:var(--tx-hover);outline:none}
+    .tx-item svg{color:var(--tx-accent);flex:none}
+
+    /* Tool layout */
+    .tx-top{display:flex;gap:12px;padding:12px 18px;border-bottom:1px solid var(--tx-border);flex-wrap:wrap;align-items:flex-end;flex:none}
+    .tx-top label,.tx-panel label{display:flex;flex-direction:column;gap:4px;font-weight:600;font-size:12px;color:var(--tx-muted)}
+    #tx-overlay select,#tx-overlay input[type=text],#tx-overlay input:not([type]),#tx-overlay input[type=number],#tx-overlay textarea{padding:7px 8px;border:1px solid var(--tx-input-border);border-radius:5px;font:13px system-ui,sans-serif;background:var(--tx-input-bg);color:var(--tx-fg);height:auto}
+    #tx-overlay select,#tx-overlay input:not([type]),#tx-overlay input[type=number]{height:34px;margin:0}
+    #tx-overlay input::placeholder,#tx-overlay textarea::placeholder{color:var(--tx-faint)}
+    #tx-overlay select:focus,#tx-overlay input:focus,#tx-overlay textarea:focus{outline:2px solid var(--tx-accent);outline-offset:-1px}
+    #tx-overlay select:disabled{opacity:.5}
+    .tx-wide{min-width:300px}
+    .tx-tools{display:flex;gap:8px;padding:8px 18px;border-bottom:1px solid var(--tx-border);align-items:center;flex-wrap:wrap;flex:none}
+    #tx-overlay .tx-top button.tx-b{height:34px}
+    #tx-overlay button.tx-b,.tx-tools button,.tx-foot button,.tx-panel button{padding:6px 12px;border:1px solid var(--tx-input-border);background:var(--tx-btn-bg);color:var(--tx-fg);border-radius:5px;cursor:pointer;font:13px system-ui,sans-serif}
+    .tx-tools button:hover,.tx-foot button:hover,.tx-panel button:hover{background:var(--tx-btn-hover)}
+    #tx-overlay button:disabled{opacity:.5;cursor:default}
+    #tx-overlay .tx-primary{background:var(--tx-accent);color:var(--tx-accent-fg);border-color:var(--tx-accent);font-weight:600}
+    #tx-overlay .tx-primary:hover{filter:brightness(1.08);background:var(--tx-accent)}
+    #tx-overlay .tx-danger{color:var(--tx-danger)}
+    #tx-overlay .sp{flex:1}
+    #tx-overlay .tx-sep{width:1px;height:20px;background:var(--tx-border)}
+    .tx-view{display:flex;flex-direction:column;flex:1;min-height:0}
+    .tx-muted{color:var(--tx-muted)}
+    .tx-scroll{flex:1;overflow:auto;min-height:0;background:var(--tx-bg)}
+    .tx-foot{display:flex;gap:10px;align-items:center;padding:10px 18px;border-top:1px solid var(--tx-border);background:var(--tx-bg-alt);flex:none}
+    .tx-status{color:var(--tx-muted);white-space:pre-wrap;max-height:90px;overflow:auto;overflow-wrap:anywhere}
+    .tx-note{padding:8px 18px;border-bottom:1px solid var(--tx-border);color:var(--tx-warn);flex:none}
+
+    /* Panel (forms above the list) */
+    .tx-panel{padding:12px 18px;border-bottom:1px solid var(--tx-border);background:var(--tx-bg-alt);flex:none;max-height:65%;overflow:auto}
+    .tx-panel-h{font-weight:600;margin-bottom:8px}
+    .tx-prow{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px}
+    .tx-panel label.tx-inline{flex-direction:row;align-items:center;gap:6px;font-weight:400;color:var(--tx-fg)}
+    .tx-chips{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px}
+    .tx-chips label{flex-direction:row!important;align-items:center;gap:6px;font-weight:400!important;color:var(--tx-fg)!important}
+    .tx-panel textarea{width:100%;font-family:ui-monospace,Consolas,monospace!important;font-size:12px!important}
+    .tx-report{white-space:pre-wrap;font:12px ui-monospace,Consolas,monospace;margin:0;color:var(--tx-fg)}
+    .tx-report .w{color:var(--tx-warn)}
+
+    /* List grid (CSS grid instead of <table>: the console's own table styles break table layout) */
+    .tx-list .tx-r{display:grid!important;grid-template-columns:var(--cols)!important;align-items:center;border-bottom:1px solid var(--tx-border-row);margin:0;float:none;color:var(--tx-fg)}
+    .tx-list .tx-r > div{display:block!important;padding:6px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;float:none;width:auto}
+    .tx-list .tx-r > div.tx-wrap{white-space:normal}
+    .tx-list .tx-h{position:sticky;top:0;z-index:2;background:var(--tx-bg-alt);border-bottom:1px solid var(--tx-border);font-size:12px;font-weight:600;color:var(--tx-muted)}
+    .tx-list [data-sort]{cursor:pointer;user-select:none}
+    .tx-list .tx-row{cursor:pointer;user-select:none}
+    .tx-list .tx-row:hover{background:var(--tx-hover)}
+    .tx-list .tx-row.add{background:var(--tx-add)}
+    .tx-list .tx-row.del{background:var(--tx-del)}
+    .tx-list .tx-row.sel{background:var(--tx-on)}
+    .tx-faint{color:var(--tx-faint)}
+    #tx-overlay input[type=checkbox]{margin:0;width:16px;height:16px;position:static;opacity:1;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--tx-accent);vertical-align:middle}
+    .tx-list .tx-row input[type=checkbox]{pointer-events:none}
+    .tx-empty{padding:20px;color:var(--tx-faint)}
+    .tx-badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--tx-member-bg);color:var(--tx-member-fg)}
+    .tx-badge.new{background:var(--tx-new-bg);color:var(--tx-new-fg)}
+    .tx-badge.rem{background:var(--tx-rem-bg);color:var(--tx-rem-fg)}
+    .tx-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--tx-faint);opacity:.5;margin-right:7px;vertical-align:middle}
+    .tx-dot.on{background:#2ea043;opacity:1}
+    .tx-badge.off{background:var(--tx-btn-hover);color:var(--tx-muted)}
+    .tx-tag{display:inline-block;padding:1px 7px;margin:1px 4px 1px 0;border-radius:4px;background:var(--tx-btn-hover);font-size:12px}
+    #tx-overlay .tx-iconbtn{background:none;border:0;padding:4px;color:var(--tx-muted);cursor:pointer;display:block;border-radius:4px}
+    #tx-overlay .tx-iconbtn:hover{color:var(--tx-accent);background:var(--tx-btn-hover)}
+
+    /* Outbound rules */
+    .tx-moved{color:var(--tx-accent);font-weight:700}
+    .tx-list .tx-row.dropb{box-shadow:inset 0 2px 0 var(--tx-accent)}
+    .tx-list .tx-row.dropa{box-shadow:inset 0 -2px 0 var(--tx-accent)}
+    .tx-edit{padding:18px}
+    #tx-overlay h3{margin:20px 0 8px;font-size:13px;font-weight:600;color:var(--tx-fg)}
+    .tx-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+    .tx-form label{display:flex;flex-direction:column;gap:4px;font-weight:600;font-size:12px;color:var(--tx-muted)}
+    .tx-routes{display:grid;grid-template-columns:20px minmax(180px,2fr) 100px minmax(100px,1fr) minmax(130px,1.2fr);gap:8px;align-items:center;color:var(--tx-muted);font-size:12px}
+    .tx-routes > *{min-width:0}
+    .tx-mecols{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:8px 32px;align-items:start}
+    .tx-me{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px 12px;align-items:center}
+
+    /* Tester */
+    .tx-res{padding:0 18px 22px}
+    .tx-res h3 span{font-weight:400}
+    .tx-hit{font-size:16px;font-weight:600;color:var(--tx-new-fg);margin-bottom:8px}
+    .tx-miss{font-size:15px;font-weight:600;color:var(--tx-danger);margin-bottom:8px}
+    .tx-now{margin:-2px 0 6px;color:var(--tx-muted)}
+    .tx-cid{margin-bottom:14px}
+    .tx-cid code{font:600 13px ui-monospace,Consolas,monospace;color:var(--tx-fg);background:none;padding:0}
+    .tx-ok{color:var(--tx-new-fg)}
+    .tx-no{color:var(--tx-danger)}
+    .tx-list .tx-r.tx-hitrow{background:var(--tx-add)}
+
+    /* Matrix (holidays) */
+    .tx-matrix{display:grid!important;grid-template-columns:var(--cols)!important;width:max-content;min-width:100%}
+    .tx-matrix > div{display:block!important;border-bottom:1px solid var(--tx-border-row);border-right:1px solid var(--tx-border-row);padding:6px 8px;background:var(--tx-bg);min-width:0}
+    .tx-matrix .mh{position:sticky;top:0;z-index:2;background:var(--tx-bg-alt);font-size:12px;font-weight:600;color:var(--tx-muted);border-bottom:1px solid var(--tx-border)}
+    .tx-matrix .mh label{display:flex;gap:6px;align-items:center;cursor:pointer;color:var(--tx-fg)}
+    .tx-matrix .mh span.n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .tx-matrix .mh small{display:block;font-weight:400;color:var(--tx-faint);margin-top:2px}
+    .tx-matrix .mh.tgt{background:var(--tx-on);box-shadow:inset 0 -3px 0 var(--tx-accent)}
+    .tx-matrix .corner{left:0;z-index:3}
+    .tx-matrix .ml{position:sticky;left:0;z-index:1;background:var(--tx-bg-alt);display:flex!important;gap:8px;align-items:center}
+    .tx-matrix .ml .t{flex:1;min-width:0}
+    .tx-matrix .ml .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+    .tx-matrix .ml .dt{color:var(--tx-faint);font-size:12px}
+    .tx-matrix .ml button{padding:1px 8px!important;font-weight:700}
+    .tx-matrix .mc{text-align:center;cursor:pointer;user-select:none;font-weight:700;color:var(--tx-accent)}
+    .tx-matrix .mc:hover{background:var(--tx-hover)}
+    .tx-matrix .mc.on{background:var(--tx-on)}
+    .tx-matrix .mc.add{background:var(--tx-add);color:var(--tx-new-fg)}
+    .tx-matrix .mc.del{background:var(--tx-del);color:var(--tx-rem-fg)}
+    .tx-matrix .mc.tgtcol{box-shadow:inset 2px 0 0 var(--tx-accent),inset -2px 0 0 var(--tx-accent)}
+  `;
+
+  // =====================================================================
+  // Theme (auto / light / dark, stored per PBX in localStorage)
+  // =====================================================================
+  const THEME_KEY = 'tx-theme';
+  const THEME_MODES = ['auto', 'light', 'dark'];
+  const THEME_LABEL = { auto: '◐ Auto', light: '☀ Light', dark: '☾ Dark' };
+  const lsGet = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
+  const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+
+  function pageIsDark() {
+    for (const el of [document.querySelector('app-root'), document.body, document.documentElement]) {
+      if (!el) continue;
+      const m = getComputedStyle(el).backgroundColor.match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/);
+      if (!m || (m[4] !== undefined && Number(m[4]) === 0)) continue;
+      const [r, g, b] = [m[1], m[2], m[3]].map(Number);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+    }
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  }
+
+  // =====================================================================
+  // Tool: Queue & ring group members
+  // =====================================================================
+  const MEMBER_TYPES = {
+    queue: {
+      label: 'Queue', plural: 'queues', entity: 'Queues', field: 'Agents', fields: 'Number,SkillGroup',
+      clean: (a) => ({ Number: a.Number, SkillGroup: a.SkillGroup || '1' }),
+      make: (n) => ({ Number: n, SkillGroup: '1' }),
+    },
+    ringgroup: {
+      label: 'Ring group', plural: 'ring groups', entity: 'RingGroups', field: 'Members', fields: 'Number',
+      clean: (m) => ({ Number: m.Number }),
+      make: (n) => ({ Number: n }),
+    },
+  };
+
+  // Each tool asks only for the fields it shows. Later queries are fallbacks for other 3CX versions.
+  const userQueries = (fields, extra, phones) => {
+    const base = 'Number,FirstName,LastName' + (fields ? ',' + fields : '');
+    const q = (select, expand) => `/Users?$select=${select}${expand ? `&$expand=${expand}` : ''}&$orderby=Number`;
+    const role = '$expand=Rights($select=RoleName)'; // needed to recognise the user's own department
+    const ph = phones ? ',Phones($select=Name,TemplateName,MacAddress)' : '';
+    return [
+      q(`${base},${extra},PrimaryGroupId`, `Groups($select=GroupId,Name;$filter=${NO_FAVORITES};${role})${ph}`),
+      q(`${base},${extra},PrimaryGroupId`, `Groups($select=GroupId,Name;${role})${ph}`),
+      q(`${base},${extra}`, `Groups($select=GroupId,Name;${role})${ph}`),
+      q(`${base},${extra}`, `Groups($select=GroupId,Name)${ph}`),
+      q(base, 'Groups($select=GroupId,Name)'),
+      q(base),
+    ];
+  };
+  const USERS_MEMBERS = userQueries('EmailAddress', 'IsRegistered', true);
+  const USERS_MEMBERSHIPS = userQueries('Id', 'QueueStatus', false);
+  const USERS_TESTER = userQueries('', 'OutboundCallerID', false);
+
+  // Groups also lists departments the user can only look into: for a system owner or admin that is
+  // every other department, with the role 'observers'. Those are not departments the user belongs to.
+  // If more than one real department is left, the main one (PrimaryGroupId) counts.
+  function mainDept(u, groups) {
+    const own = groups.filter((d) => d.role !== 'observers');
+    const main = own.find((d) => d.id === String(u.PrimaryGroupId));
+    return main ? [main] : own;
+  }
+
+  // Users with departments, phones, registration and queue status, as far as this 3CX build returns them
+  async function loadUserList(queries) {
+    const depts = await getDepartments().catch(() => []);
+    const data = await firstWorking(queries);
+    const users = data.map((u) => ({
+      id: u.Id,
+      Number: String(u.Number),
+      name: `${u.FirstName || ''} ${u.LastName || ''}`.trim(),
+      email: u.EmailAddress || '',
+      depts: mainDept(u, (u.Groups || []).map((g) => {
+        const id = g.GroupId ?? g.Id;
+        return { id: String(id), name: g.Name || depts.find((d) => d.id === id)?.name || '', role: g.Rights?.RoleName };
+      }).filter((d) => d.name && !isHiddenDept(d.name))),
+      phones: (u.Phones || []).map((p) => p.Name || p.TemplateName || p.MacAddress || 'Phone'),
+      reg: u.IsRegistered,
+      queueStatus: u.QueueStatus,
+      callerId: u.OutboundCallerID, // undefined = not returned by this 3CX version
+    }));
+    return {
+      users,
+      depts: depts.length ? depts.map((d) => ({ id: String(d.id), name: d.name }))
+        : [...new Map(users.flatMap((u) => u.depts).map((d) => [d.id, d])).values()].sort((a, b) => cmp(a.name, b.name)),
+      feats: {
+        depts: data.some((u) => Array.isArray(u.Groups)),
+        phones: data.some((u) => Array.isArray(u.Phones)),
+        reg: data.some((u) => typeof u.IsRegistered === 'boolean'),
+      },
+    };
+  }
+
+  const groupQueries = (entity, field, select) => [`${field}($select=${select})`, field]
+    .map((x) => `/${entity}?$select=Id,Name,Number&$expand=${x}&$orderby=Number`);
+
+  function mountMembers(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Type
+          <select data-r="type"><option value="queue">Queue</option><option value="ringgroup">Ring group</option></select>
+        </label>
+        <label><span data-r="grouplabel">Queue</span>
+          <select data-r="group" class="tx-wide"><option>Loading...</option></select>
+        </label>
+        <label>Search (number, name, e-mail)
+          <input data-r="search" placeholder="e.g. 1xx, john, support" style="min-width:220px">
+        </label>
+        <label>Department
+          <select data-r="dept"><option value="">All departments</option></select>
+        </label>
+        <label>Phone
+          <select data-r="phone"><option value="">Any</option><option value="yes">Has phone</option><option value="no">No phone</option></select>
+        </label>
+        <label>Registered
+          <select data-r="reg"><option value="">Any</option><option value="yes">Registered</option><option value="no">Not registered</option></select>
+        </label>
+        <label>Show
+          <select data-r="filter">
+            <option value="all">All users</option>
+            <option value="members">Selected only</option>
+            <option value="nonmembers">Not selected only</option>
+            <option value="changed">Changes only</option>
+          </select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck visible</button>
+        <button data-r="revert">Undo changes</button>
+        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
+        <span class="sp"></span>
+        <span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span>
+        <span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    const T = () => MEMBER_TYPES[$('type').value];
+
+    let users = [];
+    let groups = [];
+    let feats = {};
+    let original = new Set();
+    let selected = new Set();
+    let shownGroup = '';
+    let shownType = 'queue';
+    let sortKey = 'Number';
+    let shown = [];
+    let lastIdx = null;
+
+    const curGroup = () => groups.find((g) => String(g.Id) === $('group').value);
+    const diff = () => ({
+      add: [...selected].filter((n) => !original.has(n)),
+      del: [...original].filter((n) => !selected.has(n)),
+    });
+
+    async function loadUsers() {
+      status('Loading users...');
+      const res = await loadUserList(USERS_MEMBERS);
+      ({ users, feats } = res);
+      const deptOpts = res.depts;
+      $('dept').innerHTML = '<option value="">All departments</option>' +
+        deptOpts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+      for (const [k, el] of [['depts', 'dept'], ['phones', 'phone'], ['reg', 'reg']]) {
+        $(el).disabled = !feats[k];
+        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
+      }
+    }
+
+    async function loadGroups(keepId) {
+      const t = T();
+      $('grouplabel').textContent = t.label;
+      status(`Loading ${t.plural}...`);
+      const list = await firstWorking(groupQueries(t.entity, t.field, t.fields));
+      if (T() !== t) return; // type was switched again while loading
+      groups = list;
+      $('group').innerHTML = groups
+        .map((g) => `<option value="${g.Id}">${esc(g.Number)} – ${esc(g.Name)} (${(g[t.field] || []).length})</option>`)
+        .join('') || `<option value="">No ${t.plural} found</option>`;
+      if (keepId && groups.some((g) => String(g.Id) === String(keepId))) $('group').value = String(keepId);
+      setGroup();
+      status(`Loaded ${groups.length} ${groups.length === 1 ? t.label.toLowerCase() : t.plural}, ${users.length} user${users.length === 1 ? '' : 's'}.`);
+    }
+
+    function setGroup() {
+      const g = curGroup();
+      original = new Set((g?.[T().field] || []).map((m) => String(m.Number)));
+      selected = new Set(original);
+      lastIdx = null;
+      shownGroup = $('group').value;
+      shownType = $('type').value;
+      render();
+    }
+
+    async function loadAll(keepId) {
+      try {
+        await loadUsers();
+        await loadGroups(keepId);
+      } catch (e) {
+        status('Error: ' + e.message);
+      }
+    }
+
+    function visibleUsers() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+      const f = $('filter').value;
+      const dept = $('dept').value;
+      const phone = $('phone').value;
+      const reg = $('reg').value;
+      return users
+        .filter((u) => {
+          if (q) {
+            if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
+            else {
+              const hay = `${u.Number} ${u.name} ${u.email} ${u.depts.map((d) => d.name).join(' ')}`.toLowerCase();
+              if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+            }
+          }
+          if (dept && !u.depts.some((d) => d.id === dept)) return false;
+          if (phone === 'yes' && !u.phones.length) return false;
+          if (phone === 'no' && u.phones.length) return false;
+          if (reg === 'yes' && u.reg !== true) return false;
+          if (reg === 'no' && u.reg !== false) return false;
+          const s = selected.has(u.Number), o = original.has(u.Number);
+          if (f === 'members' && !s) return false;
+          if (f === 'nonmembers' && s) return false;
+          if (f === 'changed' && s === o) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          if (sortKey === 'Name') return cmp(a.name, b.name);
+          if (sortKey === 'Dept') return cmp(a.depts[0]?.name || '~', b.depts[0]?.name || '~');
+          return cmp(a.Number, b.Number);
+        });
+    }
+
+    function render() {
+      shown = visibleUsers();
+      const arrow = (k) => (sortKey === k ? ' ▲' : '');
+      const rows = shown.map((u) => {
+        const s = selected.has(u.Number), o = original.has(u.Number);
+        const cls = s && !o ? 'add' : !s && o ? 'del' : '';
+        const badge = s && !o ? '<span class="tx-badge new">+ add</span>'
+          : !s && o ? '<span class="tx-badge rem">− remove</span>'
+          : o ? '<span class="tx-badge">member</span>' : '';
+        const dot = feats.reg ? `<span class="tx-dot ${u.reg ? 'on' : ''}" title="${u.reg ? 'Registered' : 'Not registered'}"></span>` : '';
+        const deptTxt = u.depts.map((d) => d.name).join(', ');
+        const phoneTxt = feats.phones ? (u.phones.join(', ') || '—') : '';
+        return `<div class="tx-r tx-row ${cls}" data-n="${esc(u.Number)}">
+          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div>${dot}<b>${esc(u.Number)}</b></div>
+          <div title="${esc(u.name)}">${esc(u.name)}</div>
+          <div title="${esc(deptTxt)}">${esc(deptTxt)}</div>
+          <div class="tx-faint" title="${esc(phoneTxt)}">${esc(phoneTxt)}</div>
+          <div class="tx-faint" title="${esc(u.email)}">${esc(u.email)}</div>
+          <div>${badge}</div>
+        </div>`;
+      }).join('');
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 100px minmax(150px,1.2fr) minmax(130px,1fr) minmax(110px,.9fr) minmax(160px,1.2fr) 110px');
+      list.innerHTML = `
+        <div class="tx-r tx-h">
+          <div></div>
+          <div data-sort="Number">Number${arrow('Number')}</div>
+          <div data-sort="Name">Name${arrow('Name')}</div>
+          <div data-sort="Dept">Department${arrow('Dept')}</div>
+          <div>Phone</div>
+          <div>E-mail</div>
+          <div>Status</div>
+        </div>
+        ${rows || '<div class="tx-empty">No users match the filters.</div>'}`;
+      const { add, del } = diff();
+      $('counts').textContent = `${shown.length} visible · ${selected.size} selected · +${add.length} / −${del.length}`;
+      $('save').disabled = !(add.length || del.length);
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const th = e.target.closest('[data-sort]');
+      if (th) { sortKey = th.dataset.sort; return render(); }
+      const row = e.target.closest('.tx-row');
+      if (!row) return;
+      const n = row.dataset.n;
+      const idx = shown.findIndex((u) => u.Number === n);
+      const turnOn = !selected.has(n);
+      if (e.shiftKey && lastIdx !== null && lastIdx < shown.length) {
+        const [a, b] = [Math.min(lastIdx, idx), Math.max(lastIdx, idx)];
+        for (let i = a; i <= b; i++) turnOn ? selected.add(shown[i].Number) : selected.delete(shown[i].Number);
+      } else {
+        turnOn ? selected.add(n) : selected.delete(n);
+      }
+      lastIdx = idx;
+      render();
+    });
+
+    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.Number)); render(); };
+    $('selnone').onclick = () => { shown.forEach((u) => selected.delete(u.Number)); render(); };
+    $('revert').onclick = () => { selected = new Set(original); render(); };
+    for (const r of ['search']) $(r).oninput = () => { lastIdx = null; render(); };
+    for (const r of ['filter', 'dept', 'phone', 'reg']) $(r).onchange = () => { lastIdx = null; render(); };
+    // On cancel the dropdown goes back, so Save can never apply these changes to another group
+    const discardOk = () => {
+      const { add, del } = diff();
+      return !(add.length || del.length) || confirm('Unsaved changes will be lost. Continue?');
+    };
+    $('group').onchange = () => {
+      if (!discardOk()) { $('group').value = shownGroup; return; }
+      setGroup();
+    };
+    $('type').onchange = () => {
+      if (!discardOk()) { $('type').value = shownType; return; }
+      groups = []; // nothing can be saved until the new list is in
+      setGroup();
+      loadGroups().catch((e) => status('Error: ' + e.message));
+    };
+    $('reload').onclick = () => { if (discardOk()) loadAll($('group').value); };
+
+    $('save').onclick = async () => {
+      const t = T();
+      const g = curGroup();
+      const { add, del } = diff();
+      if (!g || !(add.length || del.length)) return;
+      const msg = `${t.label} ${g.Number} – ${g.Name}\n\n` +
+        (add.length ? `Add (${add.length}): ${add.join(', ')}\n` : '') +
+        (del.length ? `Remove (${del.length}): ${del.join(', ')}\n` : '') + '\nSave?';
+      if (!confirm(msg)) return;
+
+      // Existing members keep their settings; new ones get defaults
+      const delSet = new Set(del);
+      const newList = (g[t.field] || [])
+        .filter((m) => !delSet.has(String(m.Number)))
+        .map(t.clean)
+        .concat(add.map(t.make));
+
+      status('Saving...');
+      $('save').disabled = true;
+      try {
+        await api(`/${t.entity}(${g.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: g.Id, [t.field]: newList }) });
+        await loadGroups(g.Id);
+        status(`Saved: +${add.length} / −${del.length}`);
+      } catch (e) {
+        status('Error: ' + e.message);
+        render();
+      }
+    };
+
+    loadAll();
+    return { isDirty: () => { const { add, del } = diff(); return !!(add.length || del.length); } };
+  }
+
+  // =====================================================================
+  // Outbound rules: shared helpers
+  // =====================================================================
+  const ROUTE_SLOTS = 5;
+  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const routeSet = (x) => !!x && Number(x.TrunkId) > 0; // 3CX uses TrunkId -1 for an unconfigured route
+  const byPrio = (a, b) => (Number(a.Priority) || 0) - (Number(b.Priority) || 0);
+
+  // "100-199, 205" <-> [{From,To}] (extensions) or plain string (number length)
+  const rangesToText = (v) => {
+    if (v == null) return '';
+    if (!Array.isArray(v)) return String(v);
+    return v.map((x) => (x && typeof x === 'object'
+      ? (!x.To || x.From === x.To ? x.From : `${x.From}-${x.To}`) : x)).filter((x) => x != null && x !== '').join(', ');
+  };
+  const parseRanges = (text) => String(text).split(/[,;\s]+/).filter(Boolean).map((t) => {
+    const [a, b] = t.split('-');
+    return [a, b || a];
+  });
+  const rangesValid = (text) => String(text).split(/[,;\s]+/).filter(Boolean).every((t) => /^\d+(-\d+)?$/.test(t));
+  // Returns the original value when the text was not changed, so untouched fields are never rewritten
+  const textToDnRanges = (text, old) => (rangesToText(old) === text.trim() ? old
+    : parseRanges(text).map(([From, To]) => ({ From, To })));
+  const textToLength = (text, old) => {
+    if (rangesToText(old) === text.trim()) return old;
+    return Array.isArray(old) ? text.split(/[,;\s]+/).filter(Boolean) : text.trim();
+  };
+
+  // First query: the same request the 3CX console sends for the trunk list of an outbound rule
+  // (no messaging-only trunks such as WhatsApp and Facebook). Second: fallback for other 3CX versions.
+  const TRUNK_QUERIES = [
+    '/Trunks?$filter=(' + ['Provider', 'Analog', 'BridgeMaster', 'BridgeSlave', 'BridgeSlaveOverTunnel']
+      .map((t) => `Gateway/Type eq '${t}'`).join(' or ') +
+      ") and not (Messaging/Provider eq 'facebook' or Messaging/Provider eq 'whatsapp' or Tags/any(t: t eq 'WM'))" +
+      '&$select=Id,Gateway($select=Name),Groups&$expand=Groups($select=GroupId,Name)',
+    '/Trunks?$select=Id,Number,Gateway',
+  ];
+
+  // The tester looks up trunks that rules already use, so it needs all of them, with their caller ID settings
+  const TRUNKS_TESTER = ['Id,ExternalNumber,OutboundCallerID,OutCIDFormatting,Gateway($select=Name)',
+    'Id,Number,ExternalNumber,OutboundCallerID,OutCIDFormatting,Gateway'].map((x) => '/Trunks?$select=' + x);
+
+  async function loadOutbound(trunkQueries = TRUNK_QUERIES) {
+    const depts = await getDepartments().catch(() => []);
+    // EmergencyRule is not shown, but duplicate and export have to keep it
+    const data = await getAll('/OutboundRules?$select=Id,Name,Prefix,Priority,NumberLengthRanges,DNRanges,GroupIds,GroupNames,Routes,EmergencyRule&$orderby=Priority');
+    const rules = data.map(stripOdata).sort(byPrio);
+    let trunks = [];
+    let loaded = true;
+    try {
+      trunks = (await firstWorking(trunkQueries)).map((t) => ({
+        id: t.Id, name: t.Gateway?.Name || t.Number || '#' + t.Id,
+        mainNumber: t.ExternalNumber, callerId: t.OutboundCallerID, reformats: !!t.OutCIDFormatting?.length,
+      }));
+    } catch { loaded = false; }
+    // Trunks that only appear in existing rules: keep their name, but do not offer them for other rules.
+    // If the trunk list could not be loaded, they are all there is to choose from.
+    rules.forEach((r) => (r.Routes || []).forEach((x) => {
+      if (routeSet(x) && x.TrunkName && !trunks.some((t) => t.id === x.TrunkId)) trunks.push({ id: x.TrunkId, name: x.TrunkName, ruleOnly: loaded });
+    }));
+    trunks.sort((a, b) => cmp(a.name, b.name));
+    return { depts, rules, trunks };
+  }
+
+  const trunkName = (x, trunks) => x.TrunkName || trunks.find((t) => t.id === x.TrunkId)?.name || '#' + x.TrunkId;
+  const ruleDepts = (r, depts) => {
+    const ids = r.GroupIds || [];
+    // An id that is not in the department list is a hidden department; '#id' only if the list could not be loaded
+    const names = ids.map((id, i) => depts.find((d) => d.id === id)?.name || r.GroupNames?.[i] || (depts.length ? '' : '#' + id))
+      .filter((n) => n && !isHiddenDept(n));
+    return ids.length && !names.length ? ['hidden department'] : names;
+  };
+  const routeText = (x, trunks) => {
+    const extra = [Number(x.StripDigits) ? `strip ${x.StripDigits}` : '', x.Prepend ? `prepend ${x.Prepend}` : '',
+      x.Append ? `append ${x.Append}` : '', x.CallerID ? `CID ${x.CallerID}` : ''].filter(Boolean).join(', ');
+    return trunkName(x, trunks) + (extra ? ` (${extra})` : '');
+  };
+  const emptyRoute = () => ({ TrunkId: -1, TrunkName: '', StripDigits: 0, Prepend: '', CallerID: '' });
+  function setRouteTrunk(route, id, trunks) {
+    route.TrunkId = id;
+    if (id > 0) route.TrunkName = trunks.find((t) => t.id === id)?.name || route.TrunkName;
+    else if ('TrunkName' in route) route.TrunkName = '';
+  }
+
+  // =====================================================================
+  // Tool: Outbound rules manager
+  // =====================================================================
+  function mountOutbound(root, ctx) {
+    root.innerHTML = `
+      <div class="tx-view" data-r="listview">
+        <div class="tx-tools">
+          <input data-r="search" placeholder="Search name, prefix, trunk, department" style="width:270px">
+          <button data-r="new">New</button>
+          <button data-r="multi">Edit</button>
+          <button data-r="dup">Duplicate</button>
+          <button data-r="del" class="tx-danger">Delete</button>
+          <span class="tx-sep"></span>
+          <button data-r="up" title="Move selected up">↑</button>
+          <button data-r="down" title="Move selected down">↓</button>
+          <span class="tx-sep"></span>
+          <button data-r="export">Export</button>
+          <button data-r="import">Import</button>
+          <button data-r="test">Test</button>
+          <span class="sp"></span>
+          <span data-r="counts" class="tx-muted"></span>
+        </div>
+        <div class="tx-panel" data-r="panel" style="display:none"></div>
+        <div class="tx-scroll tx-list" data-r="list"></div>
+        <div class="tx-foot">
+          <span data-r="status" class="tx-status"></span>
+          <span class="sp"></span>
+          <button data-r="resetorder" style="display:none">Reset order</button>
+          <button data-r="saveorder" class="tx-primary" style="display:none">Save order</button>
+          <button data-r="reload">Reload</button>
+        </div>
+      </div>
+      <div class="tx-view" data-r="editview" style="display:none"></div>`;
+
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let rules = [], depts = [], trunks = [];
+    let order = [];            // rule ids in displayed order
+    let savedOrder = [];       // rule ids in the order stored in 3CX
+    let selected = new Set();
+    let shown = [];
+    let lastIdx = null;
+    let busy = false;
+    let editing = false;
+    let editDirty = false;
+    let dragId = null;
+
+    const byId = (id) => rules.find((r) => r.Id === id);
+    const selRules = () => order.filter((id) => selected.has(id)).map(byId);
+    const orderDirty = () => order.join() !== savedOrder.join();
+    const nameList = (l) => l.map((r) => r.Name).join('\n');
+
+    async function load(message) {
+      try {
+        status('Loading outbound rules...');
+        ({ rules, depts, trunks } = await loadOutbound());
+        savedOrder = rules.map((r) => r.Id);
+        order = [...savedOrder];
+        selected = new Set([...selected].filter((id) => byId(id)));
+        lastIdx = null;
+        render();
+        status(message || `${plural(rules.length, 'rule')}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
+        return true;
+      } catch (e) {
+        status('Error: ' + e.message);
+        return false;
+      }
+    }
+
+    // Run a write for each item, collect errors, reload and report
+    async function runAll(items, verb, fn) {
+      busy = true;
+      render();
+      const errors = [];
+      for (let i = 0; i < items.length; i++) {
+        status(`${verb} ${i + 1}/${items.length}: ${items[i].Name}`);
+        try { await fn(items[i], i); } catch (e) { errors.push(`${items[i].Name}: ${e.message}`); }
+      }
+      busy = false;
+      const done = `${verb}: ${items.length - errors.length} of ${items.length} done.`;
+      await load(errors.length ? `${done} Errors:\n${errors.join('\n')}` : done);
+    }
+
+    // Writes reload the list, which would silently drop an unsaved order
+    const orderOk = () => {
+      if (!orderDirty()) return true;
+      alert('Save or reset the changed order first.');
+      return false;
+    };
+
+    // --- List ---
+    function render() {
+      const q = $('search').value.trim().toLowerCase();
+      shown = order.map(byId).filter((r) => {
+        if (!q) return true;
+        const hay = [r.Name, r.Prefix, rangesToText(r.DNRanges), ruleDepts(r, depts).join(' '),
+          (r.Routes || []).filter(routeSet).map((x) => routeText(x, trunks)).join(' ')].join(' ').toLowerCase();
+        return q.split(/\s+/).every((w) => hay.includes(w));
+      });
+      const canMove = !q && !busy;
+      const rows = shown.map((r) => {
+        const s = selected.has(r.Id);
+        const pos = order.indexOf(r.Id);
+        const was = savedOrder.indexOf(r.Id);
+        const d = ruleDepts(r, depts).join(', ');
+        const routes = (r.Routes || []).map((x, i) => (routeSet(x) ? `${i + 1}. ${esc(routeText(x, trunks))}` : '')).filter(Boolean);
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-id="${r.Id}" ${canMove ? 'draggable="true"' : ''}>
+          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div class="${pos !== was ? 'tx-moved' : 'tx-faint'}" title="${pos !== was ? `Was ${was + 1}` : ''}">${pos + 1}</div>
+          <div title="${esc(r.Name)}"><b>${esc(r.Name)}</b></div>
+          <div title="${esc(r.Prefix)}">${esc(r.Prefix)}</div>
+          <div>${esc(rangesToText(r.NumberLengthRanges))}</div>
+          <div title="${esc(rangesToText(r.DNRanges))}">${esc(rangesToText(r.DNRanges))}</div>
+          <div class="tx-wrap">${esc(d)}</div>
+          <div class="tx-wrap">${routes.join('<br>') || '<span class="tx-faint">No trunk</span>'}</div>
+          <div><button class="tx-iconbtn" data-edit="${r.Id}" title="Edit rule" aria-label="Edit rule">${icon('pencil', 15)}</button></div>
+        </div>`;
+      }).join('');
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 42px minmax(150px,1.3fr) 100px 70px minmax(90px,.7fr) minmax(110px,.9fr) minmax(210px,1.7fr) 48px');
+      list.innerHTML = `
+        <div class="tx-r tx-h"><div></div><div>#</div><div>Name</div><div>Prefix</div><div>Length</div>
+          <div>Extensions</div><div>Departments</div><div>Routes</div><div></div></div>
+        ${rows || '<div class="tx-empty">No outbound rules found.</div>'}`;
+      const n = selected.size;
+      $('counts').textContent = `${shown.length} visible · ${n} selected`;
+      $('multi').textContent = n > 1 ? `Edit ${n} rules` : 'Edit';
+      $('export').textContent = n ? 'Export selected' : 'Export all';
+      for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n || busy;
+      for (const r of ['up', 'down']) $(r).disabled = !n || !canMove;
+      for (const r of ['new', 'import', 'reload', 'export']) $(r).disabled = busy;
+      for (const r of ['resetorder', 'saveorder']) { $(r).style.display = orderDirty() ? '' : 'none'; $(r).disabled = busy; }
+    }
+
+    // --- Order ---
+    function shift(dir) {
+      const o = order;
+      const swap = (i, j) => { [o[i], o[j]] = [o[j], o[i]]; };
+      if (dir < 0) { for (let i = 1; i < o.length; i++) if (selected.has(o[i]) && !selected.has(o[i - 1])) swap(i, i - 1); }
+      else for (let i = o.length - 2; i >= 0; i--) if (selected.has(o[i]) && !selected.has(o[i + 1])) swap(i, i + 1);
+      lastIdx = null;
+      render();
+    }
+    $('up').onclick = () => shift(-1);
+    $('down').onclick = () => shift(1);
+    $('resetorder').onclick = () => { order = [...savedOrder]; render(); };
+    $('saveorder').onclick = async () => {
+      const want = [...order];
+      // Reuse the existing priority numbers; renumber 1..n if they are missing or not unique
+      let prios = rules.map((r) => Number(r.Priority)).sort((a, b) => a - b);
+      if (prios.some((p, i) => !Number.isFinite(p) || p === prios[i - 1])) prios = want.map((_, i) => i + 1);
+      const changed = want.map((id, i) => ({ r: byId(id), p: prios[i] })).filter((c) => Number(c.r.Priority) !== c.p);
+      if (!confirm(`Save the new order? This changes the priority of ${plural(changed.length, 'rule')}.`)) return;
+      busy = true;
+      render();
+      let error = '';
+      for (let i = 0; i < changed.length; i++) {
+        const { r, p } = changed[i];
+        status(`Saving order ${i + 1}/${changed.length}: ${r.Name}`);
+        try { await api(`/OutboundRules(${r.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: r.Id, Priority: p }) }); }
+        catch (e) { error = `${r.Name}: ${e.message}`; break; }
+      }
+      busy = false;
+      if (!(await load())) return;
+      // Check against what 3CX actually stored
+      if (error) status(`Saving the order stopped at an error. The list shows the order now in 3CX.\n${error}`);
+      else if (want.join() !== savedOrder.join()) status('3CX did not keep the new order. The list shows the order now in 3CX.');
+      else status('Order saved.');
+    };
+
+    const dropMark = () => $('list').querySelectorAll('.dropb,.dropa').forEach((x) => x.classList.remove('dropb', 'dropa'));
+    const dropAfter = (e, row) => { const b = row.getBoundingClientRect(); return e.clientY > b.top + b.height / 2; };
+    $('list').addEventListener('dragstart', (e) => {
+      const row = e.target.closest?.('.tx-row');
+      if (!row) return;
+      dragId = Number(row.dataset.id);
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', row.dataset.id);
+    });
+    $('list').addEventListener('dragover', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (dragId === null || !row) return;
+      e.preventDefault();
+      dropMark();
+      row.classList.add(dropAfter(e, row) ? 'dropa' : 'dropb');
+    });
+    $('list').addEventListener('dragend', () => { dragId = null; dropMark(); });
+    $('list').addEventListener('drop', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (dragId === null || !row) return;
+      e.preventDefault();
+      const target = Number(row.dataset.id);
+      // Dragging a selected row moves the whole selection
+      const moving = selected.has(dragId) ? order.filter((id) => selected.has(id)) : [dragId];
+      dragId = null;
+      if (moving.includes(target)) return dropMark();
+      const rest = order.filter((id) => !moving.includes(id));
+      rest.splice(rest.indexOf(target) + (dropAfter(e, row) ? 1 : 0), 0, ...moving);
+      order = rest;
+      lastIdx = null;
+      render();
+    });
+
+    // --- Panel ---
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      p.scrollTop = 0;
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+    const deptChips = (ids = []) => depts.map((d) =>
+      `<label><input type="checkbox" value="${esc(d.id)}" ${ids.includes(d.id) ? 'checked' : ''}> ${esc(d.name)}</label>`).join('');
+    const checkedDepts = (el) => [...el.querySelectorAll('input:checked')].map((i) => depts.find((d) => String(d.id) === i.value));
+    const trunkOptions = (cur) => {
+      const known = trunks.some((t) => t.id === cur);
+      return '<option value="-1">No trunk</option>' +
+        (cur > 0 && !known ? `<option value="${cur}" selected>#${cur}</option>` : '') +
+        trunks.filter((t) => !t.ruleOnly || t.id === cur).map((t) => `<option value="${t.id}" ${t.id === cur ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    };
+
+    const nextPrio = () => Math.max(0, ...rules.map((r) => Number(r.Priority) || 0)) + 1;
+    function createRules(list) {
+      const start = nextPrio();
+      return runAll(list, 'Creating', (c, i) => api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...c, Priority: start + i }) }));
+    }
+
+    // --- Single rule editor (new + edit) ---
+    function openEditor(rule) {
+      if (!orderOk()) return;
+      hidePanel();
+      const base = rule ? clone(rule) : { Name: '', Prefix: '', NumberLengthRanges: '', DNRanges: [], GroupIds: [], Routes: [] };
+      const routes = clone(base.Routes || []);
+      while (routes.length < ROUTE_SLOTS) routes.push(emptyRoute());
+      const v = $('editview');
+      v.innerHTML = `
+        <div class="tx-scroll tx-edit">
+          <div class="tx-form">
+            <label>Name<input data-e="name" value="${esc(base.Name)}"></label>
+            <label>Number starts with (prefix)<input data-e="prefix" value="${esc(base.Prefix)}" placeholder="any"></label>
+            <label>Number length<input data-e="len" value="${esc(rangesToText(base.NumberLengthRanges))}" placeholder="any, e.g. 10"></label>
+            <label>From extensions<input data-e="dn" value="${esc(rangesToText(base.DNRanges))}" placeholder="any, e.g. 100-199, 205"></label>
+          </div>
+          <h3>From departments</h3>
+          <div class="tx-chips" data-e="depts">${deptChips(base.GroupIds || []) || '<span class="tx-faint">No departments found</span>'}</div>
+          <h3>Routes</h3>
+          <div class="tx-routes">
+            <span></span><span>Trunk</span><span>Strip digits</span><span>Prepend</span><span>Caller ID</span>
+            ${routes.map((x, i) => `<span>${i + 1}</span>
+              <select data-rt="${i}" data-f="trunk" aria-label="Route ${i + 1} trunk">${trunkOptions(Number(x.TrunkId))}</select>
+              <input type="number" min="0" data-rt="${i}" data-f="StripDigits" aria-label="Route ${i + 1} strip digits" value="${esc(x.StripDigits || 0)}">
+              <input data-rt="${i}" data-f="Prepend" aria-label="Route ${i + 1} prepend" value="${esc(x.Prepend)}">
+              <input data-rt="${i}" data-f="CallerID" aria-label="Route ${i + 1} caller ID" value="${esc(x.CallerID)}">`).join('')}
+          </div>
+        </div>
+        <div class="tx-foot">
+          <span class="tx-status" data-e="msg"></span><span class="sp"></span>
+          <button data-e="cancel">Cancel</button>
+          <button data-e="save" class="tx-primary">${rule ? 'Save rule' : 'Create rule'}</button>
+        </div>`;
+      const E = (n) => v.querySelector(`[data-e="${n}"]`);
+      const close = () => {
+        editing = editDirty = false;
+        v.style.display = 'none';
+        v.innerHTML = '';
+        $('listview').style.display = '';
+        ctx.setTitle('Outbound rules');
+      };
+      editing = true;
+      editDirty = false;
+      $('listview').style.display = 'none';
+      v.style.display = '';
+      ctx.setTitle(rule ? `Edit rule: ${rule.Name}` : 'New outbound rule');
+      v.querySelector('.tx-edit').oninput = () => { editDirty = true; };
+      E('name').focus();
+
+      E('cancel').onclick = () => { if (!editDirty || confirm('Discard your changes to this rule?')) close(); };
+      E('save').onclick = async () => {
+        const msg = (m) => { E('msg').textContent = m; };
+        if (!E('name').value.trim()) return msg('Enter a name.');
+        if (!rangesValid(E('dn').value)) return msg('Extensions must look like 100-199, 205.');
+        if (!rangesValid(E('len').value)) return msg('Number length must look like 10 or 9-11.');
+        const r = clone(base);
+        r.Name = E('name').value.trim();
+        r.Prefix = E('prefix').value.trim();
+        r.NumberLengthRanges = textToLength(E('len').value, base.NumberLengthRanges);
+        r.DNRanges = textToDnRanges(E('dn').value, base.DNRanges);
+        // Keep department ids that are not shown here (hidden or unknown)
+        const hidden = (base.GroupIds || []).filter((id) => !depts.some((d) => d.id === id));
+        const picked = checkedDepts(E('depts')).map((d) => d.id);
+        const ids = [...(base.GroupIds || []).filter((id) => picked.includes(id) || hidden.includes(id)),
+          ...picked.filter((id) => !(base.GroupIds || []).includes(id))];
+        r.GroupIds = ids;
+        let touched = false;
+        const newRoutes = routes.map((x, i) => {
+          const y = clone(x);
+          const f = (n) => v.querySelector(`[data-rt="${i}"][data-f="${n}"]`).value.trim();
+          if (Number(f('trunk')) !== Number(x.TrunkId)) { setRouteTrunk(y, Number(f('trunk')), trunks); touched = true; }
+          if ((Number(f('StripDigits')) || 0) !== (Number(x.StripDigits) || 0)) { y.StripDigits = Number(f('StripDigits')) || 0; touched = true; }
+          for (const k of ['Prepend', 'CallerID']) if (f(k) !== (x[k] || '')) { y[k] = f(k); touched = true; }
+          return y;
+        });
+        if (touched || !rule) r.Routes = newRoutes;
+
+        const dirty = editDirty;
+        E('save').disabled = true;
+        msg('Saving...');
+        try {
+          if (rule) {
+            const patch = { Id: rule.Id };
+            for (const k of ['Name', 'Prefix', 'NumberLengthRanges', 'DNRanges', 'GroupIds', 'Routes']) {
+              if (JSON.stringify(r[k] ?? '') !== JSON.stringify(rule[k] ?? '')) patch[k] = r[k];
+            }
+            if (Object.keys(patch).length === 1) { close(); return status('Nothing changed.'); }
+            await api(`/OutboundRules(${rule.Id})`, { method: 'PATCH', body: JSON.stringify(patch) });
+          } else {
+            await api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...r, Priority: nextPrio() }) });
+          }
+        } catch (e) {
+          editDirty = dirty;
+          E('save').disabled = false;
+          return msg('Error: ' + e.message);
+        }
+        close();
+        await load(rule ? `Saved ${r.Name}.` : `Created ${r.Name} at the bottom of the list.`);
+      };
+    }
+
+    // --- Multi edit ---
+    function openMulti(src) {
+      if (!orderOk()) return;
+      const cb = (k, label) => `<label class="tx-inline"><input type="checkbox" data-p="c-${k}"> ${label}</label>`;
+      const P = showPanel(`
+        <div class="tx-panel-h">Edit ${src.length} rules</div>
+        <div class="tx-muted" style="margin-bottom:8px">Only ticked fields change. A ticked empty field is cleared.</div>
+        <div class="tx-mecols"><div class="tx-me">
+          ${cb('prefix', 'Prefix')}<input data-p="prefix" data-for="prefix">
+          ${cb('len', 'Number length')}<input data-p="len" data-for="len" placeholder="e.g. 10">
+          ${cb('dn', 'Extensions')}<input data-p="dn" data-for="dn" placeholder="e.g. 100-199, 205">
+          ${cb('depts', 'Departments')}<div data-for="depts">
+            <select data-p="dmode" style="margin-bottom:6px"><option value="add">Add</option><option value="remove">Remove</option><option value="set">Replace with</option></select>
+            <div class="tx-chips" data-p="depts" style="margin:0">${deptChips()}</div></div>
+        </div><div class="tx-me">
+          <span class="tx-muted">Route</span><select data-p="slot">${Array.from({ length: ROUTE_SLOTS }, (_, i) => `<option value="${i}">Route ${i + 1}</option>`).join('')}</select>
+          ${cb('trunk', 'Trunk')}<select data-p="trunk" data-for="trunk">${trunkOptions(-1)}</select>
+          ${cb('strip', 'Strip digits')}<input type="number" min="0" value="0" data-p="strip" data-for="strip">
+          ${cb('prepend', 'Prepend')}<input data-p="prepend" data-for="prepend">
+          ${cb('cid', 'Caller ID')}<input data-p="cid" data-for="cid">
+        </div></div>
+        <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary">Apply to ${src.length} rules</button><button data-p="cancel">Cancel</button></div>`);
+      // Typing in a field ticks it
+      $('panel').querySelectorAll('[data-for]').forEach((el) => {
+        el.addEventListener('input', () => { P('c-' + el.dataset.for).checked = true; });
+      });
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => {
+        const on = (k) => P('c-' + k).checked;
+        const val = (k) => P(k).value.trim();
+        if (on('dn') && !rangesValid(val('dn'))) return alert('Extensions must look like 100-199, 205.');
+        if (on('len') && !rangesValid(val('len'))) return alert('Number length must look like 10 or 9-11.');
+        const picked = checkedDepts(P('depts')).map((d) => d.id);
+        const mode = P('dmode').value;
+        if (on('depts') && !picked.length && mode !== 'set') return alert('Tick at least one department.');
+        const slot = Number(P('slot').value);
+        const items = [];
+        const opened = []; // rules that lose their department limit
+        for (const r of src) {
+          const patch = { Id: r.Id };
+          const put = (k, v) => { if (JSON.stringify(v ?? '') !== JSON.stringify(r[k] ?? '')) patch[k] = v; };
+          if (on('prefix')) put('Prefix', val('prefix'));
+          if (on('len')) put('NumberLengthRanges', textToLength(val('len'), r.NumberLengthRanges));
+          if (on('dn')) put('DNRanges', textToDnRanges(val('dn'), r.DNRanges));
+          if (on('depts')) {
+            const cur = r.GroupIds || [];
+            const hidden = cur.filter((id) => !depts.some((d) => d.id === id));
+            const next = mode === 'add' ? [...new Set([...cur, ...picked])]
+              : mode === 'remove' ? cur.filter((id) => !picked.includes(id)) : [...hidden, ...picked];
+            put('GroupIds', next);
+          }
+          const limited = (x) => !!(x.GroupIds?.length || x.DNRanges?.length);
+          if (limited(r) && !limited({ ...r, ...patch })) opened.push(r.Name);
+          if (['trunk', 'strip', 'prepend', 'cid'].some(on)) {
+            const rt = clone(r.Routes || []);
+            while (rt.length < ROUTE_SLOTS) rt.push(emptyRoute());
+            const x = rt[slot];
+            const before = JSON.stringify(x);
+            if (on('trunk') && Number(P('trunk').value) !== Number(x.TrunkId)) setRouteTrunk(x, Number(P('trunk').value), trunks);
+            if (on('strip')) x.StripDigits = Number(val('strip')) || 0;
+            if (on('prepend')) x.Prepend = val('prepend');
+            if (on('cid')) x.CallerID = val('cid');
+            if (JSON.stringify(x) !== before) patch.Routes = rt;
+          }
+          if (Object.keys(patch).length > 1) items.push({ Name: r.Name, patch });
+        }
+        if (!items.length) return alert('These settings do not change any of the selected rules.');
+        if (!confirm(`Change ${plural(items.length, 'rule')}?\n\n${nameList(items)}` +
+          (opened.length ? `\n\nNote: these rules will have no department or extension left, so they apply to everyone:\n${opened.join('\n')}` : ''))) return;
+        hidePanel();
+        runAll(items, 'Editing', (it) => api(`/OutboundRules(${it.patch.Id})`, { method: 'PATCH', body: JSON.stringify(it.patch) }));
+      };
+    }
+
+    // --- Duplicate ---
+    function makeCopy(r, { name, prefix, groupIds }) {
+      const c = clone(r);
+      delete c.Id;
+      delete c.GroupNames;
+      c.Name = name;
+      if (prefix) c.Prefix = prefix;
+      if (groupIds) c.GroupIds = groupIds;
+      return c;
+    }
+    $('dup').onclick = () => {
+      const src = selRules();
+      if (!src.length || !orderOk()) return;
+      const one = src.length === 1;
+      const P = showPanel(`
+        <div class="tx-panel-h">Duplicate ${one ? esc(src[0].Name) : `${src.length} rules`}</div>
+        <div class="tx-prow">
+          ${one ? `<label>New name<input data-p="name" value="${esc(src[0].Name)}"></label>` : '<label>Add to names (optional)<input data-p="suffix"></label>'}
+          <label>Prefix<input data-p="prefix" placeholder="same as original"></label>
+        </div>
+        <div class="tx-prow">
+          <label class="tx-inline"><input type="radio" name="tx-dm" value="keep" checked> Same departments</label>
+          <label class="tx-inline"><input type="radio" name="tx-dm" value="set"> Other departments</label>
+          <label class="tx-inline"><input type="radio" name="tx-dm" value="each"> One copy per department</label>
+        </div>
+        <div class="tx-chips" data-p="depts" style="display:none">${deptChips()}</div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Duplicate</button><button data-p="cancel">Cancel</button></div>`);
+      const mode = () => $('panel').querySelector('input[name="tx-dm"]:checked').value;
+      $('panel').querySelectorAll('input[name="tx-dm"]').forEach((i) => { i.onchange = () => { P('depts').style.display = mode() === 'keep' ? 'none' : ''; }; });
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => {
+        const chosen = checkedDepts(P('depts'));
+        const prefix = P('prefix').value.trim();
+        if (mode() !== 'keep' && !chosen.length) return alert('Tick at least one department.');
+        const plan = src.flatMap((r) => {
+          const name = one ? P('name').value.trim() || r.Name : r.Name + P('suffix').value;
+          return mode() === 'each'
+            ? chosen.map((d) => makeCopy(r, { name: `${name} - ${d.name}`, prefix, groupIds: [d.id] }))
+            : [makeCopy(r, { name, prefix, groupIds: mode() === 'set' ? chosen.map((d) => d.id) : null })];
+        });
+        if (!confirm(`Create ${plural(plan.length, 'rule')} at the bottom of the list?\n\n${nameList(plan)}`)) return;
+        hidePanel();
+        createRules(plan);
+      };
+    };
+
+    // --- Export / import (departments and trunks are matched by name) ---
+    $('export').onclick = async () => {
+      const src = selected.size ? selRules() : rules;
+      const json = JSON.stringify({
+        format: '3cx-tools/outbound-rules', version: 1, source: location.host, exported: new Date().toISOString(),
+        rules: src.map((r) => {
+          const c = clone(r);
+          delete c.Id;
+          c._departments = (r.GroupIds || []).map((id, i) => depts.find((d) => d.id === id)?.name || r.GroupNames?.[i] || '#' + id);
+          c.Routes = (c.Routes || []).map((x) => (routeSet(x) ? { ...x, _trunk: trunkName(x, trunks) } : x));
+          return c;
+        }),
+      }, null, 2);
+      download(`outbound-rules-${location.hostname}-${new Date().toISOString().slice(0, 10)}.json`, json);
+      status(`Exported ${plural(src.length, 'rule')}.`);
+    };
+
+    $('import').onclick = () => {
+      if (!orderOk()) return;
+      let plan = [];
+      let opened = 0;
+      const P = showPanel(`
+        <div class="tx-panel-h">Import outbound rules</div>
+        <div class="tx-prow tx-muted">Choose an export file or paste its contents. Departments and trunks are matched by name.</div>
+        <div class="tx-prow"><input type="file" accept=".json,application/json" data-p="file"></div>
+        <textarea data-p="json" rows="4"></textarea>
+        <div class="tx-prow" style="margin-top:8px"><button data-p="check">Check</button><button data-p="go" class="tx-primary" disabled>Import</button><button data-p="cancel">Cancel</button></div>
+        <pre data-p="report" class="tx-report"></pre>`);
+      P('cancel').onclick = hidePanel;
+      P('file').onchange = async () => {
+        const f = P('file').files[0];
+        if (f) { P('json').value = await f.text(); P('check').click(); }
+      };
+      P('json').oninput = () => { P('go').disabled = true; };
+      P('check').onclick = () => {
+        plan = [];
+        opened = 0;
+        P('go').disabled = true;
+        let list;
+        try { const j = JSON.parse(P('json').value); list = Array.isArray(j) ? j : j.rules; }
+        catch (e) { P('report').textContent = 'This is not valid JSON: ' + e.message; return; }
+        if (!Array.isArray(list) || !list.length) { P('report').textContent = 'No rules found.'; return; }
+        const lines = list.map((src) => {
+          const c = stripOdata(clone(src));
+          const warn = [];
+          const names = c._departments?.length ? c._departments : c.GroupNames || [];
+          const limited = names.length || c.GroupIds?.length;
+          for (const k of ['Id', 'GroupNames', '_departments']) delete c[k];
+          c.GroupIds = [];
+          names.forEach((n) => {
+            const d = depts.find((x) => x.name.toLowerCase() === String(n).toLowerCase());
+            d ? c.GroupIds.push(d.id) : warn.push(`department "${n}" not found`);
+          });
+          if (limited && !c.GroupIds.length && !c.DNRanges?.length) { opened++; warn.push('no department matched, so this rule would apply to EVERYONE'); }
+          c.Routes = (c.Routes || []).map((x, i) => {
+            const y = { ...x };
+            const want = y._trunk || y.TrunkName;
+            delete y._trunk;
+            if (!routeSet(x)) return y;
+            const same = trunks.filter((k) => !k.ruleOnly && k.name.toLowerCase() === String(want || '').toLowerCase());
+            const t = same[0];
+            if (same.length > 1) warn.push(`route ${i + 1}: ${same.length} trunks are named "${want}", the first one is used`);
+            if (!t) warn.push(`route ${i + 1}: trunk "${want || x.TrunkId}" not found, route left empty`);
+            setRouteTrunk(y, t ? t.id : -1, trunks);
+            return y;
+          });
+          if (rules.some((r) => r.Name === c.Name)) warn.push('a rule with this name already exists');
+          plan.push(c);
+          return `${warn.length ? '⚠' : '✓'} ${c.Name}` + warn.map((w) => `\n    ${w}`).join('');
+        });
+        P('report').textContent = lines.join('\n');
+        P('go').disabled = false;
+      };
+      P('go').onclick = () => {
+        if (!confirm(`Import ${plural(plan.length, 'rule')} at the bottom of the list?` +
+          (opened ? `\n\nNote: ${plural(opened, 'rule')} will apply to everyone, because no department matched.` : ''))) return;
+        hidePanel();
+        createRules(plan);
+      };
+    };
+
+    // --- Delete ---
+    $('del').onclick = () => {
+      const src = selRules();
+      if (!src.length || !orderOk()) return;
+      if (!confirm(`Delete ${plural(src.length, 'rule')}? This cannot be undone.\n\n${nameList(src)}`)) return;
+      hidePanel();
+      runAll(src, 'Deleting', (r) => api(`/OutboundRules(${r.Id})`, { method: 'DELETE' }));
+    };
+
+    // --- Interaction ---
+    $('list').addEventListener('click', (e) => {
+      if (busy) return;
+      const ed = e.target.closest('[data-edit]');
+      if (ed) return openEditor(byId(Number(ed.dataset.edit)));
+      const row = e.target.closest('.tx-row');
+      if (!row || e.detail > 1) return; // second click of a double-click
+      const id = Number(row.dataset.id);
+      const idx = shown.findIndex((r) => r.Id === id);
+      const on = !selected.has(id);
+      const [a, b] = e.shiftKey && lastIdx !== null ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shown[i].Id) : selected.delete(shown[i].Id);
+      lastIdx = idx;
+      hidePanel(); // an open form belongs to the previous selection
+      render();
+    });
+    $('list').addEventListener('dblclick', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (row && !busy && !e.target.closest('[data-edit]')) openEditor(byId(Number(row.dataset.id)));
+    });
+    $('new').onclick = () => openEditor(null);
+    $('multi').onclick = () => { const s = selRules(); s.length > 1 ? openMulti(s) : openEditor(s[0]); };
+    $('test').onclick = () => ctx.openTool('tester');
+    $('search').oninput = () => { lastIdx = null; render(); };
+    $('reload').onclick = () => { if (!orderDirty() || confirm('Discard the changed order?')) load(); };
+
+    load();
+    return { isDirty: () => busy || orderDirty() || (editing && editDirty) };
+  }
+
+  // =====================================================================
+  // Tool: Outbound rule tester (simulation only, never places a call)
+  // =====================================================================
+  const inRanges = (value, ranges) => ranges.some(([a, b]) => Number(value) >= Number(a) && Number(value) <= Number(b));
+
+  const RULE_FIELDS = 'Id,Name,Prefix,Priority,NumberLengthRanges,DNRanges,GroupIds,GroupNames,Routes';
+  const EMERGENCY_QUERIES = [`?$select=${RULE_FIELDS}&$orderby=Priority`, '']
+    .map((x) => '/OutboundRules/Pbx.GetEmergencyOutboundRules()' + x);
+
+  // Extensions that are not users. Call flow apps (RoutePoint) are system-wide: never in a department.
+  const SYSTEM_KINDS = { RoutePoint: 'call flow app', Queue: 'queue', RingGroup: 'ring group', IVR: 'digital receptionist' };
+  const SYSTEM_QUERIES = [
+    `/Peers?$select=Number,Name,Type&$expand=MemberOf($select=GroupID,Name,IsPrimary)&$filter=${Object.keys(SYSTEM_KINDS).map((k) => `Type eq '${k}'`).join(' or ')}&$orderby=Number`,
+    '/CallFlowApps?$select=Number,Name&$orderby=Number',
+  ];
+  async function loadSystemExtensions() {
+    return (await firstWorking(SYSTEM_QUERIES)).map((p) => {
+      const type = p.Type || 'RoutePoint';
+      return {
+        Number: String(p.Number), name: p.Name || '', kind: SYSTEM_KINDS[type], callerId: '',
+        depts: type === 'RoutePoint' ? [] : (p.MemberOf || []).filter((g, _, all) => g.IsPrimary || !all.some((x) => x.IsPrimary)).map((g) => ({ id: String(g.GroupID), name: g.Name || '' }))
+          .filter((d) => d.name && !isHiddenDept(d.name)),
+      };
+    }).filter((p) => p.kind);
+  }
+
+  const ruleNumbers = (r) => String(r.Prefix || '').split(/[,;\s]+/).filter(Boolean);
+
+  function testRule(r, num, ext, deptIds, depts, emergency = false) {
+    const any = { ok: true, any: true, text: 'any' };
+    const prefixes = ruleNumbers(r);
+    const len = rangesToText(r.NumberLengthRanges);
+    const dn = rangesToText(r.DNRanges);
+    const checks = {
+      prefix: prefixes.length ? { ok: prefixes.some((p) => (emergency ? num === p : num.startsWith(p))), text: prefixes.join(', ') } : emergency ? { ok: false, text: 'no number set' } : any,
+      len: len ? { ok: inRanges(num.length, parseRanges(len)), text: len } : any,
+      dn: dn ? { ok: /^\d+$/.test(ext) && inRanges(ext, parseRanges(dn)), text: dn } : any,
+      dept: r.GroupIds?.length ? { ok: r.GroupIds.some((id) => deptIds.includes(id)), text: ruleDepts(r, depts).join(', ') } : any,
+    };
+    // Extensions and departments are alternatives in 3CX: when a rule has both, one match is enough
+    if (dn && r.GroupIds?.length) {
+      if (checks.dn.ok) checks.dept.soft = !checks.dept.ok;
+      else if (checks.dept.ok) checks.dn.soft = true;
+    }
+    return { r, emergency, checks, match: Object.values(checks).every((c) => c.ok || c.soft) };
+  }
+
+  // Caller ID in the order 3CX documents: outbound rule, user, default of the trunk, main trunk number.
+  // value null = not known, '' = empty in 3CX
+  function callerIdOf(route, ext, user, trunk) {
+    const known = (v, has, why) => (has && v !== undefined ? { value: String(v || '').trim() } : { value: null, why });
+    const sources = [
+      { value: String(route.CallerID || '').trim(), from: 'outbound rule' },
+      { ...known(user?.callerId, user, !ext ? 'no extension' : user ? 'not available' : 'unknown user'), from: 'user' },
+      { ...known(trunk?.callerId, trunk, 'not available'), from: 'trunk default' },
+      { ...known(trunk?.mainNumber, trunk, 'not available'), from: 'main trunk number' },
+    ];
+    // An unknown source stops the search: anything after it would be a guess
+    const used = sources.find((x) => x.value !== '');
+    return { sources, used };
+  }
+
+  function mountTester(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Dialed number<input data-r="num" placeholder="0612345678, 0031201234567" style="width:320px"></label>
+        <label>From extension<input data-r="ext" list="tx-ext-list" placeholder="e.g. 101" style="width:190px" autocomplete="off"><datalist id="tx-ext-list" data-r="extlist"></datalist></label>
+        <label>Department<select data-r="dept"><option value="">From extension</option></select></label>
+        <button data-r="move" class="tx-b" style="display:none"></button>
+      </div>
+      <div class="tx-scroll tx-out" data-r="out"></div>
+      <div class="tx-foot"><span data-r="status" class="tx-status"></span><span class="sp"></span><button data-r="reload">Reload</button></div>`;
+    const $ = refs(root);
+    let data = { rules: [], depts: [], trunks: [] };
+    let users = [];     // everything that can call out: users and system extensions
+    let emergency = [];
+    let emergencyLoaded = false;
+    let ready = false;
+    let moving = false;
+
+    async function load() {
+      ready = false;
+      $('status').textContent = 'Loading rules and users...';
+      try {
+        data = await loadOutbound(TRUNKS_TESTER);
+        const notes = [];
+        const part = (p, what) => p.catch(() => { notes.push(`${what} could not be loaded.`); return null; });
+        const [list, system, sos] = await Promise.all([
+          part(loadUserList(USERS_TESTER), 'Users'),
+          part(loadSystemExtensions(), 'Call flow apps and other system extensions'),
+          part(firstWorking(EMERGENCY_QUERIES), 'Emergency numbers'),
+        ]);
+        const known = list?.users || [];
+        users = [...known, ...(system || []).filter((p) => !known.some((u) => u.Number === p.Number))].sort((a, b) => cmp(a.Number, b.Number));
+        // Emergency rules go first; some 3CX versions may also return them in the normal list
+        const sosRules = [...(sos || []).map(stripOdata), ...data.rules.filter((r) => r.EmergencyRule)];
+        emergency = sosRules.filter((r, k) => sosRules.findIndex((x) => x.Id === r.Id) === k).sort(byPrio);
+        data.rules = data.rules.filter((r) => !emergency.some((e) => e.Id === r.Id));
+        emergencyLoaded = !!sos || emergency.length > 0;
+        const note = notes.map((n) => ' ' + n).join('');
+        $('extlist').innerHTML = users.map((u) => `<option value="${esc(u.Number)}">${esc(u.name)}${u.kind ? ` (${u.kind})` : ''}</option>`).join('');
+        const keep = $('dept').value;
+        $('dept').innerHTML = '<option value="">From extension</option>' + data.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+        $('dept').value = keep;
+        if ($('dept').selectedIndex < 0) $('dept').value = '';
+        ready = true;
+        $('status').textContent = 'Simulation, no call is placed. The trunk template or provider can still change the caller ID.' + note;
+        run();
+      } catch (e) { $('status').textContent = 'Error: ' + e.message; }
+    }
+
+    // What one route does with a number: digits sent, caller ID and where that comes from
+    function routeInfo(x, num, ext, user) {
+      const trunk = data.trunks.find((t) => t.id === x.TrunkId && !t.ruleOnly);
+      const { sources, used } = callerIdOf(x, ext, user, trunk);
+      const callerId = !used ? '<span class="tx-no">none set</span>'
+        : used.value === null ? `<span class="tx-muted">depends on ${used.from}</span>`
+        : `<b>${esc(used.value)}</b> <span class="tx-muted">from ${used.from}</span>`;
+      return { trunk, sources, used, callerId, name: esc(trunkName(x, data.trunks)),
+        dials: esc((x.Prepend || '') + num.slice(Number(x.StripDigits) || 0) + (x.Append || '')) };
+    }
+
+    // All rules in the order 3CX checks them: emergency rules are forced, so they are always on top.
+    // Fields that nothing was entered for are listed, but not judged.
+    function ruleList(all, hit, num, ext, user) {
+      const from = !!(num || ext || $('dept').value);
+      const cell = (c, judge = true) => {
+        const plain = !judge || c.any || c.soft;
+        return `<div class="tx-wrap ${plain ? 'tx-faint' : c.ok ? 'tx-ok' : 'tx-no'}"${c.soft ? ' title="No match, but the extension or the department is enough"' : ''}>${plain ? '' : c.ok ? '✓ ' : '✕ '}${esc(c.text)}</div>`;
+      };
+      const routes = (r) => (r.Routes || []).filter(routeSet).map((x) => {
+        const { name, used } = routeInfo(x, num, ext, user);
+        const cid = !used ? 'no caller ID' : used.value === null ? `depends on ${used.from}` : used.value;
+        return `<div>${name} <span class="tx-faint">${esc(cid)}</span></div>`;
+      }).join('') || '<span class="tx-faint">No trunk</span>';
+      const none = emergency.length ? '' : `<div class="tx-r" style="--cols:1fr"><div class="tx-no">${emergencyLoaded
+        ? 'No emergency numbers are set in 3CX.' : 'Emergency numbers could not be loaded.'}</div></div>`;
+      return `<div class="tx-list" style="--cols:36px minmax(150px,1.3fr) minmax(80px,.8fr) 70px minmax(90px,.8fr) minmax(110px,1fr) minmax(190px,1.5fr) 96px">
+        <div class="tx-r tx-h" style="position:static"><div>#</div><div>Rule</div><div>Prefix</div><div>Length</div><div>Extension</div><div>Department</div><div>Trunk and caller ID</div><div>Result</div></div>
+        ${none}${all.map((t) => `<div class="tx-r ${t === hit ? 'tx-hitrow' : ''}"><div class="tx-faint">${t.emergency ? '' : data.rules.indexOf(t.r) + 1}</div>
+          <div class="tx-wrap">${t.emergency ? '<span class="tx-badge rem">emergency</span> ' : ''}${esc(t.r.Name)}</div>
+          ${cell(t.checks.prefix, !!num)}${cell(t.checks.len, !!num)}${cell(t.checks.dn, from)}${cell(t.checks.dept, from)}<div class="tx-wrap">${routes(t.r)}</div>
+          <div>${t === hit ? '<span class="tx-badge new">used</span>' : num && t.match ? '<span class="tx-badge" title="Also matches, but a rule above it is used first">later match</span>' : ''}</div></div>`).join('')}
+      </div>`;
+    }
+
+    function routeTable(routes, num, ext, user) {
+      const notes = [];
+      const rows = routes.map((x, i) => {
+        const { trunk, sources, used, callerId, name, dials } = routeInfo(x, num, ext, user);
+        if (trunk?.reformats) notes.push(`${trunk.name} has caller ID reformatting rules, so the number it sends can look different.`);
+        if (user?.kind && used?.from !== 'outbound rule') notes.push(`If this ${user.kind} forwards an incoming call, the original caller's number may be sent instead, depending on the trunk settings.`);
+        return `<div class="tx-r"><div class="tx-faint">${i ? 'then' : 'first'}</div><div class="tx-wrap"><b>${name}</b></div>
+          <div class="tx-wrap"><code>${dials}</code></div><div class="tx-wrap">${callerId}</div>
+          ${sources.map((c) => `<div class="tx-wrap ${c === used && c.value ? 'tx-ok' : 'tx-faint'}">${esc(c.value === null ? c.why : c.value || '–')}</div>`).join('')}</div>`;
+      }).join('');
+      return `<div class="tx-list tx-cid" style="--cols:50px minmax(110px,1fr) minmax(120px,1fr) minmax(170px,1.5fr) repeat(4,minmax(95px,.9fr))">
+        <div class="tx-r tx-h" style="position:static"><div></div><div>Trunk</div><div>Dials</div><div>Caller ID</div><div>Outbound rule</div><div>User</div><div>Trunk default</div><div>Main number</div></div>
+        ${rows}</div>${[...new Set(notes)].map((n) => `<div class="tx-muted" style="margin:-4px 0 12px">${esc(n)}</div>`).join('')}`;
+    }
+
+    function run() {
+      if (!ready) return;
+      const nums = $('num').value.split(/[,;\n]+/).map((n) => n.replace(/[^\d+*#]/g, '')).filter(Boolean);
+      const ext = $('ext').value.trim();
+      const user = users.find((u) => u.Number === ext);
+      // First option = the departments the user is in now; any other option is a what-if and changes nothing in 3CX
+      const currentIds = (user?.depts || []).map((d) => Number(d.id));
+      const currentNames = (user?.depts || []).map((d) => d.name).join(', ') || 'no department (system-wide)';
+      $('dept').options[0].text = user ? `Current: ${currentNames}` : 'From extension';
+      const picked = Number($('dept').value) || null;
+      const pickedName = picked && data.depts.find((d) => d.id === picked)?.name;
+      const deptIds = picked ? [picked] : currentIds;
+      const canMove = picked && user && !user.kind && !currentIds.includes(picked);
+      $('move').style.display = canMove ? '' : 'none';
+      $('move').textContent = `Move user to ${pickedName}`;
+      $('move').disabled = moving;
+      const who = ext && (user ? `${ext} ${user.name}${user.kind ? ` (${user.kind})` : ''}` : `${ext} (unknown extension, tested without department)`);
+      const from = [who, picked ? `tested in ${pickedName}` : user && currentNames].filter(Boolean).join(', ');
+      const ruleLabel = (t) => (!t ? 'no matching rule' : t.emergency ? `emergency rule: ${t.r.Name || t.r.Prefix}` : `rule ${data.rules.indexOf(t.r) + 1}: ${t.r.Name}`);
+
+      const testAll = (num, ids) => [
+        ...emergency.map((r) => testRule(r, num, ext, ids, data.depts, true)),
+        ...data.rules.map((r) => testRule(r, num, ext, ids, data.depts))];
+
+      if (!nums.length) {
+        $('out').innerHTML = `<section class="tx-res"><h3>Enter a number to see which rule 3CX would use.</h3>${ruleList(testAll('', deptIds), null, '', ext, user)}</section>`;
+        return;
+      }
+      $('out').innerHTML = nums.map((num) => {
+        const all = testAll(num, deptIds);
+        const hit = all.find((t) => t.match);
+        const routes = (hit?.r.Routes || []).filter(routeSet);
+        let compare = '';
+        if (picked && user) {
+          const now = testAll(num, currentIds).find((t) => t.match);
+          compare = `<div class="tx-now">Current department (${esc(currentNames)}): ` + (now?.r === hit?.r
+            ? 'same result' : `<b>${esc(ruleLabel(now))}</b>`) + '</div>';
+        }
+        const head = hit
+          ? `<div class="tx-hit">Uses ${esc(ruleLabel(hit))}</div>` + (routes.length
+            ? routeTable(routes, num, ext, user)
+            : '<div class="tx-miss">This rule has no trunk, so the call has no route out.</div>')
+          : '<div class="tx-miss">No rule matches this number.</div>';
+        return `<section class="tx-res"><h3>${esc(num)} <span class="tx-muted">${from ? 'from ' + esc(from) : 'no extension given'}</span></h3>${compare}${head}
+          ${ruleList(all, hit, num, ext, user)}</section>`;
+      }).join('');
+    }
+
+    // Move the user to the picked department, keeping the role. Reads the user again before and after,
+    // because the API does not document what happens to the other entries in Groups.
+    async function readUser(ext) {
+      const [u] = (await firstWorking(['Id,PrimaryGroupId', 'Id'].map((f) =>
+        `/Users?$filter=Number eq '${ext}'&$select=${f}&$expand=Groups($select=GroupId,Name;$expand=Rights($select=RoleName))`))).map(stripOdata);
+      if (!u) throw new Error('user not found');
+      return { ...u, shown: u.Groups.filter((g) => !isHiddenDept(g.Name)), hidden: u.Groups.filter((g) => isHiddenDept(g.Name)) };
+    }
+    async function moveUser() {
+      const user = users.find((u) => u.Number === $('ext').value.trim());
+      const target = data.depts.find((d) => d.id === Number($('dept').value));
+      if (!user || user.kind || !target || moving) return;
+      const say = (m) => { $('status').textContent = m; };
+      const who = `${user.Number} ${user.name}`;
+      const names = (u) => u.shown.map((g) => g.Name).join(', ') || 'none';
+      moving = true;
+      run();
+      let sent = false;
+      let done = '';
+      try {
+        say('Reading the user...');
+        const u = await readUser(user.Number);
+        const role = u.shown[0]?.Rights?.RoleName;
+        if (u.shown.length > 1) return say(`${who} has a role in several departments. Change this in 3CX itself. Nothing was changed.`);
+        if (!role) return say(`The role of ${who} could not be read. Nothing was changed.`);
+        if (!confirm(`Move ${who} to ${target.name}?\n\nFrom: ${names(u)}\nTo: ${target.name}\nRole: ${role} (stays the same)\n\n` +
+          'This changes the user in 3CX. Office hours, holidays and what the user can see may change with it.')) return say('Not moved.');
+        say(`Moving ${who}...`);
+        const entry = (g) => (g.Rights?.RoleName ? { GroupId: g.GroupId, Rights: { RoleName: g.Rights.RoleName } } : { GroupId: g.GroupId });
+        sent = true;
+        await api(`/Users(${u.Id})`, { method: 'PATCH', body: JSON.stringify({
+          Id: u.Id, ...(u.PrimaryGroupId == null ? {} : { PrimaryGroupId: target.id }), Groups: [{ GroupId: target.id, Rights: { RoleName: role } }, ...u.hidden.map(entry)],
+        }) });
+        const after = await readUser(user.Number);
+        const ok = (after.PrimaryGroupId == null || after.PrimaryGroupId === target.id) && after.shown.length === 1 && after.shown[0].GroupId === target.id && after.shown[0].Rights?.RoleName === role;
+        done = ok ? `${who} is now in ${target.name}, role ${role}.`
+          : `Check ${who} in 3CX: the result is not as expected. Main department now: ${data.depts.find((d) => d.id === after.PrimaryGroupId)?.name || 'unknown'}. Role in: ${names(after)}. Role: ${after.shown[0]?.Rights?.RoleName || 'unknown'}.`;
+        $('dept').value = '';
+      } catch (e) {
+        done = `Error: ${e.message}` + (sent ? `\nCheck the department of ${who} in 3CX.` : '\nNothing was changed.');
+      } finally {
+        moving = false;
+        if (sent) await load();
+        else run();
+        if (done) say(done);
+      }
+    }
+
+    for (const r of ['num', 'ext']) $(r).oninput = run;
+    $('dept').onchange = run;
+    $('move').onclick = moveUser;
+    $('reload').onclick = load;
+    load();
+    return { isDirty: () => moving };
+  }
+
+  // =====================================================================
+  // Tool: User memberships (which queues / ring groups is a user in) + queue login/logout
+  // =====================================================================
+  function mountMemberships(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, group" style="width:220px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Member of<select data-r="group" style="max-width:260px"></select></label>
+        <label>Queue status<select data-r="qs"><option value="">Any</option><option value="LoggedIn">Logged in</option><option value="LoggedOut">Logged out</option></select></label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-sep"></span>
+        <button data-r="login">Log in to queues</button>
+        <button data-r="logout">Log out of queues</button>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot"><span data-r="status" class="tx-status"></span><span class="sp"></span><button data-r="reload">Reload</button></div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let users = [], shown = [], selected = new Set(), hasStatus = false, busy = false, lastIdx = null;
+
+    async function load(message) {
+      status('Loading users, queues and ring groups...');
+      try {
+        const [list, queues, rings] = await Promise.all([
+          loadUserList(USERS_MEMBERSHIPS),
+          firstWorking(groupQueries('Queues', 'Agents', 'Number')),
+          firstWorking(groupQueries('RingGroups', 'Members', 'Number')),
+        ]);
+        const index = (groups, field) => {
+          const m = new Map();
+          groups.forEach((g) => (g[field] || []).forEach((x) => {
+            const n = String(x.Number);
+            if (!m.has(n)) m.set(n, []);
+            m.get(n).push({ num: String(g.Number), name: g.Name });
+          }));
+          return m;
+        };
+        const q = index(queues, 'Agents'), r = index(rings, 'Members');
+        users = list.users.map((u) => ({ ...u, queues: q.get(u.Number) || [], rings: r.get(u.Number) || [] }));
+        hasStatus = users.some((u) => u.queueStatus);
+        const fill = (el, html) => { const v = $(el).value; $(el).innerHTML = html; $(el).value = v; if ($(el).selectedIndex < 0) $(el).selectedIndex = 0; };
+        const opts = (gs) => gs.map((g) => `<option value="${esc(g.Number)}">${esc(g.Number)} ${esc(g.Name)}</option>`).join('');
+        fill('dept', '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join(''));
+        fill('group', `<option value="">Anything</option><option value="none">No queue or ring group</option>
+          <optgroup label="Queues">${opts(queues)}</optgroup><optgroup label="Ring groups">${opts(rings)}</optgroup>`);
+        $('qs').disabled = !hasStatus;
+        selected = new Set([...selected].filter((n) => users.some((u) => u.Number === n)));
+        lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
+        render();
+        status(message || `${plural(users.length, 'user')}, ${plural(queues.length, 'queue')}, ${plural(rings.length, 'ring group')}.` +
+          (hasStatus ? '' : ' This 3CX version does not return a queue status, so login and logout are off.'));
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase(), dept = $('dept').value, group = $('group').value, qs = $('qs').value;
+      shown = users.filter((u) => {
+        const all = [...u.queues, ...u.rings];
+        if (q && !q.split(/\s+/).every((w) => `${u.Number} ${u.name} ${all.map((g) => `${g.num} ${g.name}`).join(' ')}`.toLowerCase().includes(w))) return false;
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        if (group === 'none' ? all.length : group && !all.some((g) => g.num === group)) return false;
+        return !qs || u.queueStatus === qs;
+      });
+      const tags = (gs) => gs.map((g) => `<span class="tx-tag">${esc(g.num)} ${esc(g.name)}</span>`).join('') || '<span class="tx-faint">–</span>';
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 70px minmax(140px,1fr) minmax(110px,.8fr) minmax(200px,1.8fr) minmax(180px,1.4fr) 110px');
+      list.innerHTML = `<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Queues</div><div>Ring groups</div><div>Queue status</div></div>` +
+        (shown.map((u) => {
+          const s = selected.has(u.Number), d = u.depts.map((x) => x.name).join(', ');
+          const st = u.queueStatus === 'LoggedIn' ? '<span class="tx-badge new">logged in</span>' : u.queueStatus === 'LoggedOut' ? '<span class="tx-badge off">logged out</span>' : '';
+          return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-n="${esc(u.Number)}">
+            <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
+            <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
+            <div class="tx-wrap">${tags(u.queues)}</div><div class="tx-wrap">${tags(u.rings)}</div><div>${st}</div></div>`;
+        }).join('') || '<div class="tx-empty">No users match the filters.</div>');
+      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
+      for (const r of ['login', 'logout']) $(r).disabled = !selected.size || !hasStatus || busy;
+      $('reload').disabled = busy;
+    }
+
+    async function setStatus(value) {
+      const word = value === 'LoggedIn' ? 'in' : 'out';
+      const todo = users.filter((u) => selected.has(u.Number) && u.queues.length && u.queueStatus !== value);
+      if (!todo.length) return alert(`Nothing to do: the selected users are already logged ${word} or are not in a queue.`);
+      if (!confirm(`Log ${word} ${plural(todo.length, 'user')}? This applies to all queues of each user.\n\n${todo.map((u) => `${u.Number} ${u.name}`).join('\n')}`)) return;
+      busy = true;
+      render();
+      const errors = [];
+      for (let i = 0; i < todo.length; i++) {
+        const u = todo[i];
+        status(`Logging ${word} ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
+        try { await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, QueueStatus: value }) }); }
+        catch (e) { errors.push(`${u.Number}: ${e.message}`); }
+      }
+      busy = false;
+      await load('Checking...');
+      // Report what 3CX now returns, not what was sent
+      const ok = todo.filter((t) => users.find((u) => u.Number === t.Number)?.queueStatus === value).length;
+      if ($('status').textContent.startsWith('Error')) return;
+      status(`${ok} of ${plural(todo.length, 'user')} now logged ${word}.` + (errors.length ? `\n${errors.join('\n')}` : ''));
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((u) => u.Number === row.dataset.n);
+      const on = !selected.has(row.dataset.n);
+      const [a, b] = e.shiftKey && lastIdx !== null ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shown[i].Number) : selected.delete(shown[i].Number);
+      lastIdx = idx;
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'group', 'qs']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.Number)); render(); };
+    $('selnone').onclick = () => { selected.clear(); render(); };
+    $('login').onclick = () => setStatus('LoggedIn');
+    $('logout').onclick = () => setStatus('LoggedOut');
+    $('reload').onclick = () => load();
+    load();
+    return { isDirty: () => busy };
+  }
+
+  // =====================================================================
+  // Tool: Department holidays (matrix editor + copier)
+  // =====================================================================
+  function holidayDate(h) {
+    if (h.Day != null && h.Month != null) {
+      let s = `${pad(h.Day)}-${pad(h.Month)}${h.Year ? '-' + h.Year : ''}`;
+      const multi = h.DayEnd != null && h.MonthEnd != null &&
+        (h.DayEnd !== h.Day || h.MonthEnd !== h.Month || (h.YearEnd || 0) !== (h.Year || 0));
+      if (multi) s += ` → ${pad(h.DayEnd)}-${pad(h.MonthEnd)}${h.YearEnd ? '-' + h.YearEnd : ''}`;
+      return s;
+    }
+    const k = Object.keys(h).find((x) => /date/i.test(x) && h[x]);
+    return k ? String(h[k]).slice(0, 10) : '';
+  }
+  const holidaySort = (h) => (h.Month != null ? `${h.Year || 0}`.padStart(4, '0') + pad(h.Month) + pad(h.Day || 0) : holidayDate(h));
+  // Identity of a holiday across departments: name + dates (department copies may have their own Id)
+  const holidayKey = (h) => `${String(h.Name || '').trim().toLowerCase()}|${holidayDate(h)}`;
+
+  function mountHolidays(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search holidays
+          <input data-r="hsearch" placeholder="name or date" style="min-width:200px">
+        </label>
+        <label>Filter departments
+          <input data-r="dsearch" placeholder="department name" style="min-width:200px">
+        </label>
+      </div>
+      <div class="tx-tools">
+        <span class="tx-muted">Copy holidays from</span>
+        <select data-r="src" style="min-width:180px"></select>
+        <span class="tx-muted">to ticked departments:</span>
+        <select data-r="mode"><option value="merge">Merge (add missing)</option><option value="replace">Replace</option></select>
+        <button data-r="copy">Apply</button>
+        <span style="width:12px"></span>
+        <button data-r="tickall">Tick visible departments</button>
+        <button data-r="ticknone">Untick all</button>
+        <button data-r="revert">Undo changes</button>
+        <span class="sp"></span>
+        <span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll" data-r="matrix"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span>
+        <span class="sp"></span>
+        <span class="tx-muted">Click a cell to toggle · <b>+</b>/<b>−</b> on a row applies to ticked departments</span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let depts = []; // { id, name, items: [], byKey: Map }
+    let rowsMap = new Map(); // key -> { key, item, global }
+    let rows = [];
+    let orig = {};
+    let sel = {};
+    let targets = new Set();
+    let vDepts = [];
+
+    const changes = () => depts
+      .map((d) => ({ d, add: [...sel[d.id]].filter((k) => !orig[d.id].has(k)), del: [...orig[d.id]].filter((k) => !sel[d.id].has(k)) }))
+      .filter((c) => c.add.length || c.del.length);
+
+    async function load() {
+      try {
+        status('Loading departments and holidays...');
+        // All holiday fields are needed: saving replaces a department's complete list
+        const data = await getAll(`/Groups?$select=Id,Name&$expand=OfficeHolidays&$filter=${NO_FAVORITES}&$orderby=Name`);
+        let globals = [];
+        try {
+          globals = await getAll('/Holidays?$select=Name,IsRecurrent,HolidayPrompt,Day,Month,Year,DayEnd,MonthEnd,YearEnd,TimeOfStartDate,TimeOfEndDate');
+        } catch { /* global list optional */ }
+
+        depts = data.map((g) => {
+          const items = stripOdata(g.OfficeHolidays || []);
+          return { id: g.Id, name: g.Name || '#' + g.Id, items, byKey: new Map(items.map((h) => [holidayKey(h), h])) };
+        }).sort((a, b) => cmp(a.name, b.name));
+
+        rowsMap = new Map();
+        stripOdata(globals).forEach((h) => { const k = holidayKey(h); if (!rowsMap.has(k)) rowsMap.set(k, { key: k, item: h, global: true }); });
+        depts.forEach((d) => d.items.forEach((h) => { const k = holidayKey(h); if (!rowsMap.has(k)) rowsMap.set(k, { key: k, item: h, global: false }); }));
+        rows = [...rowsMap.values()].sort((a, b) => cmp(holidaySort(a.item), holidaySort(b.item)) || cmp(a.item.Name, b.item.Name));
+
+        orig = {}; sel = {};
+        depts.forEach((d) => { orig[d.id] = new Set(d.byKey.keys()); sel[d.id] = new Set(orig[d.id]); });
+        targets = new Set([...targets].filter((id) => depts.some((d) => String(d.id) === id)));
+
+        const keepSrc = $('src').value;
+        $('src').innerHTML = depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${d.items.length})</option>`).join('');
+        if (keepSrc && depts.some((d) => String(d.id) === keepSrc)) $('src').value = keepSrc;
+
+        const note = $('note');
+        if (!globals.length) {
+          note.style.display = 'block';
+          note.textContent = 'No global holiday list could be read; only holidays already used by a department are shown.';
+        } else note.style.display = 'none';
+
+        render();
+        status(`Loaded ${depts.length} departments, ${rows.length} holidays.`);
+      } catch (e) {
+        status('Error: ' + e.message);
+      }
+    }
+
+    function render() {
+      const hq = $('hsearch').value.trim().toLowerCase();
+      const dq = $('dsearch').value.trim().toLowerCase();
+      const vRows = rows.filter((r) => !hq || `${r.item.Name} ${holidayDate(r.item)}`.toLowerCase().includes(hq));
+      vDepts = depts.filter((d) => !dq || d.name.toLowerCase().includes(dq));
+
+      const m = $('matrix');
+      const html = [];
+      html.push('<div class="mh corner">Holiday \\ Department</div>');
+      for (const d of vDepts) {
+        const id = String(d.id);
+        const a = [...sel[d.id]].filter((k) => !orig[d.id].has(k)).length;
+        const r = [...orig[d.id]].filter((k) => !sel[d.id].has(k)).length;
+        html.push(`<div class="mh ${targets.has(id) ? 'tgt' : ''}" title="${esc(d.name)}">
+          <label><input type="checkbox" data-tgt="${esc(id)}" ${targets.has(id) ? 'checked' : ''}><span class="n">${esc(d.name)}</span></label>
+          <small>${sel[d.id].size} holiday${sel[d.id].size === 1 ? '' : 's'}${a || r ? ` · +${a}/−${r}` : ''}</small></div>`);
+      }
+      for (const row of vRows) {
+        const h = row.item;
+        html.push(`<div class="ml" title="${esc(h.Name)}">
+          <div class="t"><div class="nm">${esc(h.Name || '(no name)')}${h.IsRecurrent ? ' <span title="Recurring every year">↻</span>' : ''}</div>
+          <div class="dt">${esc(holidayDate(h))}${row.global ? '' : ' · department only'}</div></div>
+          <button class="tx-b" data-radd="${esc(row.key)}" title="Add to ticked departments">+</button>
+          <button class="tx-b" data-rdel="${esc(row.key)}" title="Remove from ticked departments">−</button></div>`);
+        for (const d of vDepts) {
+          const s = sel[d.id].has(row.key), o = orig[d.id].has(row.key);
+          const cls = s && !o ? 'add' : !s && o ? 'del' : s ? 'on' : '';
+          html.push(`<div class="mc ${cls} ${targets.has(String(d.id)) ? 'tgtcol' : ''}" data-d="${esc(d.id)}" data-k="${esc(row.key)}">${s ? '✓' : o ? '✕' : ''}</div>`);
+        }
+      }
+      if (!vRows.length) html.push(`<div class="tx-empty" style="grid-column:1/-1">No holidays found.</div>`);
+      m.innerHTML = `<div class="tx-matrix">${html.join('')}</div>`;
+      m.firstChild.style.setProperty('--cols', `minmax(240px,300px) repeat(${vDepts.length}, minmax(110px,140px))`);
+
+      const ch = changes();
+      $('counts').textContent = `${vRows.length} holidays · ${vDepts.length} departments · ${targets.size} ticked · ${ch.length} department(s) changed`;
+      $('save').disabled = !ch.length;
+    }
+
+    const findDept = (id) => depts.find((d) => String(d.id) === String(id));
+    const targetDepts = () => depts.filter((d) => targets.has(String(d.id)));
+
+    $('matrix').addEventListener('click', (e) => {
+      const tgt = e.target.closest('[data-tgt]');
+      if (tgt) { const id = tgt.dataset.tgt; tgt.checked ? targets.add(id) : targets.delete(id); return render(); }
+      const add = e.target.closest('[data-radd]');
+      const del = e.target.closest('[data-rdel]');
+      if (add || del) {
+        const list = targetDepts();
+        if (!list.length) return alert('Tick one or more departments in the header first.');
+        const k = (add || del).dataset[add ? 'radd' : 'rdel'];
+        list.forEach((d) => (add ? sel[d.id].add(k) : sel[d.id].delete(k)));
+        return render();
+      }
+      const cell = e.target.closest('.mc');
+      if (cell) {
+        const d = findDept(cell.dataset.d);
+        const k = cell.dataset.k;
+        sel[d.id].has(k) ? sel[d.id].delete(k) : sel[d.id].add(k);
+        render();
+      }
+    });
+
+    $('copy').onclick = () => {
+      const src = findDept($('src').value);
+      const list = targetDepts().filter((d) => d !== src);
+      if (!src) return;
+      if (!list.length) return alert('Tick the target departments in the header first.');
+      const replace = $('mode').value === 'replace';
+      list.forEach((d) => {
+        if (replace) sel[d.id] = new Set(sel[src.id]);
+        else sel[src.id].forEach((k) => sel[d.id].add(k));
+      });
+      render();
+      status(`${replace ? 'Replaced' : 'Merged'} holidays of ${src.name} into ${list.length} department(s). Review and click Save.`);
+    };
+    $('tickall').onclick = () => { vDepts.forEach((d) => targets.add(String(d.id))); render(); };
+    $('ticknone').onclick = () => { targets.clear(); render(); };
+    $('revert').onclick = () => { depts.forEach((d) => { sel[d.id] = new Set(orig[d.id]); }); render(); };
+    $('hsearch').oninput = render;
+    $('dsearch').oninput = render;
+    $('reload').onclick = () => {
+      if (changes().length && !confirm('Unsaved changes will be lost. Reload?')) return;
+      load();
+    };
+
+    $('save').onclick = async () => {
+      const ch = changes();
+      if (!ch.length) return;
+      const name = (k) => rowsMap.get(k)?.item.Name || k;
+      const msg = ch.map((c) => `${c.d.name}: ${c.add.length ? '+' + c.add.map(name).join(', +') : ''}${c.add.length && c.del.length ? '  ' : ''}${c.del.length ? '−' + c.del.map(name).join(', −') : ''}`).join('\n');
+      if (!confirm(`Save holiday changes for ${ch.length} department(s)?\n\n${msg}`)) return;
+      $('save').disabled = true;
+      const errors = [];
+      for (let i = 0; i < ch.length; i++) {
+        const d = ch[i].d;
+        status(`Saving ${i + 1}/${ch.length}: ${d.name}`);
+        const items = [...sel[d.id]].map((k) => {
+          if (d.byKey.has(k)) return d.byKey.get(k); // keep this department's own entry as-is
+          const row = rowsMap.get(k);
+          const c = stripOdata(JSON.parse(JSON.stringify(row.item)));
+          delete c.Id; // new entry for this department
+          delete c.Group;
+          return c;
+        });
+        try { await api(`/Groups(${d.id})`, { method: 'PATCH', body: JSON.stringify({ Id: d.id, OfficeHolidays: items }) }); }
+        catch (e) { errors.push(`${d.name}: ${e.message}`); }
+      }
+      await load();
+      status(errors.length ? `Saved ${ch.length - errors.length}/${ch.length}. Errors:\n${errors.join('\n')}` : `Saved holidays for ${ch.length} department(s).`);
+    };
+
+    load();
+    return { isDirty: () => changes().length > 0 };
+  }
+
+  // =====================================================================
+  // Tool registry (add new tools here)
+  // =====================================================================
+  const TOOLS = [
+    { id: 'members', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
+    { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
+    { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
+    { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
+    { id: 'holidays', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
+  ];
+
+  // =====================================================================
+  // Shell
+  // =====================================================================
+  function buildUI() {
+    if (document.getElementById('tx-btn')) return;
+
+    const style = document.createElement('style');
+    style.id = 'tx-style';
+    style.textContent = css;
+    document.head.appendChild(style);
+
+    const btn = document.createElement('button');
+    btn.id = 'tx-btn';
+    btn.title = '3CX Tools';
+    btn.setAttribute('aria-label', '3CX Tools');
+    btn.innerHTML = icon('pencil');
+
+    const overlay = document.createElement('div');
+    overlay.id = 'tx-overlay';
+    overlay.innerHTML = `
+      <div id="tx-modal" role="dialog" aria-label="3CX Tools ${VERSION}">
+        <header>
+          <button id="tx-back" title="Back to the menu" style="display:none">‹ Menu</button>
+          <h2 id="tx-title">3CX Tools</h2>
+          <button id="tx-theme" title="Theme: auto, light or dark"></button>
+          <button id="tx-close" title="Close">×</button>
+        </header>
+        <div id="tx-body"></div>
+      </div>`;
+    document.body.append(btn, overlay);
+
+    const q = (id) => overlay.querySelector('#' + id);
+    let current = null; // { tool, handle }
+
+    // Theme
+    let themeMode = THEME_MODES.includes(lsGet(THEME_KEY)) ? lsGet(THEME_KEY) : 'auto';
+    const applyTheme = () => {
+      overlay.dataset.theme = themeMode === 'auto' ? (pageIsDark() ? 'dark' : 'light') : themeMode;
+      q('tx-theme').textContent = THEME_LABEL[themeMode];
+    };
+    q('tx-theme').onclick = () => {
+      themeMode = THEME_MODES[(THEME_MODES.indexOf(themeMode) + 1) % THEME_MODES.length];
+      lsSet(THEME_KEY, themeMode);
+      applyTheme();
+    };
+    window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themeMode === 'auto') applyTheme(); });
+    applyTheme();
+
+    const leaveOk = () => !(current?.handle?.isDirty?.()) || confirm('Unsaved changes will be lost. Continue?');
+
+    function showHome() {
+      current = null;
+      q('tx-back').style.display = 'none';
+      q('tx-title').textContent = '3CX Tools';
+      q('tx-modal').classList.add('home');
+      q('tx-body').innerHTML = `<div class="tx-home">${TOOLS.map((t) =>
+        `<button class="tx-item" data-tool="${t.id}">${icon(t.icon)}${esc(t.title)}</button>`).join('')}</div>`;
+    }
+
+    function openTool(id) {
+      const tool = TOOLS.find((t) => t.id === id);
+      if (!tool || !leaveOk()) return;
+      q('tx-modal').classList.remove('home');
+      q('tx-back').style.display = '';
+      const setTitle = (t) => { q('tx-title').textContent = t; };
+      setTitle(tool.title);
+      // Fresh container per tool: late responses of a closed tool cannot touch the new one
+      const view = document.createElement('div');
+      view.className = 'tx-view';
+      q('tx-body').replaceChildren(view);
+      current = { tool, handle: tool.mount(view, { openTool, setTitle }) };
+    }
+
+    q('tx-body').addEventListener('click', (e) => {
+      const c = e.target.closest('.tx-item[data-tool]');
+      if (c) openTool(c.dataset.tool);
+    });
+    q('tx-back').onclick = () => { if (leaveOk()) showHome(); };
+
+    const open = () => {
+      applyTheme();
+      overlay.style.display = 'flex';
+      if (!q('tx-body').childElementCount) showHome();
+    };
+    const close = () => {
+      if (!leaveOk()) return;
+      overlay.style.display = 'none';
+      showHome(); // start fresh next time, so data is reloaded
+    };
+    btn.onclick = open;
+    q('tx-close').onclick = close;
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && overlay.style.display === 'flex') close();
+    });
+  }
+
+  // Only inside the 3CX V20 admin console (#/office/...), not on the login page or other sites
+  const tick = () => { if (location.hash.startsWith('#/office')) buildUI(); };
+  window.addEventListener('hashchange', tick);
+  tick();
+})();
