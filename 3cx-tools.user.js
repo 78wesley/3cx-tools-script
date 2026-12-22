@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.8.0
+// @version      3.8.1
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.8.0';
+  const VERSION = '3.8.1';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -821,6 +821,28 @@
   const routeSet = (x) => !!x && Number(x.TrunkId) > 0; // 3CX uses TrunkId -1 for an unconfigured route
   const byPrio = (a, b) => (Number(a.Priority) || 0) - (Number(b.Priority) || 0);
 
+  // 3CX changes the order the way its console does: one rule one place up or down (Pbx.MoveUpDown).
+  // The moves that turn order `from` into order `to`: of the two plans with the fewest moves (moving rules up from
+  // the top, or down from the bottom), the one that moves the fewest different rules, so dragging one rule moves
+  // only that rule.
+  function moveSteps(from, to) {
+    const plan = (up) => {
+      const cur = [...from], steps = [];
+      const ids = up ? to : [...to].reverse();
+      ids.forEach((id, n) => {
+        const target = up ? n : to.length - 1 - n;
+        for (let j = cur.indexOf(id); up ? j > target : j < target; j += up ? -1 : 1) {
+          const k = up ? j - 1 : j + 1;
+          [cur[j], cur[k]] = [cur[k], cur[j]];
+          steps.push({ id, up });
+        }
+      });
+      return steps;
+    };
+    const [a, b] = [plan(true), plan(false)];
+    return new Set(b.map((x) => x.id)).size < new Set(a.map((x) => x.id)).size ? b : a;
+  }
+
   // "100-199, 205" <-> [{From,To}] (extensions) or plain string (number length)
   const rangesToText = (v) => {
     if (v == null) return '';
@@ -1045,20 +1067,33 @@
     $('resetorder').onclick = () => { order = [...savedOrder]; render(); };
     $('saveorder').onclick = async () => {
       const want = [...order];
-      // Reuse the existing priority numbers; renumber 1..n if they are missing or not unique
-      let prios = rules.map((r) => Number(r.Priority)).sort((a, b) => a - b);
-      if (prios.some((p, i) => !Number.isFinite(p) || p === prios[i - 1])) prios = want.map((_, i) => i + 1);
-      const changed = want.map((id, i) => ({ r: byId(id), p: prios[i] })).filter((c) => Number(c.r.Priority) !== c.p);
-      if (!confirm(`Save the new order? This changes the priority of ${plural(changed.length, 'rule')}.`)) return;
       busy = true;
       render();
       let error = '';
-      for (let i = 0; i < changed.length; i++) {
-        const { r, p } = changed[i];
-        status(`Saving order ${i + 1}/${changed.length}: ${r.Name}`);
-        try { await api(`/OutboundRules(${r.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: r.Id, Priority: p }) }); }
-        catch (e) { error = `${r.Name}: ${e.message}`; break; }
-      }
+      try {
+        // Start from the order 3CX has now, not the one loaded earlier
+        status('Reading the order in 3CX...');
+        const now = (await getAll('/OutboundRules?$select=Id,Priority&$orderby=Priority')).sort(byPrio).map((r) => r.Id);
+        if (now.length !== want.length || now.some((id) => !want.includes(id))) {
+          busy = false;
+          await load('Rules were added or deleted in 3CX in the meantime. The list now shows what 3CX has; change the order again.');
+          return;
+        }
+        const steps = moveSteps(now, want);
+        const moved = new Set(steps.map((x) => x.id)).size;
+        if (steps.length && !confirm(`Save the new order? 3CX moves rules one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${plural(moved, 'rule')}.`)) {
+          busy = false;
+          render();
+          status('Order not saved.');
+          return;
+        }
+        for (let i = 0; i < steps.length; i++) {
+          const { id, up } = steps[i];
+          status(`Saving order, move ${i + 1}/${steps.length}: ${byId(id)?.Name} ${up ? 'up' : 'down'}`);
+          try { await api('/OutboundRules/Pbx.MoveUpDown', { method: 'POST', body: JSON.stringify({ up, id }) }); }
+          catch (e) { error = `${byId(id)?.Name}: ${e.message}`; break; }
+        }
+      } catch (e) { error = e.message; }
       busy = false;
       if (!(await load())) return;
       // Check against what 3CX actually stored

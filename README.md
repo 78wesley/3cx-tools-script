@@ -39,7 +39,7 @@ The script only starts on pages of the 3CX admin console (URLs with `#/office/..
 - **Reprovision** asks 3CX to send the phone its configuration again. Use it when a phone doesn't pick up a change. Some phones restart to apply it, which ends calls in progress.
 - **BLF keys**: 3CX keeps a user's whole key layout as one XML text (`Blfs`), so saving writes all keys of a user at once. Before writing, the tool reads the user again and skips users whose keys were changed in 3CX in the meantime; afterwards it reads everything again and reports what 3CX has. A layout the tool can't fully read is left alone, so nothing in it can get lost.
 - **Copying BLF keys** gives each selected user the source's keys on the same buttons and replaces their own keys. A key that watches or dials the user's own extension can be removed with the next keys moving up one button, removed with that button left empty, or kept. In the editor, BLF and speed dial keys point at users only, and shared parking offers the parking spots already used on other phones. Phones show new keys after they are provisioned again; use **Reprovision** in Phone settings if a phone doesn't.
-- **Rule order** is saved by changing each rule's `Priority`. The tool then reloads the rules and tells you if 3CX did not keep the order.
+- **Rule order** is saved the way the 3CX console does it: rules move one place up or down at a time. The tool reads the order in 3CX first, makes the fewest moves needed, then reloads the rules and tells you if 3CX did not keep the order.
 - **A user's department** is the one where the user has a real role. Departments with only the `observers` role, such as all the others for a system owner, are not counted. If several are left, the main department (`PrimaryGroupId`) is used.
 - **Department** in the tester starts at the user's current one. Pick another to see which rule would apply after a move, next to the current result. This changes nothing in 3CX, unless you click **Move user to …** and confirm. A move keeps the user's role; the tool reads the user again afterwards and tells you if the result is not as expected.
 - **Call flow apps** are system-wide and not in a department, so only rules for everyone or for their extension number apply.
@@ -57,7 +57,7 @@ All calls go to `/xapi/v1` with a token from `POST /connect/token`. Requests use
 | User memberships | `Users`, `Groups`, `Queues`, `RingGroups`, status per queue from the web client connection (below) | `PATCH Users` (`QueueStatus`), login per queue over the web client connection |
 | Phone settings | `Users` (`Phones`), `Groups`, `PhoneTemplates` | `PATCH Users` (`Phones`), `POST Users/Pbx.ReprovisionPhone` |
 | BLF keys | `Users` (`Blfs`), `Groups` | `PATCH Users` (`Blfs`) |
-| Outbound rules | `OutboundRules`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules` |
+| Outbound rules | `OutboundRules`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules`, `POST OutboundRules/Pbx.MoveUpDown` |
 | Tester | `OutboundRules`, `OutboundRules/Pbx.GetEmergencyOutboundRules()`, `Trunks`, `Groups`, `Users`, `Peers` (`CallFlowApps` on versions without `Peers`) | `PATCH Users` (`Groups`, `PrimaryGroupId`), only for **Move user** |
 | Holidays | `Groups`, `Holidays` | `PATCH Groups` |
 
