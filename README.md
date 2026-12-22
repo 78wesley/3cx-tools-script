@@ -8,6 +8,7 @@ A Tampermonkey userscript that adds missing bulk configuration features to the *
 |---|---|
 | **Queue & ring group members** | Add or remove many users at once. Filter on department, phone, registration, name or number prefix (`1xx`). |
 | **User memberships** | See which queues and ring groups each user is in, find users without any, and log users in to or out of their queues. |
+| **Phone settings** | See the provisioning settings of every user's IP phone side by side (transfer type, screensaver and backlight timeout, power LED, language, time zone, date and time format, ring tones), change them for many phones at once, and reprovision phones. |
 | **Outbound rules** | Create, edit, multi edit, duplicate, reorder and delete rules. Export and import them, also between PBXes. |
 | **Outbound rule tester** | Enter a number and an extension (user, call flow app, queue, ring group or digital receptionist) to see which rule applies, what each trunk dials, which caller ID is used, and why other rules don't match. |
 | **Department holidays** | Edit holidays for all departments in one matrix and copy them between departments. |
@@ -30,6 +31,9 @@ The script only starts on pages of the 3CX admin console (URLs with `#/office/..
 ## Good to know
 
 - **Queue login/logout** sets the user's overall queue status, so it applies to all queues of that user.
+- **Phone settings** only offers the values that the template of each phone allows. When the selected phones use different templates, a value that some of them don't support is marked *not on all models*, and those phones are left as they are. If the templates can't be read, only values that phones with the same template already use are offered.
+- **Saving phone settings** reads each user again and sends the user's complete phone list back with only the marked settings changed, as the 3CX API has no way to change one phone on its own. Afterwards the tool reads everything again and tells you which phones don't have the new settings yet; those stay marked.
+- **Reprovision** asks 3CX to send the phone its configuration again. Use it when a phone doesn't pick up a change. Some phones restart to apply it, which ends calls in progress.
 - **Rule order** is saved by changing each rule's `Priority`. The tool then reloads the rules and tells you if 3CX did not keep the order.
 - **A user's department** is the one where the user has a real role. Departments with only the `observers` role, such as all the others for a system owner, are not counted. If several are left, the main department (`PrimaryGroupId`) is used.
 - **Department** in the tester starts at the user's current one. Pick another to see which rule would apply after a move, next to the current result. This changes nothing in 3CX, unless you click **Move user to …** and confirm. A move keeps the user's role; the tool reads the user again afterwards and tells you if the result is not as expected.
@@ -46,6 +50,7 @@ All calls go to `/xapi/v1` with a token from `POST /connect/token`. Requests use
 |---|---|---|
 | Members | `Users`, `Groups`, `Queues`, `RingGroups` | `PATCH Queues`, `PATCH RingGroups` |
 | User memberships | `Users`, `Groups`, `Queues`, `RingGroups` | `PATCH Users` (`QueueStatus`) |
+| Phone settings | `Users` (`Phones`), `Groups`, `PhoneTemplates` | `PATCH Users` (`Phones`), `POST Users/Pbx.ReprovisionPhone` |
 | Outbound rules | `OutboundRules`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules` |
 | Tester | `OutboundRules`, `OutboundRules/Pbx.GetEmergencyOutboundRules()`, `Trunks`, `Groups`, `Users`, `Peers` (`CallFlowApps` on versions without `Peers`) | `PATCH Users` (`Groups`, `PrimaryGroupId`), only for **Move user** |
 | Holidays | `Groups`, `Holidays` | `PATCH Groups` |

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.6.2
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships, outbound rules manager and tester, department holidays
+// @version      3.7.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships, phone settings, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.6.2';
+  const VERSION = '3.7.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -152,6 +152,7 @@
     out: '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
     check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
     calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -287,6 +288,10 @@
     .tx-no{color:var(--tx-danger)}
     .tx-list .tx-r.tx-hitrow{background:var(--tx-add)}
 
+    /* Phone settings (wider than the window: the list scrolls sideways) */
+    .tx-list.tx-hs .tx-r{min-width:1560px}
+    .tx-list .tx-r > div.tx-chg{background:var(--tx-add);color:var(--tx-new-fg);font-weight:600}
+
     /* Matrix (holidays) */
     .tx-matrix{display:grid!important;grid-template-columns:var(--cols)!important;width:max-content;min-width:100%}
     .tx-matrix > div{display:block!important;border-bottom:1px solid var(--tx-border-row);border-right:1px solid var(--tx-border-row);padding:6px 8px;background:var(--tx-bg);min-width:0}
@@ -346,23 +351,26 @@
   };
 
   // Each tool asks only for the fields it shows. Later queries are fallbacks for other 3CX versions.
-  const userQueries = (fields, extra, phones) => {
+  // phones: how to expand Phones, or '' for no phones
+  const userQueries = (fields, extra, phones = '') => {
     const base = 'Number,FirstName,LastName' + (fields ? ',' + fields : '');
+    const full = base + (extra ? ',' + extra : '');
     const q = (select, expand) => `/Users?$select=${select}${expand ? `&$expand=${expand}` : ''}&$orderby=Number`;
     const role = '$expand=Rights($select=RoleName)'; // needed to recognise the user's own department
-    const ph = phones ? ',Phones($select=Name,TemplateName,MacAddress)' : '';
+    const ph = phones ? ',' + phones : '';
     return [
-      q(`${base},${extra},PrimaryGroupId`, `Groups($select=GroupId,Name;$filter=${NO_FAVORITES};${role})${ph}`),
-      q(`${base},${extra},PrimaryGroupId`, `Groups($select=GroupId,Name;${role})${ph}`),
-      q(`${base},${extra}`, `Groups($select=GroupId,Name;${role})${ph}`),
-      q(`${base},${extra}`, `Groups($select=GroupId,Name)${ph}`),
+      q(`${full},PrimaryGroupId`, `Groups($select=GroupId,Name;$filter=${NO_FAVORITES};${role})${ph}`),
+      q(`${full},PrimaryGroupId`, `Groups($select=GroupId,Name;${role})${ph}`),
+      q(full, `Groups($select=GroupId,Name;${role})${ph}`),
+      q(full, `Groups($select=GroupId,Name)${ph}`),
       q(base, 'Groups($select=GroupId,Name)'),
       q(base),
     ];
   };
-  const USERS_MEMBERS = userQueries('EmailAddress', 'IsRegistered', true);
-  const USERS_MEMBERSHIPS = userQueries('Id', 'QueueStatus', false);
-  const USERS_TESTER = userQueries('', 'OutboundCallerID', false);
+  const USERS_MEMBERS = userQueries('EmailAddress', 'IsRegistered', 'Phones($select=Name,TemplateName,MacAddress)');
+  const USERS_MEMBERSHIPS = userQueries('Id', 'QueueStatus');
+  const USERS_TESTER = userQueries('', 'OutboundCallerID');
+  const USERS_PHONES = userQueries('Id', '', 'Phones'); // whole phone objects, with all their settings
 
   // Groups also lists departments the user can only look into: for a system owner or admin that is
   // every other department, with the role 'observers'. Those are not departments the user belongs to.
@@ -387,6 +395,7 @@
         return { id: String(id), name: g.Name || depts.find((d) => d.id === id)?.name || '', role: g.Rights?.RoleName };
       }).filter((d) => d.name && !isHiddenDept(d.name))),
       phones: (u.Phones || []).map((p) => p.Name || p.TemplateName || p.MacAddress || 'Phone'),
+      rawPhones: stripOdata(u.Phones || []),
       reg: u.IsRegistered,
       queueStatus: u.QueueStatus,
       callerId: u.OutboundCallerID, // undefined = not returned by this 3CX version
@@ -1937,11 +1946,361 @@
   }
 
   // =====================================================================
+  // Tool: Phone settings (provisioning settings of the users' IP phones)
+  // =====================================================================
+  // Fields of Phone.Settings. A phone's template lists the values it accepts (list); only those are offered.
+  const XFER = { BXfer: 'Blind', AttXfer: 'Attended' };
+  const PHONE_SETTINGS = [
+    { key: 'XferType', label: 'Transfer', long: 'Transfer type', w: '90px' },
+    { key: 'ScreenSaver', label: 'Screensaver', long: 'Screensaver timeout', list: 'ScreenSaverTimeouts', w: 'minmax(105px,.8fr)' },
+    { key: 'Backlight', label: 'Backlight', long: 'Backlight timeout', list: 'BacklightTimeouts', w: 'minmax(105px,.8fr)' },
+    { key: 'PowerLed', label: 'Power LED', list: 'PowerLedSettings', w: 'minmax(110px,.9fr)' },
+    { key: 'PhoneLanguage', label: 'Language', list: 'Languages', w: 'minmax(95px,.8fr)' },
+    { key: 'TimeZone', label: 'Time zone', list: 'TimeZones', w: 'minmax(130px,1fr)' },
+    { key: 'DateFormat', label: 'Date format', list: 'DateFormats', w: 'minmax(100px,.8fr)' },
+    { key: 'TimeFormat', label: 'Time format', list: 'TimeFormats', w: 'minmax(110px,.8fr)' },
+    { key: 'RingTone', label: 'Ring tone', list: 'RingTones', w: 'minmax(95px,.8fr)' },
+    { key: 'QueueRingTone', label: 'Queue ring tone', list: 'QueueRingTones', w: 'minmax(110px,.8fr)' },
+  ];
+  const settingDef = (key) => PHONE_SETTINGS.find((s) => s.key === key);
+  const settingText = (s, v) => (v == null || v === '' ? '' : s.key === 'XferType' ? XFER[v] || String(v) : String(v));
+  // Phone.TemplateName is a file name (yealinkT4x.ph.xml): match template ids with or without the extension
+  const tplKey = (name) => String(name || '').toLowerCase().replace(/(\.ph)?\.xml$/, '');
+  const TEMPLATE_QUERY = '/PhoneTemplates?$select=Id,XferTypeEnabled,' + PHONE_SETTINGS.filter((s) => s.list).map((s) => s.list).join(',');
+
+  function mountPhones(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, model, MAC, value" style="width:250px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Model<select data-r="model" style="max-width:240px"><option value="">All models</option></select></label>
+        <label>Show
+          <select data-r="filter"><option value="all">All phones</option><option value="sel">Selected only</option><option value="changed">Changes only</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-sep"></span>
+        <button data-r="edit">Change settings</button>
+        <button data-r="revert">Undo changes</button>
+        <span class="tx-sep"></span>
+        <button data-r="reprov">Reprovision</button>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list tx-hs" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let phones = [];          // one row per phone: { key, user, raw, set, model, tpl }
+    let seen = new Map();     // template -> setting -> values phones use now (when the template's own list is missing)
+    let pending = new Map();  // phone key -> { setting: new value }
+    let selected = new Set();
+    let shown = [];
+    let lastIdx = null;
+    let sortKey = 'Number';
+    let busy = false;
+
+    const orig = (ph, k) => ph.set[k] ?? null;
+    const now = (ph, k) => { const p = pending.get(ph.key); return p && k in p ? p[k] : orig(ph, k); };
+    const deptName = (u) => u.depts.map((d) => d.name).join(', ');
+    const selPhones = () => phones.filter((ph) => selected.has(ph.key));
+    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+
+    // The values a phone accepts: the list of its template, or else the values phones with the same template use now
+    function allowed(ph, s) {
+      if (s.key === 'XferType') return ph.tpl?.XferTypeEnabled === false ? [] : Object.keys(XFER);
+      const list = ph.tpl?.[s.list];
+      return Array.isArray(list) ? list : [...(seen.get(tplKey(ph.raw.TemplateName))?.get(s.key) || [])];
+    }
+
+    // Mark a change; setting a phone back to its value in 3CX removes the mark
+    function stage(ph, k, v) {
+      const p = { ...pending.get(ph.key) };
+      if (v === orig(ph, k)) delete p[k]; else p[k] = v;
+      if (Object.keys(p).length) pending.set(ph.key, p); else pending.delete(ph.key);
+    }
+
+    // keep: changes to mark again after loading, for the phones where 3CX does not have them yet
+    async function load(message, keep) {
+      status('Loading users, phones and phone templates...');
+      try {
+        const [list, tpls] = await Promise.all([loadUserList(USERS_PHONES), getAll(TEMPLATE_QUERY).catch(() => null)]);
+        const byTpl = new Map((tpls || []).map((t) => [tplKey(t.Id), t]));
+        phones = list.users.flatMap((u) => u.rawPhones.map((p, i) => ({
+          key: `${u.id}:${p.Id ?? 'i' + i}`, user: u, raw: p, set: p.Settings || {},
+          model: p.Name || p.TemplateName || 'Phone', tpl: byTpl.get(tplKey(p.TemplateName)) || null,
+        })));
+        seen = new Map();
+        for (const ph of phones) {
+          const t = tplKey(ph.raw.TemplateName);
+          if (!seen.has(t)) seen.set(t, new Map());
+          for (const s of PHONE_SETTINGS) {
+            const v = orig(ph, s.key);
+            if (v == null || v === '') continue;
+            if (!seen.get(t).has(s.key)) seen.get(t).set(s.key, new Set());
+            seen.get(t).get(s.key).add(v);
+          }
+        }
+        pending = new Map();
+        for (const [k, ch] of keep || []) {
+          const ph = phones.find((x) => x.key === k);
+          if (ph) Object.entries(ch).forEach(([s, v]) => stage(ph, s, v));
+        }
+        selected = new Set([...selected].filter((k) => phones.some((ph) => ph.key === k)));
+        lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
+        const fill = (el, html) => { const v = $(el).value; $(el).innerHTML = html; $(el).value = v; if ($(el).selectedIndex < 0) $(el).selectedIndex = 0; };
+        fill('dept', '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join(''));
+        fill('model', '<option value="">All models</option>' + [...new Set(phones.map((ph) => ph.model))].sort(cmp)
+          .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join(''));
+        const lost = phones.filter((ph) => !ph.tpl).length;
+        const note = !list.feats.phones ? 'This 3CX version did not return the phones of the users.'
+          : !tpls ? 'The phone templates could not be loaded. Only values that phones with the same template use now are offered.'
+          : lost ? `${plural(lost, 'phone')} use a template that was not found. For those, only values that phones with the same template use now are offered.` : '';
+        $('note').textContent = note;
+        $('note').style.display = note ? 'block' : 'none';
+        hidePanel();
+        render();
+        status(message || `${plural(phones.length, 'phone')} of ${plural(new Set(phones.map((ph) => ph.user.id)).size, 'user')}. Tick phones and click Change settings.`);
+        return true;
+      } catch (e) {
+        status('Error: ' + e.message);
+        return false;
+      }
+    }
+
+    function visible() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+      const dept = $('dept').value, model = $('model').value, f = $('filter').value;
+      const sortVal = (ph) => (sortKey === 'Number' ? ph.user.Number : sortKey === 'Name' ? ph.user.name : sortKey === 'Dept' ? deptName(ph.user)
+        : sortKey === 'Model' ? ph.model : settingText(settingDef(sortKey), now(ph, sortKey)));
+      return phones.filter((ph) => {
+        if (q) {
+          if (prefix !== null) { if (!ph.user.Number.startsWith(prefix)) return false; }
+          else {
+            const hay = [ph.user.Number, ph.user.name, deptName(ph.user), ph.model, ph.raw.TemplateName, ph.raw.MacAddress,
+              ...PHONE_SETTINGS.map((s) => settingText(s, now(ph, s.key)))].join(' ').toLowerCase();
+            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+          }
+        }
+        if (dept && !ph.user.depts.some((d) => d.id === dept)) return false;
+        if (model && ph.model !== model) return false;
+        if (f === 'sel' && !selected.has(ph.key)) return false;
+        return f !== 'changed' || pending.has(ph.key);
+      }).sort((a, b) => {
+        const x = sortVal(a), y = sortVal(b);
+        return (!x - !y) || cmp(x, y) || cmp(a.user.Number, b.user.Number); // empty values last
+      });
+    }
+
+    function render() {
+      shown = visible();
+      const arrow = (k) => (sortKey === k ? ' ▲' : '');
+      const head = (k, label, title) => `<div data-sort="${k}"${title ? ` title="${esc(title)}"` : ''}>${esc(label)}${arrow(k)}</div>`;
+      const rows = shown.map((ph) => {
+        const u = ph.user, p = pending.get(ph.key) || {}, s = selected.has(ph.key), d = deptName(u);
+        const cells = PHONE_SETTINGS.map((st) => {
+          const was = settingText(st, orig(ph, st.key));
+          if (st.key in p) {
+            const v = settingText(st, p[st.key]);
+            return `<div class="tx-chg" title="${esc(`${v} (was: ${was || 'not set'})`)}">${esc(v)}</div>`;
+          }
+          return was ? `<div title="${esc(was)}">${esc(was)}</div>` : '<div class="tx-faint" title="Not set in 3CX">–</div>';
+        }).join('');
+        const info = [ph.raw.TemplateName, ph.raw.MacAddress].filter(Boolean).join(' · ');
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${esc(ph.key)}">
+          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
+          <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
+          <div title="${esc(info)}">${esc(ph.model)}</div>${cells}</div>`;
+      }).join('');
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(130px,1fr) ' + PHONE_SETTINGS.map((s) => s.w).join(' '));
+      list.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'User')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
+        PHONE_SETTINGS.map((s) => head(s.key, s.label, s.long)).join('') + '</div>' +
+        (rows || `<div class="tx-empty">${phones.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
+      const n = selected.size;
+      $('counts').textContent = `${shown.length} visible · ${n} selected · ${pending.size} changed`;
+      $('edit').textContent = n > 1 ? `Change ${n} phones` : 'Change settings';
+      $('edit').disabled = !n || busy;
+      $('reprov').disabled = !n || busy || pending.size > 0;
+      $('reprov').title = pending.size ? 'Save or undo your changes first' : 'Send the selected phones their configuration again';
+      for (const r of ['revert', 'save']) $(r).disabled = !pending.size || busy;
+      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    // --- Change settings (only ticked settings change) ---
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      p.scrollTop = 0;
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+
+    function openEdit() {
+      const sel = selPhones();
+      if (!sel.length || busy) return;
+      const field = (s) => {
+        const lists = sel.map((ph) => allowed(ph, s));
+        const values = [...new Set(lists.flat())];
+        // What the selected phones have in 3CX now, most common first; that value is preselected
+        const count = new Map();
+        sel.forEach((ph) => { const v = orig(ph, s.key); count.set(v, (count.get(v) || 0) + 1); });
+        const common = [...count].sort((a, b) => b[1] - a[1]);
+        const inUse = common.slice(0, 4).map(([v, n]) => `${settingText(s, v) || 'not set'} (${n})`).join(', ') + (common.length > 4 ? ', …' : '');
+        const pick = common.find(([v]) => values.includes(v))?.[0];
+        const control = values.length
+          ? `<select data-p="${s.key}" data-for="${s.key}" style="width:100%">${values.map((v) => `<option value="${esc(v)}" ${v === pick ? 'selected' : ''}>${esc(settingText(s, v))}${lists.every((l) => l.includes(v)) ? '' : ' (not on all models)'}</option>`).join('')}</select>`
+          : '<span class="tx-faint">Not available for these phones</span>';
+        return `<label class="tx-inline"><input type="checkbox" data-p="c-${s.key}" ${values.length ? '' : 'disabled'}> ${esc(s.long || s.label)}</label>
+          <div>${control}<div class="tx-faint" style="font-size:12px;margin-top:2px">Now: ${esc(inUse)}</div></div>`;
+      };
+      const half = Math.ceil(PHONE_SETTINGS.length / 2);
+      const models = new Set(sel.map((ph) => ph.model)).size;
+      const P = showPanel(`
+        <div class="tx-panel-h">Change ${plural(sel.length, 'phone')}${models > 1 ? ` (${models} models)` : ''}</div>
+        <div class="tx-muted" style="margin-bottom:8px">Only ticked settings change. The lists show the values the templates of these phones allow.</div>
+        <div class="tx-mecols"><div class="tx-me">${PHONE_SETTINGS.slice(0, half).map(field).join('')}</div>
+          <div class="tx-me">${PHONE_SETTINGS.slice(half).map(field).join('')}</div></div>
+        <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary">Mark changes</button><button data-p="cancel">Cancel</button></div>`);
+      // Picking a value ticks the setting
+      $('panel').querySelectorAll('[data-for]').forEach((el) => {
+        el.addEventListener('change', () => { P('c-' + el.dataset.for).checked = true; });
+      });
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => {
+        const on = PHONE_SETTINGS.filter((s) => P('c-' + s.key).checked);
+        if (!on.length) return alert('Tick at least one setting.');
+        const skipped = new Map();
+        for (const ph of sel) {
+          for (const s of on) {
+            const v = P(s.key).value;
+            if (allowed(ph, s).includes(v)) { stage(ph, s.key, v); continue; }
+            const why = `${ph.model}: ${s.long || s.label} "${settingText(s, v)}"`;
+            skipped.set(why, (skipped.get(why) || 0) + 1);
+          }
+        }
+        hidePanel();
+        render();
+        const marked = sel.filter((ph) => pending.has(ph.key)).length;
+        status(`${plural(marked, 'phone')} with changes, shown in green. Check them and click Save.` +
+          (skipped.size ? `\nNot available on these phones, left as they are:\n${[...skipped].map(([w, n]) => `${w} (${plural(n, 'phone')})`).join('\n')}` : ''));
+      };
+    }
+
+    // --- Save: per user, read the phones again, change only the marked settings and send the whole list back ---
+    $('save').onclick = async () => {
+      if (!pending.size || busy) return;
+      const todo = phones.filter((ph) => pending.has(ph.key));
+      const users = [...new Set(todo.map((ph) => ph.user))];
+      const line = (ph) => `${ph.user.Number} ${ph.user.name}, ${ph.model}: ` + Object.entries(pending.get(ph.key))
+        .map(([k, v]) => `${settingDef(k).label} → ${settingText(settingDef(k), v)}`).join(', ');
+      if (!confirm(`Save the settings of ${plural(todo.length, 'phone')} (${plural(users.length, 'user')})?\n\n${lines(todo, line)}`)) return;
+      const want = new Map(pending);
+      busy = true;
+      hidePanel();
+      render();
+      const errors = [];
+      for (let i = 0; i < users.length; i++) {
+        const u = users[i];
+        status(`Saving ${i + 1}/${users.length}: ${u.Number} ${u.name}`);
+        try {
+          // Read again, so changes made elsewhere in the meantime are kept
+          const fresh = stripOdata(await api(`/Users(${u.id})?$select=Id&$expand=Phones`));
+          if (!Array.isArray(fresh?.Phones)) throw new Error('the phones of this user could not be read');
+          let changed = 0;
+          for (const ph of todo.filter((x) => x.user === u)) {
+            const same = (x) => (ph.raw.Id != null ? x.Id === ph.raw.Id : !!ph.raw.MacAddress && x.MacAddress === ph.raw.MacAddress);
+            const p = fresh.Phones.find(same);
+            if (!p || (ph.raw.MacAddress && p.MacAddress !== ph.raw.MacAddress)) {
+              errors.push(`${u.Number} ${ph.model}: this phone has changed in 3CX. Reload and try again.`);
+              continue;
+            }
+            p.Settings = p.Settings || {};
+            for (const [k, v] of Object.entries(want.get(ph.key))) if (p.Settings[k] !== v) { p.Settings[k] = v; changed++; }
+          }
+          // The user's whole phone list goes back: a phone left out could be removed from the user
+          if (changed) await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, Phones: fresh.Phones }) });
+        } catch (e) { errors.push(`${u.Number} ${u.name}: ${e.message}`); }
+      }
+      busy = false;
+      if (!(await load('Checking...', want))) return;
+      // Report what 3CX now returns, not what was sent
+      const ok = [...want].filter(([k, ch]) => {
+        const ph = phones.find((x) => x.key === k);
+        return ph && Object.entries(ch).every(([s, v]) => orig(ph, s) === v);
+      }).length;
+      status(`${ok} of ${plural(want.size, 'phone')} now have the new settings in 3CX.` +
+        (pending.size ? ` ${plural(pending.size, 'phone')} still marked: Save tries again, Undo changes drops them.` : '') +
+        (ok ? ' If a phone does not show the change, reprovision it.' : '') +
+        (errors.length ? `\n${errors.join('\n')}` : ''));
+    };
+
+    // --- Reprovision: 3CX sends the phone its configuration again ---
+    $('reprov').onclick = async () => {
+      const sel = selPhones();
+      const todo = sel.filter((ph) => ph.raw.MacAddress);
+      if (!todo.length) return alert('The selected phones have no MAC address in 3CX, so they cannot be reprovisioned from here.');
+      if (!confirm(`Reprovision ${plural(todo.length, 'phone')}?\n\n3CX sends each phone its configuration again. Some phones restart to apply it, which ends calls in progress.\n\n` +
+        lines(todo, (ph) => `${ph.user.Number} ${ph.user.name}, ${ph.model}`))) return;
+      busy = true;
+      hidePanel();
+      render();
+      const errors = [];
+      for (let i = 0; i < todo.length; i++) {
+        const ph = todo[i];
+        status(`Reprovisioning ${i + 1}/${todo.length}: ${ph.user.Number} ${ph.model}`);
+        try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: ph.raw.MacAddress }) }); }
+        catch (e) { errors.push(`${ph.user.Number} ${ph.model}: ${e.message}`); }
+      }
+      busy = false;
+      render();
+      status(`3CX accepted the reprovision of ${todo.length - errors.length} of ${plural(todo.length, 'phone')}.` +
+        (sel.length > todo.length ? ` Skipped ${plural(sel.length - todo.length, 'phone')} without a MAC address.` : '') +
+        (errors.length ? `\n${errors.join('\n')}` : ''));
+    };
+
+    // --- Interaction ---
+    $('list').addEventListener('click', (e) => {
+      const th = e.target.closest('[data-sort]');
+      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((ph) => ph.key === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
+      lastIdx = idx;
+      hidePanel(); // an open form belongs to the previous selection
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'model', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((ph) => selected.add(ph.key)); hidePanel(); render(); };
+    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
+    $('edit').onclick = openEdit;
+    $('revert').onclick = () => { pending = new Map(); render(); };
+    $('reload').onclick = () => { if (!pending.size || confirm('Unsaved changes will be lost. Reload?')) load(); };
+
+    load();
+    return { isDirty: () => busy || pending.size > 0 };
+  }
+
+  // =====================================================================
   // Tool registry (add new tools here)
   // =====================================================================
   const TOOLS = [
     { id: 'members', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
     { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
+    { id: 'phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
     { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
     { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
     { id: 'holidays', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
