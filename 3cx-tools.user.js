@@ -1,10 +1,14 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.6.1
+// @version      3.6.2
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
+// @homepageURL  https://github.com/78wesley/3cx-tools-script
+// @supportURL   https://github.com/78wesley/3cx-tools-script/issues
+// @updateURL    https://raw.githubusercontent.com/78wesley/3cx-tools-script/master/3cx-tools.user.js
+// @downloadURL  https://raw.githubusercontent.com/78wesley/3cx-tools-script/master/3cx-tools.user.js
 // @match        https://*/*
 // @grant        none
 // @run-at       document-idle
@@ -13,15 +17,15 @@
 // 3CX Tools
 //  - Uses the XAPI (/xapi/v1) with a token from your existing admin console session.
 //  - Only activates on the 3CX V20 admin console (#/office/...).
-//  - Tip: replace "@match https://*/*" with your own PBX hostnames, e.g.
-//      @match https://pbx.example.com/*
-//      @match https://*.3cx.eu/*
+//  - Updates come from GitHub (@updateURL). An update replaces this file, so don't
+//    edit "@match" here: limit the hosts in Tampermonkey instead (script → Settings →
+//    User matches, e.g. https://pbx.example.com/*, and untick "Original matches").
 
 (function () {
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.6.1';
+  const VERSION = '3.6.2';
   const API = '/xapi/v1';
 
   // =====================================================================

@@ -1,5 +1,7 @@
 # 3CX Tools
 
+[![Install with Tampermonkey](https://img.shields.io/badge/Install-Tampermonkey-00485B?logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/78wesley/3cx-tools-script/master/3cx-tools.user.js)
+
 A Tampermonkey userscript that adds missing bulk configuration features to the **3CX V20** admin console. A small pencil icon in the bottom-right corner opens the menu.
 
 | Tool | What it does |
@@ -16,8 +18,12 @@ It uses your existing admin session, asks for confirmation before bulk changes, 
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
 2. In Chrome or Edge, turn on **Allow User Scripts** in the extension details.
-3. Open `3cx-tools.user.js` on GitHub and click **Raw**. Tampermonkey offers to install it.
-4. Recommended: replace `@match https://*/*` with your own PBX hostnames, for example `@match https://pbx.example.com/*`.
+3. Click **[Install with Tampermonkey](https://raw.githubusercontent.com/78wesley/3cx-tools-script/master/3cx-tools.user.js)**. Tampermonkey opens and offers to install the script.
+4. Recommended: limit the script to your own PBX hostnames. In the Tampermonkey dashboard, open the script, go to **Settings**, add your hosts under **User matches** (for example `https://pbx.example.com/*`) and untick **Original matches**. Don't edit `@match` in the code itself: an update replaces the code and would undo that.
+
+### Updates
+
+Tampermonkey checks GitHub for a new version (once a day by default, or right away via **Utilities → Check for userscript updates**). It installs an update when the `@version` in `3cx-tools.user.js` on `master` is higher than the installed one.
 
 The script only starts on pages of the 3CX admin console (URLs with `#/office/...`). On other sites it does nothing, and it only ever talks to the site it runs on.
 
