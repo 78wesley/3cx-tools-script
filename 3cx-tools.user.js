@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.7.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships, phone settings, outbound rules manager and tester, department holidays
+// @version      3.8.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.7.0';
+  const VERSION = '3.8.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -125,6 +125,128 @@
   }
 
   // =====================================================================
+  // Web client connection: login status per queue (undocumented)
+  // =====================================================================
+  // The XAPI only has a user's overall QueueStatus. The 3CX web client gets the status per queue over its own
+  // connection: a session from /webclient/api/MyPhone/session, requests as protobuf POSTs to
+  // /MyPhone/MPWebService.asmx, and messages as protobuf frames on /ws/webclient. Every message is
+  // {1: message id, <message id>: content}. After request 102 the server sends message 211 with all queues the
+  // user is an agent or manager of, and then a 211 for every change:
+  //   211 {1: 1 = full list / 3 = change, 2: queue*}
+  //   queue {2: queue Id, 4: number, 5: {1: 1 = full list / 3 = change, 2: agent*}}
+  //   agent {2: user Id, 3: extension, 8: 1 = logged in to this queue, 0 = logged out}
+  // Request 132 {1: queue Id, 2: user Id, 3: 1 = log in, 0 = log out} changes one user in one queue, as a queue
+  // manager does in the web client Panel; the change comes back as a 211.
+  // The ids are the XAPI ids. Found by watching the web client (V20 Update 10); a 3CX update can change it,
+  // and then the tool goes on without the status per queue.
+
+  // Minimal protobuf reader: [[field, value]], value is a number (varint) or a Uint8Array (length-delimited)
+  function pbFields(b) {
+    const out = [];
+    let p = 0;
+    const varint = () => {
+      let r = 0, m = 1, x;
+      do { if (p >= b.length) throw new Error('truncated'); x = b[p++]; r += (x & 127) * m; m *= 128; } while (x & 128);
+      return r;
+    };
+    while (p < b.length) {
+      const tag = varint(), f = Math.floor(tag / 8), wt = tag % 8;
+      if (wt === 0) out.push([f, varint()]);
+      else if (wt === 2) { const n = varint(); if (p + n > b.length) throw new Error('truncated'); out.push([f, b.subarray(p, p + n)]); p += n; }
+      else if (wt === 1) p += 8;
+      else if (wt === 5) p += 4;
+      else throw new Error('wire type ' + wt);
+    }
+    return out;
+  }
+  const pbGet = (fields, f) => fields.find(([k]) => k === f)?.[1];
+  const pbAll = (fields, f) => fields.filter(([k]) => k === f).map(([, v]) => v);
+  const pbVarint = (n) => { const o = []; while (n > 127) { o.push((n % 128) | 128); n = Math.floor(n / 128); } o.push(n); return o; };
+  const pbRequest = (id, content = []) => new Uint8Array([8, ...pbVarint(id), ...pbVarint(id * 8 + 2), ...pbVarint(content.length), ...content]);
+
+  // Apply a 211 message to state: Map(queue Id -> Map(user Id -> logged in))
+  function applyQueueAgents(state, msg) {
+    if (pbGet(msg, 1) === 1) state.clear();
+    for (const qb of pbAll(msg, 2)) {
+      const q = pbFields(qb), qid = pbGet(q, 2);
+      if (typeof qid !== 'number') continue;
+      if (!state.has(qid)) state.set(qid, new Map());
+      const list = pbGet(q, 5);
+      if (!(list instanceof Uint8Array)) continue;
+      const l = pbFields(list), agents = state.get(qid);
+      if (pbGet(l, 1) === 1) agents.clear();
+      for (const ab of pbAll(l, 2)) {
+        const a = pbFields(ab), uid = pbGet(a, 2), on = pbGet(a, 8);
+        if (typeof uid === 'number' && typeof on === 'number') agents.set(uid, on === 1);
+      }
+    }
+  }
+
+  // Opens a web client session for the logged-in user and resolves once the full queue list is in.
+  // feed.state stays up to date until feed.close(); onChange runs after each change, onClose if the connection drops.
+  // feed.send(bytes) sends a request; feed.waitFor(test, ms) resolves true once test() holds, false after ms.
+  async function openQueueFeed({ onChange, onClose }) {
+    const token = await getToken();
+    const r = await fetch('/webclient/api/MyPhone/session', {
+      method: 'POST', credentials: 'include',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Webclient', version: '3cx-tools', isHuman: true }),
+    });
+    if (!r.ok) throw new Error(`web client session -> ${r.status}`);
+    const { sessionKey, pass } = await r.json();
+    if (!sessionKey || !pass) throw new Error('web client session: unexpected reply');
+
+    const feed = { state: new Map(), ready: false, closed: false };
+    const ws = new WebSocket(`wss://${location.host}/ws/webclient?sessionId=${encodeURIComponent(sessionKey)}&pass=${encodeURIComponent(pass)}`);
+    ws.binaryType = 'arraybuffer';
+    const waiters = new Set();
+    const settle = (all) => {
+      for (const w of [...waiters]) if (all || w.test()) { waiters.delete(w); clearTimeout(w.timer); w.resolve(!all); }
+    };
+    feed.close = () => { feed.closed = true; settle(true); ws.close(); };
+    feed.waitFor = (test, ms) => new Promise((resolve) => {
+      if (test()) return resolve(true);
+      if (feed.closed) return resolve(false);
+      const w = { test, resolve, timer: setTimeout(() => { waiters.delete(w); resolve(false); }, ms) };
+      waiters.add(w);
+    });
+    const post = async (bytes) => {
+      const res = await fetch('/MyPhone/MPWebService.asmx', {
+        method: 'POST', credentials: 'include', body: bytes,
+        headers: { 'Content-Type': 'application/octet-stream', myphonesession: sessionKey, Authorization: 'Bearer ' + (await getToken()) },
+      });
+      if (!res.ok) throw new Error(`web client request -> ${res.status}`);
+    };
+    feed.send = post;
+
+    await new Promise((resolve, reject) => {
+      const fail = (e) => { clearTimeout(timer); if (!feed.closed) feed.close(); reject(e); };
+      const timer = setTimeout(() => fail(new Error('no queue list from the web client connection')), 10000);
+      ws.onmessage = (e) => {
+        if (typeof e.data === 'string') { if (e.data === 'START') post(pbRequest(102)).catch(fail); return; }
+        let msg;
+        try {
+          const top = pbFields(new Uint8Array(e.data));
+          if (pbGet(top, 1) !== 211 || !(pbGet(top, 211) instanceof Uint8Array)) return;
+          msg = pbFields(pbGet(top, 211));
+          if (!feed.ready && pbGet(msg, 1) !== 1) return; // wait for the full list
+          applyQueueAgents(feed.state, msg);
+        } catch { return; } // a frame this code can't read: skip it
+        if (!feed.ready) { feed.ready = true; clearTimeout(timer); resolve(); } else { settle(false); onChange?.(); }
+      };
+      ws.onerror = () => fail(new Error('web client connection failed'));
+      ws.onclose = () => {
+        const unexpected = !feed.closed;
+        feed.closed = true;
+        settle(true);
+        if (!feed.ready) fail(new Error('web client connection closed'));
+        else if (unexpected) onClose?.();
+      };
+    });
+    return feed;
+  }
+
+  // =====================================================================
   // Helpers
   // =====================================================================
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -152,6 +274,7 @@
     out: '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
     check: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
     calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    grid: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
     phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -260,6 +383,9 @@
     .tx-dot.on{background:#2ea043;opacity:1}
     .tx-badge.off{background:var(--tx-btn-hover);color:var(--tx-muted)}
     .tx-tag{display:inline-block;padding:1px 7px;margin:1px 4px 1px 0;border-radius:4px;background:var(--tx-btn-hover);font-size:12px}
+    .tx-tag .tx-dot{margin-right:5px}
+    .tx-list .tx-tag[data-q]{cursor:pointer}
+    .tx-list .tx-tag[data-q]:hover{box-shadow:inset 0 0 0 1px var(--tx-accent)}
     #tx-overlay .tx-iconbtn{background:none;border:0;padding:4px;color:var(--tx-muted);cursor:pointer;display:block;border-radius:4px}
     #tx-overlay .tx-iconbtn:hover{color:var(--tx-accent);background:var(--tx-btn-hover)}
 
@@ -291,6 +417,13 @@
     /* Phone settings (wider than the window: the list scrolls sideways) */
     .tx-list.tx-hs .tx-r{min-width:1560px}
     .tx-list .tx-r > div.tx-chg{background:var(--tx-add);color:var(--tx-new-fg);font-weight:600}
+
+    /* BLF keys */
+    .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}
+    #tx-overlay .tx-blf select,#tx-overlay .tx-blf input{width:100%}
+    .tx-blf .tx-cs{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:6px}
+    .tx-blfmove{display:flex;gap:4px}
+    #tx-overlay .tx-blfmove button{padding:3px 9px}
 
     /* Matrix (holidays) */
     .tx-matrix{display:grid!important;grid-template-columns:var(--cols)!important;width:max-content;min-width:100%}
@@ -371,6 +504,7 @@
   const USERS_MEMBERSHIPS = userQueries('Id', 'QueueStatus');
   const USERS_TESTER = userQueries('', 'OutboundCallerID');
   const USERS_PHONES = userQueries('Id', '', 'Phones'); // whole phone objects, with all their settings
+  const USERS_BLF = userQueries('Id', 'Blfs');
 
   // Groups also lists departments the user can only look into: for a system owner or admin that is
   // every other department, with the role 'observers'. Those are not departments the user belongs to.
@@ -399,6 +533,7 @@
       reg: u.IsRegistered,
       queueStatus: u.QueueStatus,
       callerId: u.OutboundCallerID, // undefined = not returned by this 3CX version
+      blfs: u.Blfs,
     }));
     return {
       users,
@@ -408,6 +543,7 @@
         depts: data.some((u) => Array.isArray(u.Groups)),
         phones: data.some((u) => Array.isArray(u.Phones)),
         reg: data.some((u) => typeof u.IsRegistered === 'boolean'),
+        blfs: data.some((u) => 'Blfs' in u),
       },
     };
   }
@@ -1610,34 +1746,72 @@
         <button data-r="selall">Check visible</button>
         <button data-r="selnone">Uncheck all</button>
         <span class="tx-sep"></span>
-        <button data-r="login">Log in to queues</button>
-        <button data-r="logout">Log out of queues</button>
+        <button data-r="login">Log in to all queues</button>
+        <button data-r="logout">Log out of all queues</button>
+        <span class="tx-sep"></span>
+        <button data-r="qin">Log in to queue</button>
+        <button data-r="qout">Log out of queue</button>
         <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
       </div>
       <div class="tx-scroll tx-list" data-r="list"></div>
       <div class="tx-foot"><span data-r="status" class="tx-status"></span><span class="sp"></span><button data-r="reload">Reload</button></div>`;
     const $ = refs(root);
     const status = (m) => { $('status').textContent = m; };
-    let users = [], shown = [], selected = new Set(), hasStatus = false, busy = false, lastIdx = null;
+    let users = [], queueList = [], shown = [], selected = new Set(), hasStatus = false, busy = false, lastIdx = null;
+    // Login status per queue, from the web client connection (see openQueueFeed)
+    let feed = null, feedPromise = null, feedError = '', destroyed = false, renderTimer = null;
+
+    // One connection at a time; kept open while the tool is open, so the status stays live
+    function connectFeed() {
+      if (feed && !feed.closed) return Promise.resolve();
+      feedPromise ||= openQueueFeed({
+        onChange: () => { if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; render(); }, 150); },
+        onClose: () => { feedError = 'The live status per queue stopped. Click Reload to reconnect.'; render(); status(feedError); },
+      }).then((f) => {
+        if (destroyed) return f.close();
+        feed = f;
+        feedError = '';
+      }, (e) => { feed = null; feedError = 'Status per queue not available: ' + e.message; })
+        .finally(() => { feedPromise = null; });
+      return feedPromise;
+    }
+
+    // true = logged in to this queue, false = logged out, null = unknown. A user who is logged out of all queues
+    // (QueueStatus) takes no calls from any queue, whatever the queue itself says.
+    function inQueue(u, g) {
+      const on = feed?.state.get(g.id)?.get(u.id);
+      if (on === undefined) return null;
+      return on && u.queueStatus !== 'LoggedOut';
+    }
+
+    function feedSummary() {
+      if (!feed) return feedError || 'Loading the status per queue...';
+      const known = queueList.filter((g) => feed.state.has(g.Id)).length;
+      return `Status per queue (live) for ${known} of ${plural(queueList.length, 'queue')}` +
+        (known < queueList.length ? '. You only see the status of queues you are an agent or manager of.' : '.');
+    }
 
     async function load(message) {
       status('Loading users, queues and ring groups...');
+      const feedReady = connectFeed(); // never rejects; the list does not wait for it
       try {
         const [list, queues, rings] = await Promise.all([
           loadUserList(USERS_MEMBERSHIPS),
           firstWorking(groupQueries('Queues', 'Agents', 'Number')),
           firstWorking(groupQueries('RingGroups', 'Members', 'Number')),
         ]);
+        if (destroyed) return;
         const index = (groups, field) => {
           const m = new Map();
           groups.forEach((g) => (g[field] || []).forEach((x) => {
             const n = String(x.Number);
             if (!m.has(n)) m.set(n, []);
-            m.get(n).push({ num: String(g.Number), name: g.Name });
+            m.get(n).push({ id: g.Id, num: String(g.Number), name: g.Name });
           }));
           return m;
         };
         const q = index(queues, 'Agents'), r = index(rings, 'Members');
+        queueList = queues;
         users = list.users.map((u) => ({ ...u, queues: q.get(u.Number) || [], rings: r.get(u.Number) || [] }));
         hasStatus = users.some((u) => u.queueStatus);
         const fill = (el, html) => { const v = $(el).value; $(el).innerHTML = html; $(el).value = v; if ($(el).selectedIndex < 0) $(el).selectedIndex = 0; };
@@ -1645,25 +1819,45 @@
         fill('dept', '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join(''));
         fill('group', `<option value="">Anything</option><option value="none">No queue or ring group</option>
           <optgroup label="Queues">${opts(queues)}</optgroup><optgroup label="Ring groups">${opts(rings)}</optgroup>`);
-        $('qs').disabled = !hasStatus;
         selected = new Set([...selected].filter((n) => users.some((u) => u.Number === n)));
         lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
+        const summary = () => `${plural(users.length, 'user')}, ${plural(queues.length, 'queue')}, ${plural(rings.length, 'ring group')}.` +
+          (hasStatus ? '' : ' This 3CX version does not return a queue status, so login and logout are off.') + '\n' + feedSummary();
+        $('qs').disabled = !hasStatus && !feed;
         render();
-        status(message || `${plural(users.length, 'user')}, ${plural(queues.length, 'queue')}, ${plural(rings.length, 'ring group')}.` +
-          (hasStatus ? '' : ' This 3CX version does not return a queue status, so login and logout are off.'));
+        status(message || summary());
+        await feedReady;
+        if (destroyed) return;
+        $('qs').disabled = !hasStatus && !feed;
+        render();
+        if (!message) status(summary());
       } catch (e) { status('Error: ' + e.message); }
     }
 
     function render() {
       const q = $('search').value.trim().toLowerCase(), dept = $('dept').value, group = $('group').value, qs = $('qs').value;
+      // With a queue picked under "Member of", the queue status filter looks at that queue only
+      const fq = feed && queueList.find((g) => String(g.Number) === group);
+      const byQueue = fq && feed.state.has(fq.Id) ? { id: fq.Id } : null;
       shown = users.filter((u) => {
         const all = [...u.queues, ...u.rings];
         if (q && !q.split(/\s+/).every((w) => `${u.Number} ${u.name} ${all.map((g) => `${g.num} ${g.name}`).join(' ')}`.toLowerCase().includes(w))) return false;
         if (dept && !u.depts.some((d) => d.id === dept)) return false;
         if (group === 'none' ? all.length : group && !all.some((g) => g.num === group)) return false;
-        return !qs || u.queueStatus === qs;
+        if (!qs) return true;
+        if (byQueue) { const on = inQueue(u, byQueue); return on !== null && on === (qs === 'LoggedIn'); }
+        return u.queueStatus === qs;
       });
       const tags = (gs) => gs.map((g) => `<span class="tx-tag">${esc(g.num)} ${esc(g.name)}</span>`).join('') || '<span class="tx-faint">–</span>';
+      // A queue with a live status can be clicked: it logs the user in to or out of that queue only
+      const queueTags = (u) => u.queues.map((g) => {
+        const on = inQueue(u, g);
+        if (on === null) return `<span class="tx-tag" title="No live status: you are not an agent or manager of this queue">${esc(g.num)} ${esc(g.name)}</span>`;
+        const set = feed.state.get(g.id).get(u.id); // the queue's own setting, without the overall status
+        const why = on ? 'Logged in to this queue' : !set ? 'Logged out of this queue' : 'Logged out of all queues (this queue itself is on)';
+        const click = feed.closed || busy ? '' : set ? ' Click to log out of this queue.' : ' Click to log in to this queue.';
+        return `<span class="tx-tag" ${click ? `data-q="${esc(g.id)}"` : ''} title="${why}.${click}"><span class="tx-dot ${on ? 'on' : ''}"></span>${esc(g.num)} ${esc(g.name)}</span>`;
+      }).join('') || '<span class="tx-faint">–</span>';
       const list = $('list');
       list.style.setProperty('--cols', '38px 70px minmax(140px,1fr) minmax(110px,.8fr) minmax(200px,1.8fr) minmax(180px,1.4fr) 110px');
       list.innerHTML = `<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Queues</div><div>Ring groups</div><div>Queue status</div></div>` +
@@ -1673,11 +1867,60 @@
           return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-n="${esc(u.Number)}">
             <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
             <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
-            <div class="tx-wrap">${tags(u.queues)}</div><div class="tx-wrap">${tags(u.rings)}</div><div>${st}</div></div>`;
+            <div class="tx-wrap">${queueTags(u)}</div><div class="tx-wrap">${tags(u.rings)}</div><div>${st}</div></div>`;
         }).join('') || '<div class="tx-empty">No users match the filters.</div>');
       $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
       for (const r of ['login', 'logout']) $(r).disabled = !selected.size || !hasStatus || busy;
+      // Log in to / out of one queue: the queue picked under "Member of", only with its live status
+      const pq = queueList.find((g) => String(g.Number) === group);
+      const why = !pq ? 'Pick a queue under Member of first, or click a queue in the list.'
+        : !feed || feed.closed ? feedError || 'Waiting for the live status per queue...'
+        : !byQueue ? `There is no live status for queue ${pq.Number}: you are not an agent or manager of it.` : '';
+      $('qin').textContent = pq ? `Log in to ${pq.Number}` : 'Log in to queue';
+      $('qout').textContent = pq ? `Log out of ${pq.Number}` : 'Log out of queue';
+      $('qin').title = why || `Log the selected users in to queue ${pq.Number} ${pq.Name || ''}; their other queues stay as they are`;
+      $('qout').title = why || `Log the selected users out of queue ${pq.Number} ${pq.Name || ''}; their other queues stay as they are`;
+      for (const r of ['qin', 'qout']) $(r).disabled = !!why || !selected.size || busy;
       $('reload').disabled = busy;
+    }
+
+    // Log users in to or out of one queue, over the web client connection. Each change counts as done once the
+    // live status shows it. picked: the users to change (the selection, or the user whose queue was clicked).
+    async function setQueueLogin(g, picked, on) {
+      if (!g || !feed || feed.closed || !feed.state.has(g.Id) || busy) return;
+      const word = on ? 'in to' : 'out of';
+      const name = `${g.Number} ${g.Name || ''}`.trim();
+      const agents = () => feed?.state.get(g.Id);
+      const members = picked.filter((u) => u.queues.some((x) => x.id === g.Id));
+      const todo = members.filter((u) => agents()?.get(u.id) !== on);
+      const skipped = picked.length - members.length;
+      if (!todo.length) return alert(`Nothing to do: the selected users are already logged ${word} queue ${name}` + (skipped ? ' or are not in it.' : '.'));
+      const ask = picked.length === 1
+        ? `Log ${todo[0].Number} ${todo[0].name} ${word} queue ${name}? Their other queues stay as they are.`
+        : `Log ${plural(todo.length, 'user')} ${word} queue ${name}? Their other queues stay as they are.` +
+          (skipped ? `\n${plural(skipped, 'selected user')} not in this queue will be skipped.` : '') +
+          `\n\n${todo.map((u) => `${u.Number} ${u.name}`).join('\n')}`;
+      if (!confirm(ask)) return;
+      busy = true;
+      render();
+      const errors = [];
+      for (let i = 0; i < todo.length; i++) {
+        const u = todo[i];
+        status(`Logging ${word} ${g.Number} ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
+        try {
+          await feed.send(pbRequest(132, [8, ...pbVarint(g.Id), 16, ...pbVarint(u.id), 24, on ? 1 : 0]));
+          if (!(await feed.waitFor(() => agents()?.get(u.id) === on, 5000))) errors.push(`${u.Number}: 3CX did not confirm the change.`);
+        } catch (e) { errors.push(`${u.Number}: ${e.message}`); }
+      }
+      busy = false;
+      await load('Checking...'); // the overall queue status (XAPI) can change with it
+      if ($('status').textContent.startsWith('Error')) return;
+      // Report what 3CX now shows, not what was sent
+      const done = todo.filter((t) => agents()?.get(t.id) === on);
+      const allOut = done.filter((t) => users.find((u) => u.Number === t.Number)?.queueStatus === 'LoggedOut').length;
+      status(`${done.length} of ${plural(todo.length, 'user')} now logged ${word} queue ${name}.` +
+        (on && allOut ? ` ${allOut} of them still ${allOut === 1 ? 'shows' : 'show'} as logged out of all queues in the Queue status column.` : '') +
+        (errors.length ? `\n${errors.join('\n')}` : ''));
     }
 
     async function setStatus(value) {
@@ -1705,6 +1948,12 @@
     $('list').addEventListener('click', (e) => {
       const row = e.target.closest('.tx-row');
       if (!row || busy) return;
+      const tag = e.target.closest('[data-q]');
+      if (tag) { // a queue of this user: log in to or out of that queue only
+        const u = users.find((x) => x.Number === row.dataset.n), g = queueList.find((x) => String(x.Id) === tag.dataset.q);
+        if (u && g) setQueueLogin(g, [u], !feed?.state.get(g.Id)?.get(u.id));
+        return;
+      }
       const idx = shown.findIndex((u) => u.Number === row.dataset.n);
       const on = !selected.has(row.dataset.n);
       const [a, b] = e.shiftKey && lastIdx !== null ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
@@ -1718,9 +1967,16 @@
     $('selnone').onclick = () => { selected.clear(); render(); };
     $('login').onclick = () => setStatus('LoggedIn');
     $('logout').onclick = () => setStatus('LoggedOut');
+    const pickedQueue = () => queueList.find((x) => String(x.Number) === $('group').value);
+    const selectedUsers = () => users.filter((u) => selected.has(u.Number));
+    $('qin').onclick = () => setQueueLogin(pickedQueue(), selectedUsers(), true);
+    $('qout').onclick = () => setQueueLogin(pickedQueue(), selectedUsers(), false);
     $('reload').onclick = () => load();
     load();
-    return { isDirty: () => busy };
+    return {
+      isDirty: () => busy,
+      destroy: () => { destroyed = true; clearTimeout(renderTimer); feed?.close(); },
+    };
   }
 
   // =====================================================================
@@ -2295,12 +2551,470 @@
   }
 
   // =====================================================================
+  // Tool: BLF keys (editor + copier)
+  // =====================================================================
+  // 3CX keeps a user's whole key layout as one XML text in Users.Blfs, for example:
+  //   <PhoneDevice><BLFS><BLF ID="32" BLFNo="3" BLFType="BLF" BLFTypeID="0">101</BLF>...</BLFS></PhoneDevice>
+  // BLFNo is the button, from 1, with gaps: a button left at its default is not written. ID is what the key points
+  // at: the user Id for BLF and speed dial keys, the parking spot for shared parking, LOGGEDINQUEUE or
+  // LOGGEDOUTQUEUE for queue login, -1 for nothing. A custom speed dial holds the number and the name, one per line.
+  // 3CX does not document this; it follows layouts read from real systems. A layout with anything else in it is
+  // not changed by this tool, so nothing in it can get lost.
+  const BLF_KINDS = [
+    { kind: 'BLF', id: 0, label: 'BLF' },
+    { kind: 'SpeedDial', id: 1, label: 'Speed dial' },
+    { kind: 'CustomSpeedDial', id: 2, label: 'Custom speed dial' },
+    { kind: 'SharedParking', id: 3, label: 'Shared parking' },
+    { kind: 'QueueLogin', id: 4, label: 'Queue login' },
+    { kind: 'ProfileStatus', id: 5, label: 'Status profile' },
+    { kind: 'Line', id: 6, label: 'Line' },
+  ];
+  const blfKind = (kind) => BLF_KINDS.find((x) => x.kind === kind);
+  const QUEUE_KEYS = { LOGGEDINQUEUE: 'Log in to queues', LOGGEDOUTQUEUE: 'Log out of queues' };
+  const BLF_ATTRS = ['ID', 'BLFNo', 'BLFType', 'BLFTypeID'];
+
+  // [{ no, kind, typeId, id, value }] sorted by button; [] for no keys; null if the text is not a layout as above
+  function parseBlfs(text) {
+    if (text == null || !String(text).trim()) return [];
+    const doc = new DOMParser().parseFromString(String(text), 'application/xml');
+    const root = doc.documentElement;
+    if (!root || root.nodeName !== 'PhoneDevice' || doc.getElementsByTagName('parsererror').length || root.attributes.length) return null;
+    const parts = [...root.children];
+    if (parts.length > 1 || parts.some((e) => e.nodeName !== 'BLFS' || e.attributes.length)) return null;
+    const keys = [];
+    for (const el of parts.length ? [...parts[0].children] : []) {
+      if (el.nodeName !== 'BLF' || el.children.length || [...el.attributes].some((a) => !BLF_ATTRS.includes(a.name))) return null;
+      const no = Number(el.getAttribute('BLFNo')), typeId = Number(el.getAttribute('BLFTypeID'));
+      if (!Number.isInteger(no) || no < 0 || !Number.isInteger(typeId) || keys.some((k) => k.no === no)) return null;
+      keys.push({ no, kind: el.getAttribute('BLFType') || '', typeId, id: el.getAttribute('ID') ?? '-1', value: el.textContent });
+    }
+    return keys.sort((a, b) => a.no - b.no);
+  }
+
+  // Written the way 3CX writes it: attributes in this order, <BLF ... /> for a key without a value, newlines as they are
+  // (quotes only in attributes, as .NET writes XML)
+  const xmlText = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const xmlAttr = (s) => xmlText(s).replace(/"/g, '&quot;');
+  function renderBlfs(keys) {
+    if (!keys.length) return '<PhoneDevice><BLFS /></PhoneDevice>';
+    return '<PhoneDevice><BLFS>' + [...keys].sort((a, b) => a.no - b.no).map((k) => {
+      const head = `<BLF ID="${xmlAttr(k.id || '-1')}" BLFNo="${k.no}" BLFType="${xmlAttr(k.kind)}" BLFTypeID="${blfKind(k.kind)?.id ?? k.typeId}"`;
+      return k.value ? `${head}>${xmlText(k.value)}</BLF>` : `${head} />`;
+    }).join('') + '</BLFS></PhoneDevice>';
+  }
+  const blfSig = (keys) => JSON.stringify([...keys].sort((a, b) => a.no - b.no).map((k) => [k.no, k.kind, String(k.id), k.value]));
+  const sameKeys = (a, b) => blfSig(a) === blfSig(b);
+
+  function blfText(k) {
+    const v = String(k.value || '');
+    if (k.kind === 'BLF') return `BLF ${v}`;
+    if (k.kind === 'SpeedDial') return `Speed dial ${v}`;
+    if (k.kind === 'CustomSpeedDial') {
+      const [num, ...name] = v.split('\n');
+      return `Speed dial ${num}${name.filter(Boolean).length ? ` (${name.filter(Boolean).join(' ')})` : ''}`;
+    }
+    if (k.kind === 'SharedParking') return `Parking ${v}`;
+    if (k.kind === 'QueueLogin') return QUEUE_KEYS[k.id] || 'Queue login';
+    if (k.kind === 'ProfileStatus') return `Status profile ${v}`;
+    if (k.kind === 'Line') return 'Line';
+    return `${k.kind} ${v}`.trim();
+  }
+
+  // A key that watches or dials the user's own extension
+  const ownKey = (k, u) => (k.kind === 'BLF' || k.kind === 'SpeedDial') && (String(k.value).trim() === u.Number || String(k.id) === String(u.id));
+  // mode: 'shift' = remove and move the next keys up one button, 'gap' = remove and leave the button at its default, 'keep'
+  function dropOwnKeys(keys, u, mode) {
+    const own = keys.filter((k) => ownKey(k, u));
+    if (mode === 'keep' || !own.length) return { keys, count: 0 };
+    const out = keys.filter((k) => !ownKey(k, u)).map((k) => ({ ...k }));
+    if (mode === 'shift') own.map((k) => k.no).sort((a, b) => b - a).forEach((no) => out.forEach((k) => { if (k.no > no) k.no -= 1; }));
+    return { keys: out, count: own.length };
+  }
+
+  function mountBlf(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, key" style="width:230px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Show
+          <select data-r="filter"><option value="all">All users</option><option value="sel">Selected only</option><option value="changed">Changes only</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-sep"></span>
+        <button data-r="copy">Copy keys to selected</button>
+        <button data-r="revert">Undo changes</button>
+        <span class="tx-muted" style="margin-left:6px">The pencil opens one user's keys</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let users = [];           // from loadUserList, plus keys: the layout in 3CX, or null if it could not be read
+    let pending = new Map();  // user id -> keys to save
+    let selected = new Set(); // user ids
+    let parking = new Map();  // shared parking spot -> its ID, from the layouts of all users
+    let shown = [];
+    let lastIdx = null;
+    let busy = false;
+    let editor = null;        // { u, draft } while one user's keys are open
+
+    const now = (u) => pending.get(u.id) ?? u.keys;
+    const byNumber = (n) => users.find((u) => u.Number === String(n).trim());
+    const deptName = (u) => u.depts.map((d) => d.name).join(', ');
+    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+
+    function stage(u, keys) {
+      if (sameKeys(keys, u.keys)) pending.delete(u.id); else pending.set(u.id, keys);
+    }
+
+    // keep: changes to mark again after loading, for the users where 3CX does not have them yet
+    async function load(message, keep) {
+      status('Loading users and their keys...');
+      try {
+        const list = await loadUserList(USERS_BLF);
+        users = list.users.map((u) => ({ ...u, keys: parseBlfs(u.blfs) }));
+        parking = new Map();
+        users.forEach((u) => (u.keys || []).forEach((k) => { if (k.kind === 'SharedParking' && k.value) parking.set(k.value, k.id); }));
+        pending = new Map();
+        for (const [id, keys] of keep || []) {
+          const u = users.find((x) => x.id === id);
+          if (u?.keys) stage(u, keys);
+        }
+        selected = new Set([...selected].filter((id) => users.some((u) => u.id === id)));
+        lastIdx = null;
+        const keepDept = $('dept').value;
+        $('dept').innerHTML = '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+        $('dept').value = keepDept;
+        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+        const unreadable = users.filter((u) => !u.keys).length;
+        const note = !list.feats.blfs ? 'This 3CX version did not return the BLF keys of the users, so there is nothing to show.'
+          : unreadable ? `The keys of ${plural(unreadable, 'user')} could not be read. This tool leaves those users alone; change their keys in 3CX.` : '';
+        $('note').textContent = note;
+        $('note').style.display = note ? 'block' : 'none';
+        closePanel();
+        render();
+        status(message || `${plural(users.length, 'user')}, ${plural(users.filter((u) => u.keys?.length).length, 'user')} with keys. Tick users and use Copy keys, or click the pencil to edit one user.`);
+        return true;
+      } catch (e) {
+        status('Error: ' + e.message);
+        return false;
+      }
+    }
+
+    function visible() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+      const dept = $('dept').value, f = $('filter').value;
+      return users.filter((u) => {
+        if (q) {
+          if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
+          else {
+            const hay = [u.Number, u.name, deptName(u), ...(now(u) || []).map(blfText)].join(' ').toLowerCase();
+            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+          }
+        }
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        if (f === 'sel' && !selected.has(u.id)) return false;
+        return f !== 'changed' || pending.has(u.id);
+      }).sort((a, b) => cmp(a.Number, b.Number));
+    }
+
+    function keyTags(u) {
+      const keys = now(u);
+      if (!keys) return '<span class="tx-no">Could not be read. Change these keys in 3CX.</span>';
+      return keys.map((k) => `<span class="tx-tag" title="Button ${k.no}: ${esc(blfText(k))}"><b>${k.no}</b> ${esc(blfText(k))}</span>`).join('') ||
+        '<span class="tx-faint">No keys</span>';
+    }
+
+    function render() {
+      shown = visible();
+      const rows = shown.map((u) => {
+        const s = selected.has(u.id), ch = pending.has(u.id), d = deptName(u);
+        const was = ch ? ` title="${esc('Not saved yet. In 3CX now: ' + ((u.keys || []).map((k) => `${k.no} ${blfText(k)}`).join(', ') || 'no keys'))}"` : '';
+        return `<div class="tx-r tx-row ${ch ? 'add' : s ? 'sel' : ''}" data-k="${u.id}">
+          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
+          <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
+          <div class="tx-wrap"${was}>${keyTags(u)}</div>
+          <div>${u.keys ? `<button class="tx-iconbtn" data-edit="${u.id}" title="Edit the keys of ${esc(u.Number)}" aria-label="Edit keys">${icon('pencil', 15)}</button>` : ''}</div></div>`;
+      }).join('');
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 70px minmax(140px,1fr) minmax(110px,.8fr) minmax(300px,3fr) 48px');
+      list.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Keys (button and what it does)</div><div></div></div>' +
+        (rows || `<div class="tx-empty">${users.length ? 'No users match the filters.' : 'No users found.'}</div>`);
+      $('counts').textContent = `${shown.length} visible · ${selected.size} selected · ${pending.size} changed`;
+      $('copy').disabled = !selected.size || busy;
+      for (const r of ['revert', 'save']) $(r).disabled = !pending.size || busy;
+      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    // --- Panel (editor or copier) ---
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      p.scrollTop = 0;
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    function closePanel() {
+      editor = null;
+      $('panel').style.display = 'none';
+      $('panel').innerHTML = '';
+    }
+    const editorDirty = () => !!editor && !sameKeys(editor.draft, now(editor.u));
+    const panelOk = () => !editorDirty() || confirm('Discard the changes to the keys you are editing?');
+
+    // --- Editor: one user's keys ---
+    function openEditor(u) {
+      if (!u?.keys || busy || !panelOk()) return;
+      editor = { u, draft: now(u).map((k) => ({ ...k })) };
+      drawEditor();
+    }
+
+    function valueControl(k, i) {
+      const at = `data-i="${i}"`;
+      if (k.kind === 'BLF' || k.kind === 'SpeedDial') {
+        return `<input ${at} data-f="num" list="tx-blf-users" value="${esc(k.value)}" placeholder="Extension of a user" aria-label="Extension">`;
+      }
+      if (k.kind === 'CustomSpeedDial') {
+        const [num = '', first = '', last = ''] = String(k.value).split('\n');
+        return `<div class="tx-cs"><input ${at} data-f="c0" value="${esc(num)}" placeholder="Number" aria-label="Number">` +
+          `<input ${at} data-f="c1" value="${esc(first)}" placeholder="First name" aria-label="First name">` +
+          `<input ${at} data-f="c2" value="${esc(last)}" placeholder="Last name" aria-label="Last name"></div>`;
+      }
+      if (k.kind === 'SharedParking') {
+        const spots = [...parking.keys()].sort(cmp);
+        if (!spots.length) return '<span class="tx-faint">No parking spots found on other phones</span>';
+        return `<select ${at} data-f="park" aria-label="Parking spot">${spots.includes(k.value) ? '' : '<option value="">Pick a parking spot</option>'}` +
+          spots.map((s) => `<option value="${esc(s)}" ${s === k.value ? 'selected' : ''}>${esc(s)}</option>`).join('') + '</select>';
+      }
+      if (k.kind === 'QueueLogin') {
+        return `<select ${at} data-f="queue" aria-label="Queue key">${Object.entries(QUEUE_KEYS).map(([id, t]) =>
+          `<option value="${id}" ${id === k.id ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+      }
+      if (k.kind === 'ProfileStatus') {
+        const vals = [...new Set(['0', '1', '2', '3', '4', String(k.value)])];
+        return `<select ${at} data-f="profile" aria-label="Status profile">${vals.map((v) =>
+          `<option value="${esc(v)}" ${v === String(k.value) ? 'selected' : ''}>Status profile ${esc(v)}</option>`).join('')}</select>`;
+      }
+      if (k.kind === 'Line') return '<span class="tx-faint">–</span>';
+      return `<span class="tx-faint" title="This type is kept as it is">${esc(k.value)}</span>`;
+    }
+
+    function drawEditor() {
+      const { u, draft } = editor;
+      const kinds = (k, i) => `<select data-i="${i}" data-f="kind" aria-label="Type">` +
+        (blfKind(k.kind) ? '' : `<option selected>${esc(k.kind)}</option>`) +
+        BLF_KINDS.map((x) => `<option value="${x.kind}" ${x.kind === k.kind ? 'selected' : ''}>${x.label}</option>`).join('') + '</select>';
+      const P = showPanel(`
+        <div class="tx-panel-h">Keys of ${esc(u.Number)} ${esc(u.name)}</div>
+        <div class="tx-blf">
+          <span class="tx-muted">Button</span><span class="tx-muted">Type</span><span class="tx-muted">What it does</span><span></span>
+          ${draft.map((k, i) => `<b>${k.no}</b>${kinds(k, i)}<div>${valueControl(k, i)}</div>
+            <div class="tx-blfmove"><button data-i="${i}" data-a="up" title="One button up" aria-label="Up" ${k.no <= 1 ? 'disabled' : ''}>↑</button><button data-i="${i}" data-a="down" title="One button down" aria-label="Down">↓</button><button data-i="${i}" data-a="del" class="tx-danger" title="Remove this key: the button goes back to its default" aria-label="Remove">✕</button></div>`).join('')}
+        </div>
+        ${draft.length ? '' : '<div class="tx-faint" style="margin:6px 0">No keys. Buttons without a key keep their default.</div>'}
+        <datalist id="tx-blf-users">${users.map((x) => `<option value="${esc(x.Number)}">${esc(x.name)}</option>`).join('')}</datalist>
+        <div class="tx-prow" style="margin:12px 0 0">
+          <button data-p="add">Add key</button><span class="sp"></span>
+          <span class="tx-no" data-p="msg"></span>
+          <button data-p="done" class="tx-primary">Mark changes</button><button data-p="cancel">Cancel</button>
+        </div>`);
+      P('add').onclick = () => {
+        draft.push({ no: Math.max(0, ...draft.map((k) => k.no)) + 1, kind: 'BLF', typeId: 0, id: '-1', value: '' });
+        drawEditor();
+      };
+      P('cancel').onclick = () => { if (panelOk()) closePanel(); };
+      P('done').onclick = () => {
+        const errors = finishDraft();
+        if (errors.length) { P('msg').textContent = errors.join(' '); return; }
+        stage(u, editor.draft);
+        closePanel();
+        render();
+        status(pending.has(u.id) ? `Keys of ${u.Number} marked, shown in green. Click Save to write them to 3CX.` : `The keys of ${u.Number} are the same as in 3CX.`);
+      };
+    }
+
+    // Edits in the editor, applied to the draft straight away
+    $('panel').addEventListener('change', (e) => {
+      if (!editor || e.target.dataset.i == null) return;
+      const k = editor.draft[Number(e.target.dataset.i)], v = e.target.value, f = e.target.dataset.f;
+      if (f === 'kind') {
+        const was = k.kind;
+        Object.assign(k, { kind: v, typeId: blfKind(v)?.id ?? k.typeId, id: '-1' });
+        if (!((was === 'BLF' || was === 'SpeedDial') && (v === 'BLF' || v === 'SpeedDial'))) k.value = '';
+        if (v === 'QueueLogin') Object.assign(k, { id: 'LOGGEDINQUEUE', value: 'DEFINED BY ID' });
+        if (v === 'ProfileStatus') k.value = '0';
+        if (v === 'SharedParking' && parking.size) { const s = [...parking.keys()].sort(cmp)[0]; Object.assign(k, { value: s, id: parking.get(s) }); }
+        return drawEditor();
+      }
+      if (f === 'num') k.value = v.trim();
+      if (f === 'queue') k.id = v;
+      if (f === 'profile') k.value = v;
+      if (f === 'park') Object.assign(k, { value: v, id: parking.get(v) ?? '-1' });
+      if (/^c\d$/.test(f)) {
+        const parts = String(k.value).split('\n');
+        while (parts.length < 3) parts.push('');
+        parts[Number(f[1])] = f === 'c0' ? v.trim() : v;
+        while (parts.length > 1 && parts[parts.length - 1] === '') parts.pop();
+        k.value = parts.join('\n');
+      }
+    });
+    $('panel').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-a]');
+      if (!editor || !b) return;
+      const draft = editor.draft, k = draft[Number(b.dataset.i)];
+      if (b.dataset.a === 'del') draft.splice(draft.indexOf(k), 1);
+      else {
+        // Move one button; a key that is already there takes this key's place
+        const to = k.no + (b.dataset.a === 'up' ? -1 : 1);
+        if (to < 1) return;
+        const other = draft.find((x) => x.no === to);
+        if (other) other.no = k.no;
+        k.no = to;
+        draft.sort((a, c) => a.no - c.no);
+      }
+      drawEditor();
+    });
+
+    // Check the draft and point BLF and speed dial keys at the user they name. Returns the problems.
+    function finishDraft() {
+      const { u, draft } = editor;
+      const errors = [];
+      for (const k of draft) {
+        if (k.kind === 'BLF' || k.kind === 'SpeedDial') {
+          const target = byNumber(k.value);
+          const old = (u.keys || []).find((x) => x.kind === k.kind && x.value === k.value);
+          if (target) k.id = String(target.id);
+          else if (old) k.id = old.id; // unchanged key that points at something else than a user: keep it
+          else errors.push(`Button ${k.no}: ${k.value ? `no user has extension ${k.value}.` : 'enter an extension.'}`);
+        }
+        if (k.kind === 'CustomSpeedDial' && !String(k.value).split('\n')[0]) errors.push(`Button ${k.no}: enter a number.`);
+        if (k.kind === 'SharedParking' && (!k.value || k.id === '-1')) errors.push(`Button ${k.no}: pick a parking spot.`);
+      }
+      return errors;
+    }
+
+    // --- Copier ---
+    $('copy').onclick = () => {
+      if (busy || !selected.size || !panelOk()) return;
+      editor = null;
+      const sources = users.filter((u) => now(u)?.length);
+      if (!sources.length) return alert('None of the users has keys to copy.');
+      const P = showPanel(`
+        <div class="tx-panel-h">Copy keys to ${plural(selected.size, 'selected user')}</div>
+        <div class="tx-muted" style="margin-bottom:8px">Each selected user gets these keys on the same buttons. Their own keys are replaced.</div>
+        <div class="tx-prow">
+          <label>Copy the keys of<select data-p="src" style="min-width:240px"><option value="">Pick a user</option>${sources.map((u) =>
+            `<option value="${u.id}">${esc(u.Number)} ${esc(u.name)} (${plural(now(u).length, 'key')})</option>`).join('')}</select></label>
+          <label>A key for the user's own extension<select data-p="own">
+            <option value="shift">Remove it and move the next keys up</option>
+            <option value="gap">Remove it and leave the button empty</option>
+            <option value="keep">Keep it</option></select></label>
+        </div>
+        <div data-p="preview" style="margin-bottom:10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary" disabled>Mark changes</button><button data-p="cancel">Cancel</button></div>`);
+      const src = () => users.find((u) => String(u.id) === P('src').value);
+      P('src').onchange = () => {
+        const s = src();
+        P('go').disabled = !s;
+        P('preview').innerHTML = s ? now(s).map((k) => `<span class="tx-tag"><b>${k.no}</b> ${esc(blfText(k))}</span>`).join('') : '';
+      };
+      P('cancel').onclick = closePanel;
+      P('go').onclick = () => {
+        const s = src(), mode = P('own').value;
+        if (!s) return;
+        const targets = users.filter((u) => selected.has(u.id) && u !== s);
+        const unreadable = targets.filter((u) => !u.keys);
+        let own = 0;
+        for (const t of targets.filter((u) => u.keys)) {
+          const r = dropOwnKeys(now(s).map((k) => ({ ...k })), t, mode);
+          own += r.count;
+          stage(t, r.keys);
+        }
+        closePanel();
+        render();
+        const changed = targets.filter((u) => pending.has(u.id)).length;
+        status(`Keys of ${s.Number} copied to ${plural(changed, 'user')}, shown in green. Check them and click Save.` +
+          (own ? ` ${plural(own, 'key')} for the user's own extension ${mode === 'shift' ? 'removed, the next keys moved up' : mode === 'gap' ? 'removed, the button left empty' : 'kept'}.` : '') +
+          (selected.has(s.id) ? ` ${s.Number} itself was skipped.` : '') +
+          (unreadable.length ? `\nSkipped, because their keys could not be read: ${unreadable.map((u) => u.Number).join(', ')}` : ''));
+      };
+    };
+
+    // --- Save: per user, read the keys again, and write the whole layout only if nobody changed it in the meantime ---
+    $('save').onclick = async () => {
+      if (!pending.size || busy || !panelOk()) return;
+      const todo = users.filter((u) => pending.has(u.id));
+      if (!confirm(`Save the keys of ${plural(todo.length, 'user')}?\n\n${lines(todo, (u) => `${u.Number} ${u.name}: ${plural(pending.get(u.id).length, 'key')}`)}`)) return;
+      const want = new Map(pending);
+      busy = true;
+      closePanel();
+      render();
+      const errors = [];
+      for (let i = 0; i < todo.length; i++) {
+        const u = todo[i];
+        status(`Saving ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
+        try {
+          const fresh = await api(`/Users(${u.id})?$select=Id,Blfs`);
+          const cur = parseBlfs(fresh?.Blfs);
+          if (!cur || !sameKeys(cur, u.keys)) { errors.push(`${u.Number}: the keys were changed in 3CX in the meantime. Reload and try again.`); continue; }
+          await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, Blfs: renderBlfs(want.get(u.id)) }) });
+        } catch (e) { errors.push(`${u.Number} ${u.name}: ${e.message}`); }
+      }
+      busy = false;
+      if (!(await load('Checking...', want))) return;
+      // Report what 3CX now returns, not what was sent
+      const ok = [...want].filter(([id, keys]) => { const u = users.find((x) => x.id === id); return u?.keys && sameKeys(u.keys, keys); }).length;
+      status(`${ok} of ${plural(want.size, 'user')} now have the new keys in 3CX.` +
+        (pending.size ? ` ${plural(pending.size, 'user')} still marked: Save tries again, Undo changes drops them.` : '') +
+        (ok ? ' A phone shows new keys after it is provisioned again: use Reprovision in Phone settings if it does not.' : '') +
+        (errors.length ? `\n${errors.join('\n')}` : ''));
+    };
+
+    // --- Interaction ---
+    $('list').addEventListener('click', (e) => {
+      if (busy) return;
+      const ed = e.target.closest('[data-edit]');
+      if (ed) return openEditor(users.find((u) => String(u.id) === ed.dataset.edit));
+      const row = e.target.closest('.tx-row');
+      if (!row) return;
+      const id = Number(row.dataset.k);
+      const idx = shown.findIndex((u) => u.id === id);
+      const on = !selected.has(id);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shown[i].id) : selected.delete(shown[i].id);
+      lastIdx = idx;
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.id)); render(); };
+    $('selnone').onclick = () => { selected.clear(); render(); };
+    $('revert').onclick = () => { if (panelOk()) { closePanel(); pending = new Map(); render(); } };
+    $('reload').onclick = () => { if ((!pending.size && !editorDirty()) || confirm('Unsaved changes will be lost. Reload?')) load(); };
+
+    load();
+    return { isDirty: () => busy || pending.size > 0 || editorDirty() };
+  }
+
+  // =====================================================================
   // Tool registry (add new tools here)
   // =====================================================================
   const TOOLS = [
     { id: 'members', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
     { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
     { id: 'phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
+    { id: 'blf', icon: 'grid', title: 'BLF keys', mount: mountBlf },
     { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
     { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
     { id: 'holidays', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
@@ -2355,9 +3069,14 @@
     applyTheme();
 
     const leaveOk = () => !(current?.handle?.isDirty?.()) || confirm('Unsaved changes will be lost. Continue?');
+    // Let the open tool stop what it keeps running (such as a live connection)
+    const leaveTool = () => {
+      try { current?.handle?.destroy?.(); } catch { /* the tool is closed anyway */ }
+      current = null;
+    };
 
     function showHome() {
-      current = null;
+      leaveTool();
       q('tx-back').style.display = 'none';
       q('tx-title').textContent = '3CX Tools';
       q('tx-modal').classList.add('home');
@@ -2368,6 +3087,7 @@
     function openTool(id) {
       const tool = TOOLS.find((t) => t.id === id);
       if (!tool || !leaveOk()) return;
+      leaveTool();
       q('tx-modal').classList.remove('home');
       q('tx-back').style.display = '';
       const setTitle = (t) => { q('tx-title').textContent = t; };

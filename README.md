@@ -7,8 +7,9 @@ A Tampermonkey userscript that adds missing bulk configuration features to the *
 | Tool | What it does |
 |---|---|
 | **Queue & ring group members** | Add or remove many users at once. Filter on department, phone, registration, name or number prefix (`1xx`). |
-| **User memberships** | See which queues and ring groups each user is in, find users without any, and log users in to or out of their queues. |
+| **User memberships** | See which queues and ring groups each user is in and whether they are logged in to each queue, find users without any, and log users in to or out of all their queues or one queue. |
 | **Phone settings** | See the provisioning settings of every user's IP phone side by side (transfer type, screensaver and backlight timeout, power LED, language, time zone, date and time format, ring tones), change them for many phones at once, and reprovision phones. |
+| **BLF keys** | See every user's BLF keys, edit one user's keys, and copy one user's keys to many users, with the option to leave out the key for each user's own extension. |
 | **Outbound rules** | Create, edit, multi edit, duplicate, reorder and delete rules. Export and import them, also between PBXes. |
 | **Outbound rule tester** | Enter a number and an extension (user, call flow app, queue, ring group or digital receptionist) to see which rule applies, what each trunk dials, which caller ID is used, and why other rules don't match. |
 | **Department holidays** | Edit holidays for all departments in one matrix and copy them between departments. |
@@ -30,10 +31,14 @@ The script only starts on pages of the 3CX admin console (URLs with `#/office/..
 
 ## Good to know
 
-- **Queue login/logout** sets the user's overall queue status, so it applies to all queues of that user.
+- **Log in to / out of all queues** sets the user's overall queue status, so it applies to all queues of that user.
+- **Log in to / out of one queue**: click a queue in a user's row to log that user in to or out of that queue, or pick the queue under **Member of**, tick users and use **Log in to …** / **Log out of …**. Their other queues stay as they are. This works the way a queue manager does it in the 3CX web client, so your account needs that right; the tool waits up to 5 seconds for 3CX to show each change and reports the users where it didn't. According to 3CX, a user logged out of one queue stays logged out of it when they log in to all queues again.
+- **Status per queue** in User memberships: a green dot on a queue means the user is logged in to that queue. A grey dot means logged out of that queue, or of all queues. Hover over the dot to see which. The XAPI doesn't have this status, so the tool gets it the way the 3CX web client does (see [API used](#api-used)). It updates live while the tool is open; the overall queue status updates when you click **Reload**. Pick a queue under **Member of** and the **Queue status** filter looks at that queue only. You only see the status of queues you (the user logged in to the console) are an agent or manager of; other queues have no dot.
 - **Phone settings** only offers the values that the template of each phone allows. When the selected phones use different templates, a value that some of them don't support is marked *not on all models*, and those phones are left as they are. If the templates can't be read, only values that phones with the same template already use are offered.
 - **Saving phone settings** reads each user again and sends the user's complete phone list back with only the marked settings changed, as the 3CX API has no way to change one phone on its own. Afterwards the tool reads everything again and tells you which phones don't have the new settings yet; those stay marked.
 - **Reprovision** asks 3CX to send the phone its configuration again. Use it when a phone doesn't pick up a change. Some phones restart to apply it, which ends calls in progress.
+- **BLF keys**: 3CX keeps a user's whole key layout as one XML text (`Blfs`), so saving writes all keys of a user at once. Before writing, the tool reads the user again and skips users whose keys were changed in 3CX in the meantime; afterwards it reads everything again and reports what 3CX has. A layout the tool can't fully read is left alone, so nothing in it can get lost.
+- **Copying BLF keys** gives each selected user the source's keys on the same buttons and replaces their own keys. A key that watches or dials the user's own extension can be removed with the next keys moving up one button, removed with that button left empty, or kept. In the editor, BLF and speed dial keys point at users only, and shared parking offers the parking spots already used on other phones. Phones show new keys after they are provisioned again; use **Reprovision** in Phone settings if a phone doesn't.
 - **Rule order** is saved by changing each rule's `Priority`. The tool then reloads the rules and tells you if 3CX did not keep the order.
 - **A user's department** is the one where the user has a real role. Departments with only the `observers` role, such as all the others for a system owner, are not counted. If several are left, the main department (`PrimaryGroupId`) is used.
 - **Department** in the tester starts at the user's current one. Pick another to see which rule would apply after a move, next to the current result. This changes nothing in 3CX, unless you click **Move user to …** and confirm. A move keeps the user's role; the tool reads the user again afterwards and tells you if the result is not as expected.
@@ -49,11 +54,14 @@ All calls go to `/xapi/v1` with a token from `POST /connect/token`. Requests use
 | Tool | Reads | Writes |
 |---|---|---|
 | Members | `Users`, `Groups`, `Queues`, `RingGroups` | `PATCH Queues`, `PATCH RingGroups` |
-| User memberships | `Users`, `Groups`, `Queues`, `RingGroups` | `PATCH Users` (`QueueStatus`) |
+| User memberships | `Users`, `Groups`, `Queues`, `RingGroups`, status per queue from the web client connection (below) | `PATCH Users` (`QueueStatus`), login per queue over the web client connection |
 | Phone settings | `Users` (`Phones`), `Groups`, `PhoneTemplates` | `PATCH Users` (`Phones`), `POST Users/Pbx.ReprovisionPhone` |
+| BLF keys | `Users` (`Blfs`), `Groups` | `PATCH Users` (`Blfs`) |
 | Outbound rules | `OutboundRules`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules` |
 | Tester | `OutboundRules`, `OutboundRules/Pbx.GetEmergencyOutboundRules()`, `Trunks`, `Groups`, `Users`, `Peers` (`CallFlowApps` on versions without `Peers`) | `PATCH Users` (`Groups`, `PrimaryGroupId`), only for **Move user** |
 | Holidays | `Groups`, `Holidays` | `PATCH Groups` |
+
+**Status per queue** comes from the connection the 3CX web client uses, which is not documented. While User memberships is open, the tool opens a web client session for your own user (`POST /webclient/api/MyPhone/session`), sends one request to `/MyPhone/MPWebService.asmx` and reads the queue list and its changes from the websocket `/ws/webclient`. It sends another request only when you log users in to or out of one queue. It closes the connection when you leave the tool. If 3CX changes this connection, the tool goes on without the status per queue and says so.
 
 A 3CX update can change these fields. If saving returns an error, make the same change in the 3CX console with DevTools open (F12 → Network) and compare the request. Try changes on a test PBX first, and export your outbound rules before bulk changes.
 
@@ -63,7 +71,7 @@ Add an entry to the `TOOLS` array with `id`, `icon`, `title` and `mount(containe
 
 - `icon` is a key of the `ICONS` object. For a new icon, add its SVG paths there (for example from Feather).
 - `ctx` has `openTool(id)` to switch to another tool and `setTitle(text)` to change the window title.
-- `mount` returns `{ isDirty() }`, so the window can warn about unsaved changes.
+- `mount` returns `{ isDirty() }`, so the window can warn about unsaved changes. Add `destroy()` to stop what the tool keeps running (such as a live connection) when it is closed.
 
 ## Disclaimer
 
