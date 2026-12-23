@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.11.1
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, phones per router phone with moving them to another router, BLF key editor and copier, outbound rules manager and tester, department holidays
+// @version      3.12.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, copy settings from a template user, BLF key editor and copier, phone settings, bulk firmware upgrade and RPS resend, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays per department, outbound rules manager and tester, health check, audio file usage
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.11.1';
+  const VERSION = '3.12.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -254,9 +254,9 @@
   const cmp = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
   const refs = (root) => (name) => root.querySelector(`[data-r="${name}"]`);
 
-  function download(filename, text) {
+  function download(filename, text, type = 'application/json') {
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.href = URL.createObjectURL(new Blob([text], { type }));
     a.download = filename;
     document.body.appendChild(a);
     a.click();
@@ -277,6 +277,13 @@
     grid: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
     phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
     share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
+    activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    hash: '<line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>',
+    sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
     refresh: '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -311,7 +318,7 @@
     }
     #tx-overlay{position:fixed;inset:0;background:var(--tx-backdrop);z-index:99999;display:none;align-items:center;justify-content:center;font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--tx-fg)}
     #tx-overlay *{box-sizing:border-box}
-    #tx-modal{background:var(--tx-bg);color:var(--tx-fg);width:min(1200px,94vw);height:min(760px,88vh);border-radius:10px;box-shadow:var(--tx-shadow);display:flex;flex-direction:column;overflow:hidden}
+    #tx-modal{background:var(--tx-bg);color:var(--tx-fg);width:min(1480px,96vw);height:min(920px,92vh);border-radius:10px;box-shadow:var(--tx-shadow);display:flex;flex-direction:column;overflow:hidden}
     #tx-modal header{display:flex;align-items:center;gap:10px;padding:12px 18px;background:var(--tx-accent);color:var(--tx-accent-fg);flex:none}
     #tx-modal header h2{margin:0;font-size:16px;font-weight:600;flex:1;color:inherit}
     #tx-modal header button{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);color:#fff;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px}
@@ -320,8 +327,9 @@
     #tx-body{flex:1;display:flex;flex-direction:column;min-height:0}
 
     /* Home */
-    #tx-modal.home{width:min(400px,94vw);height:auto;max-height:88vh}
-    .tx-home{padding:8px;overflow:auto}
+    #tx-modal.home{width:min(820px,94vw);height:auto;max-height:92vh}
+    .tx-home{padding:6px 10px 12px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:0 18px;align-items:start}
+    #tx-overlay .tx-home h4{margin:12px 12px 2px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--tx-muted)}
     #tx-overlay .tx-item{display:flex;width:100%;gap:14px;align-items:center;text-align:left;padding:12px;border:0;border-radius:6px;background:none;color:var(--tx-fg);cursor:pointer;font:14px system-ui,sans-serif;margin:0}
     #tx-overlay .tx-item:hover,#tx-overlay .tx-item:focus-visible{background:var(--tx-hover);outline:none}
     .tx-item svg{color:var(--tx-accent);flex:none}
@@ -461,6 +469,14 @@
     .tx-matrix .mc.add{background:var(--tx-add);color:var(--tx-new-fg)}
     .tx-matrix .mc.del{background:var(--tx-del);color:var(--tx-rem-fg)}
     .tx-matrix .mc.tgtcol{box-shadow:inset 2px 0 0 var(--tx-accent),inset -2px 0 0 var(--tx-accent)}
+
+    /* Health check, template user, DIDs, queue settings, office hours, audio */
+    .tx-list.tx-mw .tx-r{min-width:var(--minw)}
+    .tx-dest{display:flex;gap:6px;align-items:center}
+    .tx-hours{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px 12px}
+    #tx-overlay .tx-hours input{width:100%}
+    .tx-panel code{font:12px ui-monospace,Consolas,monospace;background:var(--tx-btn-hover);padding:0 4px;border-radius:3px}
+    .tx-list .tx-r a{color:var(--tx-accent)}
   `;
 
   // =====================================================================
@@ -832,7 +848,7 @@
   // Outbound rules: shared helpers
   // =====================================================================
   const ROUTE_SLOTS = 5;
-  const clone = (o) => JSON.parse(JSON.stringify(o));
+  const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const routeSet = (x) => !!x && Number(x.TrunkId) > 0; // 3CX uses TrunkId -1 for an unconfigured route
   const byPrio = (a, b) => (Number(a.Priority) || 0) - (Number(b.Priority) || 0);
@@ -2646,6 +2662,11 @@
       router: r.IsRouter === true,
       capable: r.RpsCapable === true,
       expires: t > Date.UTC(2000, 0, 1) ? t : null, // earlier is an empty date (.NET writes 0001-01-01)
+      sipId: x.Id,
+      fwVersion: r.FirmwareVersion || '',
+      fwOutdated: r.FirmwareOutdated === true,
+      fwLatest: r.FirmwareLatestId == null ? '' : String(r.FirmwareLatestId),
+      dect: r.IsDectDevice === true,
     };
   }
   const rpsSendable = (d) => d.capable && !!d.mac && d.userId != null;
@@ -3719,18 +3740,1799 @@
   }
 
   // =====================================================================
+  // Shared by the tools below: fields per 3CX build, destinations, schedules, CSV
+  // =====================================================================
+  // Field names and enum values come from the XAPI spec (swagger.yaml of 3CX 20.0.10.1821).
+
+  // GET with $select of the fields this 3CX build has: on a 400 that names one of the fields, leave it out and try again.
+  // make(select) builds the path. Resolves { data, fields }; data is a list (all pages) or, with one, a single entity.
+  // key: what the fields are remembered under (default: the path), so a rejected field is not asked again
+  const fieldsKnown = new Map();
+  async function getFields(make, fields, one = false, key = make(fields.join(','))) {
+    let f = fieldsKnown.get(key) || [...fields];
+    for (let i = 0; i <= fields.length; i++) {
+      try {
+        const path = make(f.join(','));
+        const data = one ? stripOdata(await api(path)) : await getAll(path);
+        fieldsKnown.set(key, f);
+        return { data, fields: f };
+      } catch (e) {
+        const reply = String(e.message).split(' -> ').slice(1).join(' -> ');
+        if (!/^400/.test(reply)) throw e;
+        const quoted = [...reply.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
+        const bad = f.find((x) => quoted.includes(x)) || f.find((x) => new RegExp(`\\b${x}\\b`).test(reply));
+        if (!bad) throw e;
+        f = f.filter((x) => x !== bad);
+      }
+    }
+    throw new Error('3CX refused the fields: ' + fields.join(', '));
+  }
+
+  const csvCell = (v) => (/[",;\r\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ''));
+  // With a byte order mark, so Excel reads the accents right
+  const downloadCsv = (filename, rows) => download(filename, '\ufeff' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
+  const today = () => { const t = new Date(); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
+  const linesOf = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+
+  // True when every value in sent is in got too. Names and tags of destinations are left out: 3CX fills them in.
+  function covers(sent, got) {
+    if (Array.isArray(sent)) return Array.isArray(got) && got.length === sent.length && sent.every((x, i) => covers(x, got[i]));
+    if (sent && typeof sent === 'object') return Object.keys(sent).every((k) => k === 'Name' || k === 'Tags' || covers(sent[k], got?.[k]));
+    return (sent ?? null) === (got ?? null) || (sent === '' && got == null) || (sent == null && got === '');
+  }
+
+  // --- Extensions and destinations ---
+  // Every number in the PBX (users, queues, ring groups, digital receptionists, call flow apps, ...): Map number -> peer
+  async function loadPeers() {
+    const data = await firstWorking(['/Peers?$select=Id,Number,Name,Type&$orderby=Number', '/Peers?$orderby=Number']);
+    return new Map(data.filter((p) => p.Number != null && p.Number !== '')
+      .map((p) => [String(p.Number), { id: p.Id, number: String(p.Number), name: p.Name || '', type: p.Type || '' }]));
+  }
+  const PEER_LABEL = { Extension: 'User', Queue: 'Queue', RingGroup: 'Ring group', IVR: 'Digital receptionist', RoutePoint: 'Call flow app',
+    Fax: 'Fax', Conference: 'Conference', Parking: 'Park', ExternalLine: 'Trunk', Group: 'Department', SpecialMenu: 'Special menu' };
+  const peerText = (p) => (p ? `${p.type && p.type !== 'Extension' ? (PEER_LABEL[p.type] || p.type) + ' ' : ''}${p.number}${p.name ? ' ' + p.name : ''}` : '');
+
+  // Pbx.DestinationType
+  const DEST_LABEL = { None: 'End call', VoiceMail: 'Voicemail', Extension: 'Extension', Queue: 'Queue', RingGroup: 'Ring group',
+    IVR: 'Digital receptionist', External: 'External number', Fax: 'Fax', Boomerang: 'Back to the caller', Deflect: 'Deflect',
+    VoiceMailOfDestination: 'Voicemail of the destination', Callback: 'Callback', RoutePoint: 'Call flow app', ProceedWithNoExceptions: 'Go on as usual' };
+  // Destinations that name an extension of this PBX in Number; External has its number in External
+  const DEST_NUMBERED = new Set(['VoiceMail', 'Extension', 'Queue', 'RingGroup', 'IVR', 'Fax', 'RoutePoint']);
+  const isDest = (o) => !!o && typeof o === 'object' && 'To' in o;
+  function destText(d, peers) {
+    if (!d || !d.To) return '';
+    if (d.To === 'External') return `External ${d.External || d.Number || ''}`.trim();
+    if (!DEST_NUMBERED.has(d.To)) return DEST_LABEL[d.To] || d.To;
+    const n = String(d.Number ?? ''), name = peers?.get(n)?.name || d.Name || '';
+    const kind = d.To === 'Extension' ? '' : d.To === 'VoiceMail' ? 'Voicemail ' : (DEST_LABEL[d.To] || d.To) + ' ';
+    return `${kind}${n}${name ? ' ' + name : ''}`;
+  }
+  const destKey = (d) => (!d || !d.To ? '' : d.To === 'External' ? 'External|' + (d.External || '') : DEST_NUMBERED.has(d.To) ? `${d.To}|${d.Number ?? ''}` : d.To);
+  // Options of a <select> for a destination, values as destKey; "External|" needs the number from a separate input
+  function destOptions(peers, { none = true, extras = [] } = {}) {
+    const all = [...peers.values()].sort((a, b) => cmp(a.number, b.number));
+    const opt = (v, t) => `<option value="${esc(v)}">${esc(t)}</option>`;
+    const group = (label, type, to) => {
+      const list = all.filter((p) => p.type === type);
+      return list.length ? `<optgroup label="${esc(label)}">${list.map((p) => opt(`${to}|${p.number}`, `${p.number} ${p.name}`)).join('')}</optgroup>` : '';
+    };
+    return (none ? opt('None', 'End call') : '') + extras.map(([v, t]) => opt(v, t)).join('') + opt('External|', 'External number…') +
+      group('Users', 'Extension', 'Extension') + group('Voicemail of', 'Extension', 'VoiceMail') + group('Queues', 'Queue', 'Queue') +
+      group('Ring groups', 'RingGroup', 'RingGroup') + group('Digital receptionists', 'IVR', 'IVR') + group('Call flow apps', 'RoutePoint', 'RoutePoint');
+  }
+  function makeDest(value, external, peers) {
+    const [to, number] = String(value).split('|');
+    if (to === 'External') return { To: 'External', External: String(external || '').trim() };
+    if (!number) return { To: to };
+    const p = peers.get(number);
+    return { To: to, Number: number, ...(p?.name ? { Name: p.name } : {}), ...(p?.type ? { Type: p.type } : {}) };
+  }
+  // A destination field: a select plus an input for an external number, shown only when needed
+  const destField = (name, peers, opts) => `<span class="tx-dest"><select data-p="${name}" class="tx-wide">${destOptions(peers, opts)}</select>` +
+    `<input data-p="${name}-ext" placeholder="external number" style="display:none;width:160px"></span>`;
+  function wireDest(P, name) {
+    const sync = () => { P(name + '-ext').style.display = P(name).value === 'External|' ? '' : 'none'; };
+    P(name).addEventListener('change', sync);
+    sync();
+    return {
+      set: (d) => { P(name).value = destKey(d); if (P(name).selectedIndex < 0) P(name).selectedIndex = 0; P(name + '-ext').value = d?.External || ''; sync(); },
+      get: (peers) => makeDest(P(name).value, P(name + '-ext').value, peers),
+      valid: () => P(name).value !== 'External|' || /\d/.test(P(name + '-ext').value),
+    };
+  }
+
+  // Call each destination in o with (destination, path); path names the field, such as "ForwardNoAnswer"
+  function eachDest(o, fn, path = '') {
+    if (Array.isArray(o)) o.forEach((x, i) => eachDest(x, fn, path));
+    else if (o && typeof o === 'object') {
+      if (isDest(o)) fn(o, path);
+      for (const [k, v] of Object.entries(o)) if (v && typeof v === 'object') eachDest(v, fn, path ? `${path}.${k}` : k);
+    }
+  }
+  const ROUTE_LABEL = {
+    ForwardNoAnswer: 'If no answer', 'BreakRoute.Route': 'During breaks', 'HolidaysRoute.Route': 'On holidays',
+    'OutOfOfficeRoute.Route': 'Out of office hours', 'OfficeRoute.Route': 'During office hours',
+    OfficeHoursDestination: 'During office hours', OutOfOfficeHoursDestination: 'Out of office hours', HolidaysDestination: 'On holidays',
+    CustomOperator: 'Custom operator',
+  };
+  const FWD_LABEL = {
+    NoAnswerInternal: 'no answer, internal calls', NoAnswerExternal: 'no answer, external calls', BusyInternal: 'busy, internal calls',
+    BusyExternal: 'busy, external calls', NotRegisteredInternal: 'not registered, internal calls', NotRegisteredExternal: 'not registered, external calls',
+    Internal: 'internal calls', External: 'external calls',
+  };
+  const profileName = (p) => p.CustomName || p.Name || 'Status';
+  const fwdLabel = (p, path) => `${profileName(p)}: ${FWD_LABEL[path.split('.').pop()] || path}`;
+
+  // --- Schedules (Pbx.Schedule: Type, IgnoreHolidays, Periods of { DayOfWeek, Start, Stop } with times as HH:MM:SS) ---
+  const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const hm = (t) => String(t || '').slice(0, 5);
+  function dayRanges(s) {
+    const by = Object.fromEntries(WEEK.map((d) => [d, []]));
+    for (const p of s?.Periods || []) if (by[p.DayOfWeek]) by[p.DayOfWeek].push([p.Start, p.Stop]);
+    for (const d of WEEK) by[d].sort((a, b) => cmp(a[0], b[0]));
+    return by;
+  }
+  const rangesText = (list) => list.map(([a, b]) => `${hm(a)}-${hm(b)}`).join(', ');
+  // "9-12:30, 13:00-17" -> [['09:00:00', '12:30:00'], ['13:00:00', '17:00:00']]; 24:00 is the end of the day
+  function parseTimeRanges(text) {
+    const out = [];
+    for (const part of String(text || '').split(/[,;]+/).map((x) => x.trim()).filter(Boolean)) {
+      const m = /^(\d{1,2})(?:[:.](\d{2}))?\s*(?:-|–|to)\s*(\d{1,2})(?:[:.](\d{2}))?$/i.exec(part);
+      if (!m) throw new Error(`"${part}" is not a time range such as 09:00-17:00`);
+      const time = (h, mi, end) => {
+        h = Number(h); mi = Number(mi || 0);
+        if (end && h === 24 && mi === 0) return '23:59:59';
+        if (h > 23 || mi > 59) throw new Error(`"${part}": no such time`);
+        return `${pad(h)}:${pad(mi)}:00`;
+      };
+      const a = time(m[1], m[2]), b = time(m[3], m[4], true);
+      if (b <= a) throw new Error(`"${part}": the end must be after the start`);
+      out.push([a, b]);
+    }
+    out.sort((x, y) => cmp(x[0], y[0]));
+    for (let i = 1; i < out.length; i++) if (out[i][0] < out[i - 1][1]) throw new Error(`${rangesText([out[i - 1]])} and ${rangesText([out[i]])} overlap`);
+    return out;
+  }
+  const periodsOf = (by) => WEEK.flatMap((d) => (by[d] || []).map(([Start, Stop]) => ({ DayOfWeek: d, Start, Stop })));
+  const sameRanges = (a, b) => WEEK.every((d) => rangesText(a[d] || []) === rangesText(b[d] || []));
+
+  // =====================================================================
+  // Tool: Health check (reads only)
+  // =====================================================================
+  // Reads phones, users, queues, ring groups, digital receptionists, inbound rules and DID numbers, and lists what
+  // looks wrong or is worth a look. Each source is optional: what can't be read is named, the other checks still run.
+  const HEALTH_SOURCES = {
+    devices: ['phones', () => firstWorking(SIP_DEVICES)],
+    users: ['users', () => firstWorking([
+      '/Users?$select=Id,Number,FirstName,LastName,EmailAddress,Enabled,IsRegistered&$expand=Phones($select=MacAddress),ForwardingProfiles&$orderby=Number',
+      '/Users?$select=Id,Number,FirstName,LastName,EmailAddress,IsRegistered&$expand=Phones($select=MacAddress)&$orderby=Number',
+      '/Users?$select=Id,Number,FirstName,LastName,EmailAddress&$orderby=Number',
+    ])],
+    queues: ['queues', () => firstWorking([
+      '/Queues?$select=Id,Number,Name,ForwardNoAnswer,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Agents($select=Number)&$orderby=Number',
+      '/Queues?$select=Id,Number,Name&$expand=Agents&$orderby=Number',
+    ])],
+    ringGroups: ['ring groups', () => firstWorking([
+      '/RingGroups?$select=Id,Number,Name,ForwardNoAnswer,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Members($select=Number)&$orderby=Number',
+      '/RingGroups?$select=Id,Number,Name&$expand=Members&$orderby=Number',
+    ])],
+    ivrs: ['digital receptionists', () => firstWorking([
+      '/Receptionists?$select=Id,Number,Name,TimeoutForwardDN,TimeoutForwardType,InvalidKeyForwardDN,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Forwards&$orderby=Number',
+      '/Receptionists?$orderby=Number',
+    ])],
+    rules: ['inbound rules', () => firstWorking(['/InboundRules?$select=Id,RuleName,Data,OfficeHoursDestination,OutOfOfficeHoursDestination,HolidaysDestination', '/InboundRules'])],
+    dids: ['DID numbers', () => firstWorking(['/DidNumbers?$expand=RoutingRule($select=Id)', '/DidNumbers'])],
+    peers: ['extensions', () => loadPeers()],
+  };
+  // Forwarding of a digital receptionist key: only these types name an extension in ForwardDN
+  const IVR_FORWARD_DN = new Set(['Extension', 'RingGroup', 'Queue', 'IVR', 'VoiceMail']);
+
+  // The checks, from what could be read; a check whose source is missing is left out
+  function healthChecks(s) {
+    const out = [];
+    const add = (id, level, title, hint, items, needs) => { if (needs.every((k) => s[k])) out.push({ id, level, title, hint, items }); };
+    const now = Date.now();
+    const uname = (u) => `${u.FirstName || ''} ${u.LastName || ''}`.trim();
+    const who = (u) => `${u.Number} ${uname(u)}`.trim();
+    // One row per phone: a phone with lines for several extensions has a row for each in SipDevices
+    const phones = s.devices ? [...new Map(s.devices.map(sipDevice).filter((d) => d.mac).map((d) => [d.mac, d])).values()] : [];
+    const phoneItem = (d, extra) => ({ a: `${d.number} ${d.name}`.trim(), b: `${d.model} · ${d.mac}`, c: extra });
+
+    add('offline', 'warn', 'Phones offline', '3CX has these IP phones, but they are not registered now.',
+      phones.filter((d) => d.online === false).map((d) => phoneItem(d, d.prov)), ['devices']);
+    add('firmware', 'info', 'Phones with a firmware update', 'Use Phone firmware to upgrade them.',
+      phones.filter((d) => d.fwOutdated).map((d) => phoneItem(d, d.fwVersion ? 'now ' + d.fwVersion : '')), ['devices']);
+    add('rps', 'info', 'Phones with an expired RPS entry', 'Only matters for a phone that is reset or replaced. Use Phone RPS to renew.',
+      phones.filter((d) => d.capable && (d.expires == null || d.expires < now)).map((d) => phoneItem(d, d.expires == null ? 'no date' : 'expired ' + new Date(d.expires).toLocaleDateString())), ['devices']);
+
+    const users = s.users || [];
+    add('email', 'info', 'Users without an email address', 'They get no welcome email, voicemail or missed call emails.',
+      users.filter((u) => !u.EmailAddress).map((u) => ({ a: who(u), b: '', c: '' })), ['users']);
+    if (users.some((u) => 'IsRegistered' in u) && users.some((u) => Array.isArray(u.Phones))) {
+      add('nophone', 'info', 'Users without a phone or app', 'No IP phone in 3CX and not registered with an app now.',
+        users.filter((u) => !(u.Phones || []).length && u.IsRegistered === false).map((u) => ({ a: who(u), b: '', c: '' })), ['users']);
+    }
+
+    const memberOf = new Map(); // number -> ['Queue 800 Sales', ...]
+    const note = (n, where) => memberOf.set(String(n), [...(memberOf.get(String(n)) || []), where]);
+    for (const q of s.queues || []) for (const a of q.Agents || []) note(a.Number, `Queue ${q.Number} ${q.Name || ''}`.trim());
+    for (const g of s.ringGroups || []) for (const m of g.Members || []) note(m.Number, `Ring group ${g.Number} ${g.Name || ''}`.trim());
+    add('emptyq', 'warn', 'Queues without agents', 'Calls to these queues reach nobody.',
+      (s.queues || []).filter((q) => !(q.Agents || []).length).map((q) => ({ a: `${q.Number} ${q.Name || ''}`.trim(), b: '', c: '' })), ['queues']);
+    add('emptyrg', 'warn', 'Ring groups without members', 'Calls to these ring groups reach nobody.',
+      (s.ringGroups || []).filter((g) => !(g.Members || []).length).map((g) => ({ a: `${g.Number} ${g.Name || ''}`.trim(), b: '', c: '' })), ['ringGroups']);
+    if (users.some((u) => 'Enabled' in u)) {
+      add('disabled', 'warn', 'Disabled users in queues or ring groups', 'They are still agents or members, but cannot take calls.',
+        users.filter((u) => u.Enabled === false && memberOf.has(String(u.Number))).map((u) => ({ a: who(u), b: memberOf.get(String(u.Number)).join(', '), c: '' })), ['users']);
+    }
+
+    // Forwarding to external numbers: calls that leave the PBX at the company's cost (and a known abuse route)
+    if (users.some((u) => Array.isArray(u.ForwardingProfiles))) {
+      const items = [];
+      for (const u of users) for (const p of u.ForwardingProfiles || []) {
+        eachDest(p, (d, path) => { if (d.To === 'External' && (d.External || d.Number)) items.push({ a: who(u), b: fwdLabel(p, path), c: d.External || d.Number }); });
+      }
+      add('external', 'info', 'Forwarding to external numbers', 'Check that each number is meant: these calls go out over your trunks.', items, ['users']);
+    }
+
+    // Destinations that name an extension that does not exist (deleted, or renumbered)
+    if (s.peers) {
+      const items = [];
+      const check = (where, what, d) => {
+        if (d && DEST_NUMBERED.has(d.To) && d.Number && !s.peers.has(String(d.Number))) items.push({ a: where, b: what, c: `${DEST_LABEL[d.To] || d.To} ${d.Number}` });
+      };
+      const walk = (where, o) => eachDest(o, (d, path) => check(where, ROUTE_LABEL[path] || path, d));
+      for (const q of s.queues || []) walk(`Queue ${q.Number} ${q.Name || ''}`.trim(), q);
+      for (const g of s.ringGroups || []) walk(`Ring group ${g.Number} ${g.Name || ''}`.trim(), g);
+      for (const r of s.ivrs || []) {
+        const where = `Digital receptionist ${r.Number} ${r.Name || ''}`.trim();
+        walk(where, { BreakRoute: r.BreakRoute, HolidaysRoute: r.HolidaysRoute, OutOfOfficeRoute: r.OutOfOfficeRoute });
+        for (const f of r.Forwards || []) {
+          if (IVR_FORWARD_DN.has(f.ForwardType) && f.ForwardDN && !s.peers.has(String(f.ForwardDN))) items.push({ a: where, b: `Key ${f.Input}`, c: f.ForwardDN });
+        }
+        if (IVR_FORWARD_DN.has(r.TimeoutForwardType) && r.TimeoutForwardDN && !s.peers.has(String(r.TimeoutForwardDN))) items.push({ a: where, b: 'No input', c: r.TimeoutForwardDN });
+      }
+      for (const r of s.rules || []) walk(`Inbound rule ${r.RuleName || r.Data || r.Id}`, r);
+      for (const u of users) for (const p of u.ForwardingProfiles || []) eachDest(p, (d, path) => check(who(u), fwdLabel(p, path), d));
+      add('broken', 'warn', 'Destinations that do not exist', 'These point to an extension, queue or other number that 3CX does not have.', items, ['peers']);
+    }
+
+    if (s.dids) {
+      const ruled = new Set((s.rules || []).map((r) => String(r.Data || '')));
+      add('dids', 'info', 'DID numbers without a route', 'Calls to these numbers have no destination. Use DID numbers to assign them.',
+        s.dids.filter((x) => !x.RoutingRule && !ruled.has(String(x.Number))).map((x) => ({ a: x.Number, b: '', c: '' })), ['dids']);
+    }
+    return out;
+  }
+
+  function mountHealth(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, text" style="width:240px"></label>
+        <label>Show
+          <select data-r="show"><option value="found">Checks that found something</option><option value="">All checks</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="expand">Expand all</button>
+        <button data-r="collapse">Collapse all</button>
+        <span class="tx-muted" style="margin-left:6px">Reads only: nothing is changed</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="csv" disabled>Export CSV</button>
+        <button data-r="reload">Reload</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let checks = [];
+    let open = new Set(); // ids of expanded checks
+    let closed = false;
+
+    async function load() {
+      status('Checking...');
+      $('reload').disabled = true;
+      const keys = Object.keys(HEALTH_SOURCES);
+      const got = await Promise.allSettled(keys.map((k) => HEALTH_SOURCES[k][1]()));
+      if (closed) return;
+      const s = {}, failed = [];
+      got.forEach((r, i) => { if (r.status === 'fulfilled') s[keys[i]] = r.value; else failed.push(`${HEALTH_SOURCES[keys[i]][0]} (${r.reason?.message || r.reason})`); });
+      checks = healthChecks(s);
+      open = new Set(checks.filter((c) => c.items.length && c.items.length <= 20).map((c) => c.id));
+      $('note').textContent = failed.length ? `Could not read: ${failed.join('; ')}. The checks that need them are left out.` : '';
+      $('note').style.display = failed.length ? 'block' : 'none';
+      const found = checks.filter((c) => c.items.length);
+      status(`${plural(checks.length, 'check')}: ${found.length ? `${found.length} found something (${plural(found.reduce((n, c) => n + c.items.length, 0), 'item')})` : 'nothing found'}.`);
+      $('reload').disabled = false;
+      $('csv').disabled = !found.length;
+      render();
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase();
+      const words = q.split(/\s+/).filter(Boolean);
+      const hit = (it) => words.every((w) => `${it.a} ${it.b} ${it.c}`.toLowerCase().includes(w));
+      let html = '', shown = 0;
+      for (const c of checks) {
+        const items = c.items.filter(hit);
+        if ($('show').value === 'found' && !items.length) continue;
+        if (q && !items.length) continue;
+        shown += items.length;
+        const isOpen = open.has(c.id) || (q && items.length);
+        const mark = !c.items.length ? '<span class="tx-ok">✓</span>' : c.level === 'warn' ? '<span class="tx-warn">⚠</span>' : '<span class="tx-muted">ℹ</span>';
+        html += `<div class="tx-r tx-grp" data-g="${esc(c.id)}"><div><span class="tx-tw">${c.items.length ? (isOpen ? '▾' : '▸') : ''}</span>${mark}
+          <b>${esc(c.title)}</b><span class="tx-gr">${esc(c.hint)}</span><span class="sp"></span>
+          <span class="tx-gn">${c.items.length}${items.length < c.items.length ? ` · ${items.length} shown` : ''}</span></div></div>`;
+        if (!isOpen) continue;
+        html += items.map((it) => `<div class="tx-r"><div></div><div title="${esc(it.a)}">${esc(it.a)}</div><div title="${esc(it.b)}">${esc(it.b)}</div><div title="${esc(it.c)}">${esc(it.c)}</div></div>`).join('');
+      }
+      const el = $('list');
+      el.style.setProperty('--cols', '38px minmax(180px,1fr) minmax(200px,1.3fr) minmax(140px,1fr)');
+      el.innerHTML = html || `<div class="tx-empty">${checks.length ? 'Nothing to show.' : ''}</div>`;
+      $('counts').textContent = `${plural(shown, 'item')} shown`;
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const g = e.target.closest('.tx-grp');
+      if (!g) return;
+      open.has(g.dataset.g) ? open.delete(g.dataset.g) : open.add(g.dataset.g);
+      render();
+    });
+    $('search').oninput = render;
+    $('show').onchange = render;
+    $('expand').onclick = () => { open = new Set(checks.map((c) => c.id)); render(); };
+    $('collapse').onclick = () => { open.clear(); render(); };
+    $('reload').onclick = load;
+    $('csv').onclick = () => downloadCsv(`3cx-health-${today()}.csv`,
+      [['Check', 'Item', 'Detail', 'More'], ...checks.flatMap((c) => c.items.map((it) => [c.title, it.a, it.b, it.c]))]);
+
+    load();
+    return { isDirty: () => false, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Copy from a template user
+  // =====================================================================
+  // Copies chosen parts of one user's settings to many users: per user the tool reads the fields again, sends only
+  // the chosen fields (PATCH Users), and reads them once more to report what 3CX kept. Forwarding goes per status
+  // (by name) into each user's own forwarding profiles; a destination that is the template user's own extension
+  // or voicemail becomes the user's own. Only the fields this 3CX build has are read and copied.
+  const TEMPLATE_SECTIONS = [
+    { id: 'fwd', label: 'Forwarding rules', fields: ['ForwardingProfiles'], on: true,
+      about: "Every status (Available, Away, Out of office, custom statuses). A destination that is the template user's own extension or voicemail becomes each user's own." },
+    { id: 'hours', label: 'Office hours and breaks', fields: ['Hours', 'BreakTime', 'OfficeHoursProps'], on: true },
+    { id: 'vm', label: 'Voicemail', fields: ['VMEnabled', 'VMEmailOptions', 'VMPlayCallerID', 'VMPlayMsgDateTime', 'VMDisablePinAuth'], on: true },
+    { id: 'opts', label: 'Options', fields: ['SendEmailMissedCalls', 'CallScreening', 'HideInPhonebook', 'AllowLanOnly', 'PinProtected', 'PinProtectTimeout'], on: false },
+    { id: 'app', label: 'App permissions', fields: ['MyPhoneShowRecordings', 'MyPhoneAllowDeleteRecordings', 'MyPhoneHideForwardings', 'MyPhonePush'], on: false },
+    { id: 'lang', label: 'Language and prompts', fields: ['Language', 'PromptSet'], on: false },
+    { id: 'rec', label: 'Call recording', fields: ['RecordCalls', 'RecordExternalCallsOnly', 'RecordEmailNotify', 'AllowOwnRecordings', 'ForbidRecording'], on: false,
+      about: 'Recording calls has legal requirements (consent, GDPR): check them before copying this.' },
+  ];
+  const TEMPLATE_LABEL = {
+    Hours: 'Office hours', BreakTime: 'Breaks', OfficeHoursProps: 'Office hours options',
+    VMEnabled: 'Voicemail on', VMEmailOptions: 'Voicemail by email', VMPlayCallerID: 'Play caller ID', VMPlayMsgDateTime: 'Play date and time',
+    VMDisablePinAuth: 'No PIN to listen to voicemail', SendEmailMissedCalls: 'Email missed calls', CallScreening: 'Call screening',
+    HideInPhonebook: 'Hidden in the phonebook', AllowLanOnly: 'Only on the local network', PinProtected: 'Phone locked with PIN',
+    PinProtectTimeout: 'Lock after (min)', MyPhoneShowRecordings: 'App shows recordings', MyPhoneAllowDeleteRecordings: 'App may delete recordings',
+    MyPhoneHideForwardings: 'App hides forwarding', MyPhonePush: 'Push notifications', Language: 'Language', PromptSet: 'Prompt set',
+    RecordCalls: 'Record calls', RecordExternalCallsOnly: 'External calls only', RecordEmailNotify: 'Email about recordings',
+    AllowOwnRecordings: 'May access own recordings', ForbidRecording: 'Recording not allowed',
+  };
+
+  // The template's forwarding profiles for one user: matched by name, with the template's own number made the user's
+  function profilesFor(tplProfiles, tpl, user, userProfiles) {
+    return userProfiles.map((own) => {
+      const src = tplProfiles.find((p) => p.Name === own.Name);
+      if (!src) return own;
+      const p = clone(src);
+      p.Id = own.Id;
+      eachDest(p, (d) => {
+        if ((d.To === 'Extension' || d.To === 'VoiceMail') && String(d.Number) === String(tpl.Number)) { d.Number = user.Number; d.Name = user.name; }
+      });
+      return p;
+    });
+  }
+
+  function templateValue(f, v, peers) {
+    if (v === undefined) return '–';
+    if (typeof v === 'boolean') return v ? 'yes' : 'no';
+    if (f === 'Hours' || f === 'BreakTime') {
+      const by = dayRanges(v);
+      const days = WEEK.filter((d) => by[d].length).map((d) => `${d.slice(0, 3)} ${rangesText(by[d])}`).join('; ');
+      return `${v?.Type || ''}${days ? ': ' + days : ''}` || 'none';
+    }
+    if (Array.isArray(v)) return v.join(', ') || 'none';
+    return v === null || v === '' ? 'none' : String(v);
+  }
+  function profileSummary(p, peers) {
+    const parts = [];
+    eachDest(p, (d, path) => { if (d.To) parts.push(`${FWD_LABEL[path.split('.').pop()] || path} → ${destText(d, peers)}`); });
+    return parts.join('; ') || 'no forwarding set';
+  }
+
+  function mountTemplate(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Template user<select data-r="tpl" class="tx-wide"><option value="">Loading...</option></select></label>
+        <label>Search<input data-r="search" placeholder="number, name, 1xx" style="width:200px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Show
+          <select data-r="filter"><option value="all">All users</option><option value="sel">Selected only</option></select>
+        </label>
+      </div>
+      <div class="tx-panel" style="display:block">
+        <div class="tx-panel-h">Copy</div>
+        <div class="tx-chips" data-r="sections">${TEMPLATE_SECTIONS.map((s) =>
+          `<label title="${esc(s.about || '')}"><input type="checkbox" data-sec="${s.id}" ${s.on ? 'checked' : ''}> ${esc(s.label)}</label>`).join('')}</div>
+        <pre class="tx-report" data-r="preview"></pre>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="apply" class="tx-primary" disabled>Copy</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let data = { users: [], depts: [] };
+    let peers = new Map();
+    let tpl = null;           // { user, values } of the template user, as 3CX returns it now
+    let selected = new Set(); // user ids
+    let results = new Map();  // user id -> '' when copied, else the error
+    let shown = [], lastIdx = null, busy = false, closed = false;
+    const lines = linesOf;
+
+    const sections = () => TEMPLATE_SECTIONS.filter((s) => root.querySelector(`[data-sec="${s.id}"]`).checked);
+    const allFields = (secs) => secs.flatMap((s) => s.fields);
+    // Read one user's fields (only those this 3CX has), with the forwarding profiles if they are asked for
+    async function readUser(id, fields) {
+      const plain = fields.filter((f) => f !== 'ForwardingProfiles');
+      const fwd = fields.includes('ForwardingProfiles');
+      const { data: u } = await getFields((sel) => `/Users(${id})?$select=Id,Number${sel ? ',' + sel : ''}${fwd ? '&$expand=ForwardingProfiles' : ''}`, plain, true, 'user:' + plain.join(','));
+      return u;
+    }
+
+    async function load() {
+      status('Loading users...');
+      try {
+        [data, peers] = await Promise.all([loadUserList(userQueries('Id')), loadPeers().catch(() => new Map())]);
+        if (closed) return;
+        const keep = $('tpl').value;
+        $('tpl').innerHTML = '<option value="">Choose a user</option>' + data.users.map((u) => `<option value="${u.id}">${esc(u.Number)} ${esc(u.name)}</option>`).join('');
+        $('tpl').value = keep;
+        if ($('tpl').selectedIndex < 0) $('tpl').value = '';
+        const keepD = $('dept').value;
+        $('dept').innerHTML = '<option value="">All departments</option>' + data.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
+        $('dept').value = keepD;
+        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+        selected = new Set([...selected].filter((id) => data.users.some((u) => String(u.id) === id)));
+        status(`${plural(data.users.length, 'user')}. Choose the template user, what to copy, and tick the users to copy it to.`);
+        await loadTemplate();
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    async function loadTemplate() {
+      const id = $('tpl').value;
+      tpl = null;
+      if (!id) { $('preview').textContent = 'Choose the template user to see what is copied.'; return render(); }
+      const user = data.users.find((u) => String(u.id) === id);
+      $('preview').textContent = `Reading ${user.Number} ${user.name}...`;
+      render();
+      try {
+        const values = await readUser(id, allFields(TEMPLATE_SECTIONS));
+        if (closed || $('tpl').value !== id) return;
+        tpl = { user, values };
+        selected.delete(id);
+      } catch (e) { $('preview').textContent = 'Could not read the template user: ' + e.message; }
+      preview();
+      render();
+    }
+
+    function preview() {
+      if (!tpl) return;
+      const v = tpl.values, out = [];
+      for (const s of sections()) {
+        const have = s.fields.filter((f) => f in v);
+        if (!have.length) { out.push(`${s.label}: not available on this 3CX version`); continue; }
+        if (s.id === 'fwd') {
+          out.push(`${s.label}:`);
+          for (const p of v.ForwardingProfiles || []) out.push(`  ${profileName(p)}: ${profileSummary(p, peers)}`);
+          continue;
+        }
+        out.push(`${s.label}: ` + have.map((f) => `${TEMPLATE_LABEL[f] || f} ${templateValue(f, v[f], peers)}`).join(' · '));
+        if (s.about) out.push('  ' + s.about);
+      }
+      $('preview').textContent = out.join('\n') || 'Tick what to copy.';
+    }
+
+    function visible() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null;
+      const dept = $('dept').value, f = $('filter').value;
+      return data.users.filter((u) => {
+        if (String(u.id) === $('tpl').value) return false;
+        if (q) {
+          if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
+          else if (!q.split(/\s+/).every((w) => `${u.Number} ${u.name} ${u.email}`.toLowerCase().includes(w))) return false;
+        }
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        return f !== 'sel' || selected.has(String(u.id));
+      });
+    }
+
+    function render() {
+      shown = visible();
+      const rows = shown.map((u) => {
+        const s = selected.has(String(u.id)), res = results.get(String(u.id));
+        const badge = res === undefined ? '' : res === '' ? '<span class="tx-badge new">copied</span>' : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${u.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div><b>${esc(u.Number)}</b></div><div title="${esc(u.name)}">${esc(u.name)}</div>
+          <div>${esc(u.depts.map((d) => d.name).join(', '))}</div><div title="${esc(res || '')}">${badge}</div></div>`;
+      }).join('');
+      const el = $('list');
+      el.style.setProperty('--cols', '38px 80px minmax(180px,1.4fr) minmax(140px,1fr) 90px');
+      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Result</div></div>' +
+        (rows || `<div class="tx-empty">${data.users.length ? 'No users match the filters.' : ''}</div>`);
+      const n = selected.size;
+      $('counts').textContent = `${shown.length} visible · ${n} selected`;
+      $('apply').textContent = n ? `Copy to ${plural(n, 'user')}` : 'Copy';
+      $('apply').disabled = !n || !tpl || !sections().length || busy;
+      for (const r of ['reload', 'selall', 'selnone', 'tpl']) $(r).disabled = busy;
+    }
+
+    async function apply() {
+      const secs = sections();
+      const fields = allFields(secs).filter((f) => f in tpl.values);
+      const users = data.users.filter((u) => selected.has(String(u.id)));
+      if (!fields.length || !users.length || busy) return;
+      if (!confirm(`Copy from ${tpl.user.Number} ${tpl.user.name} to ${plural(users.length, 'user')}?\n\n${secs.map((s) => '• ' + s.label).join('\n')}\n\n` +
+        'This replaces these settings of each user.' + (secs.some((s) => s.id === 'rec') ? '\n\nCall recording is included: check the legal requirements first.' : '') +
+        `\n\n${lines(users, (u) => `${u.Number} ${u.name}`)}`)) return;
+      busy = true;
+      results = new Map();
+      render();
+      const t = tpl.values;
+      for (let i = 0; i < users.length && !closed; i++) {
+        const u = users[i];
+        status(`Copying ${i + 1}/${users.length}: ${u.Number} ${u.name}`);
+        try {
+          const cur = await readUser(u.id, fields);
+          const patch = { Id: u.id };
+          for (const f of fields) {
+            if (f === 'ForwardingProfiles') {
+              if (!Array.isArray(cur.ForwardingProfiles)) throw new Error('3CX did not return the forwarding profiles of this user');
+              patch.ForwardingProfiles = profilesFor(t.ForwardingProfiles || [], tpl.user, u, cur.ForwardingProfiles);
+            } else patch[f] = clone(t[f]);
+          }
+          await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify(patch) });
+          // Check what 3CX has now
+          const after = await readUser(u.id, fields);
+          const lost = fields.filter((f) => !covers(patch[f], after[f]));
+          results.set(String(u.id), lost.length ? `3CX did not keep: ${lost.map((f) => TEMPLATE_LABEL[f] || (f === 'ForwardingProfiles' ? 'forwarding rules' : f)).join(', ')}` : '');
+        } catch (e) { results.set(String(u.id), e.message); }
+        render();
+      }
+      busy = false;
+      if (closed) return;
+      const ok = users.filter((u) => results.get(String(u.id)) === '');
+      const bad = users.filter((u) => results.get(String(u.id)));
+      selected = new Set([...selected].filter((id) => results.get(id) !== ''));
+      render();
+      status(`Copied to ${ok.length} of ${plural(users.length, 'user')}.` +
+        (bad.length ? `\n${bad.length} not (fully): ${bad.length === 1 ? 'it stays' : 'they stay'} selected.\n` + lines(bad, (u) => `${u.Number} ${u.name}: ${results.get(String(u.id))}`) : ''));
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((u) => String(u.id) === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
+      lastIdx = idx;
+      render();
+    });
+    $('sections').addEventListener('change', () => { preview(); render(); });
+    $('tpl').onchange = () => { results = new Map(); loadTemplate(); };
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((u) => selected.add(String(u.id))); render(); };
+    $('selnone').onclick = () => { selected.clear(); render(); };
+    $('reload').onclick = () => { results = new Map(); load(); };
+    $('apply').onclick = apply;
+
+    load();
+    return { isDirty: () => busy, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Phone firmware (see which phones have a firmware update, and upgrade many at once)
+  // =====================================================================
+  // SipDevices.Registrar has FirmwareVersion, FirmwareOutdated and FirmwareLatestId (an Id in Firmwares).
+  // Upgrading is POST SipDevices/Pbx.BulkUpdateFirmware { ids: [SipDevice Id] }, the console's Upgrade firmware.
+  // The tool sends one phone per request with a wait in between: each phone downloads the firmware from the PBX
+  // and restarts, and many at once load the PBX and its connection.
+  const FW_DEVICES = [
+    "/SipDevices?$filter=DN/Type eq 'Extension'&$orderby=DN/Number&$select=Id,Online,AssignedFirmware,Registrar&$expand=DN($select=Id,Number,Name;$expand=MemberOf($filter=IsPrimary eq true))",
+    ...SIP_DEVICES,
+  ];
+  const FW_WAIT_KEY = 'tx-fw-wait';
+  const FW_WAIT_DEFAULT = '10';
+  const fwSendable = (d) => d.fwOutdated && d.sipId != null && !d.dect;
+
+  function mountFirmware(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, model, MAC, version" style="width:240px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Model<select data-r="model" style="max-width:220px"><option value="">All models</option></select></label>
+        <label>Online
+          <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
+        </label>
+        <label>Firmware
+          <select data-r="fw"><option value="update" selected>Update available</option><option value="current">Up to date</option><option value="">All phones</option></select>
+        </label>
+        <label>Show
+          <select data-r="filter"><option value="all">All</option><option value="sel">Selected only</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <label class="tx-wait" title="Each phone downloads the firmware from the PBX and restarts. You can change this while the upgrade runs.">Wait between phones
+          <select data-r="wait">${RPS_WAITS.map(([s, t]) => `<option value="${s}">${t}</option>`).join('')}</select>
+        </label>
+        <button data-r="reload">Reload</button>
+        <button data-r="stop" style="display:none">Stop</button>
+        <button data-r="send" class="tx-primary" disabled>Upgrade firmware</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let devices = [];
+    let firmwares = new Map(); // Firmwares Id -> { Version, ... }
+    let selected = new Set();  // device keys
+    let results = new Map();   // MAC -> '' when 3CX accepted the upgrade, else the error
+    let shown = [], lastIdx = null, sortKey = 'Number', busy = false, stopping = false, closed = false;
+    const lines = linesOf;
+
+    $('wait').value = lsGet(FW_WAIT_KEY, FW_WAIT_DEFAULT);
+    if ($('wait').selectedIndex < 0) $('wait').value = FW_WAIT_DEFAULT;
+    $('wait').onchange = () => lsSet(FW_WAIT_KEY, $('wait').value);
+    async function pause(label) {
+      for (let left = Number($('wait').value) || 0; left > 0 && !stopping; left--) {
+        status(label(left));
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
+    const latest = (d) => firmwares.get(d.fwLatest)?.Version || '';
+    // One entry per phone (MAC): a phone with lines for several extensions has a row for each
+    const selPhones = () => [...new Map(devices.filter((d) => selected.has(d.key) && fwSendable(d)).map((d) => [d.mac || d.key, d])).values()];
+
+    async function refresh() {
+      const [data, fws] = await Promise.all([firstWorking(FW_DEVICES), getAll('/Firmwares?$select=Id,Vendor,Model,Version,Default').catch(() => [])]);
+      devices = data.map(sipDevice);
+      firmwares = new Map(fws.map((f) => [String(f.Id), f]));
+      selected = new Set([...selected].filter((k) => devices.some((d) => d.key === k && fwSendable(d))));
+      lastIdx = null;
+      const fill = (el, opts, all) => {
+        const v = $(el).value;
+        $(el).innerHTML = `<option value="">${all}</option>` + opts.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+        $(el).value = v;
+        if ($(el).selectedIndex < 0) $(el).selectedIndex = 0;
+      };
+      fill('dept', [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))].sort((a, b) => cmp(a[1], b[1])), 'All departments');
+      fill('model', [...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models');
+      const noFw = data.length && !data.some((x) => x.Registrar && 'FirmwareOutdated' in x.Registrar);
+      $('note').textContent = noFw ? 'This 3CX version did not return the firmware of the phones.' : '';
+      $('note').style.display = noFw ? 'block' : 'none';
+      render();
+    }
+
+    async function load() {
+      status('Loading phones...');
+      try {
+        await refresh();
+        const n = new Set(devices.filter(fwSendable).map((d) => d.mac || d.key)).size;
+        status(`${plural(new Set(devices.map((d) => d.mac || d.key)).size, 'phone')}, ${n} with a firmware update. Tick phones and click Upgrade firmware.`);
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    function visible() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null;
+      const dept = $('dept').value, model = $('model').value, online = $('online').value, fw = $('fw').value, f = $('filter').value;
+      const val = (d) => (sortKey === 'Name' ? d.name : sortKey === 'Dept' ? deptName(d) : sortKey === 'Model' ? d.model
+        : sortKey === 'MAC' ? d.mac : sortKey === 'Version' ? d.fwVersion : d.number);
+      return devices.filter((d) => {
+        if (q) {
+          if (prefix !== null) { if (!d.number.startsWith(prefix)) return false; }
+          else if (!q.split(/\s+/).every((w) => [d.number, d.name, deptName(d), d.model, d.agent, d.mac, d.fwVersion, latest(d)].join(' ').toLowerCase().includes(w))) return false;
+        }
+        if (dept && !d.depts.some((g) => g.id === dept)) return false;
+        if (model && d.model !== model) return false;
+        if (online && d.online !== (online === 'on')) return false;
+        if (fw === 'update' && !d.fwOutdated) return false;
+        if (fw === 'current' && (d.fwOutdated || !d.fwVersion)) return false;
+        return f !== 'sel' || selected.has(d.key);
+      }).sort((a, b) => { const x = val(a), y = val(b); return (!x - !y) || cmp(x, y) || cmp(a.number, b.number); });
+    }
+
+    function render() {
+      shown = visible();
+      const head = (k, label) => `<div data-sort="${k}">${label}${sortKey === k ? ' ▲' : ''}</div>`;
+      const rows = shown.map((d) => {
+        const ok = fwSendable(d), s = selected.has(d.key), res = results.get(d.mac);
+        const why = ok ? '' : ` title="${d.dect ? '3CX does not upgrade DECT devices' : d.fwOutdated ? 'No SIP device id' : 'No firmware update for this phone'}"`;
+        const dot = typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '';
+        const upd = d.fwOutdated ? `<span class="tx-warn">${esc(latest(d) || 'Newer available')}</span>` : d.fwVersion ? '<span class="tx-ok">Up to date</span>' : '';
+        const badge = res === undefined ? '' : res === '' ? '<span class="tx-badge new" title="3CX accepted the upgrade">sent</span>' : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
+        return `<div class="tx-r ${ok ? 'tx-row' : 'tx-off'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"${why}>
+          <div>${ok ? `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>` : ''}</div><div>${dot}<b>${esc(d.number)}</b></div>
+          <div title="${esc(d.name)}">${esc(d.name)}</div><div title="${esc(deptName(d))}">${esc(deptName(d))}</div>
+          <div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div>
+          <div title="${esc(d.fwVersion)}">${esc(d.fwVersion)}</div><div>${upd}</div><div>${badge}</div></div>`;
+      }).join('');
+      const el = $('list');
+      el.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(120px,.8fr) 125px minmax(110px,.8fr) minmax(120px,.8fr) 76px');
+      el.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'Name')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
+        `${head('MAC', 'MAC address')}${head('Version', 'Firmware')}<div>Update</div><div>Result</div></div>` +
+        (rows || `<div class="tx-empty">${devices.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
+      const n = selPhones().length;
+      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
+      $('send').textContent = n ? `Upgrade firmware of ${plural(n, 'phone')}` : 'Upgrade firmware';
+      $('send').disabled = !n || busy;
+      $('stop').style.display = busy ? '' : 'none';
+      $('stop').disabled = stopping;
+      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    $('send').onclick = async () => {
+      const todo = selPhones();
+      if (!todo.length || busy) return;
+      const wait = Number($('wait').value) || 0;
+      if (!confirm(`Upgrade the firmware of ${plural(todo.length, 'phone')}?\n\nEach phone downloads the firmware from the PBX and restarts to install it, ` +
+        'which ends calls in progress and takes a few minutes. Best done outside office hours.' +
+        (wait && todo.length > 1 ? `\n\nWith ${wait} s between phones this takes at least ${Math.ceil(((todo.length - 1) * wait) / 60)} minutes. You can stop it at any time.` : '') +
+        `\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.fwVersion || '?'} → ${latest(d) || 'newer'}`)}`)) return;
+      const before = new Map(todo.map((d) => [d.mac, d.fwVersion]));
+      busy = true;
+      stopping = false;
+      results = new Map();
+      render();
+      let failed = 0;
+      for (let i = 0; i < todo.length && !stopping; i++) {
+        const d = todo[i], what = `phone ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`;
+        if (i) await pause((s) => `Waiting ${s} s before ${what}${failed ? ` · ${failed} failed` : ''}`);
+        if (stopping) break;
+        status(`Upgrading ${what}`);
+        try { await api('/SipDevices/Pbx.BulkUpdateFirmware', { method: 'POST', body: JSON.stringify({ ids: [d.sipId] }) }); results.set(d.mac, ''); }
+        catch (e) { results.set(d.mac, e.message); failed++; }
+        render();
+      }
+      const stopped = stopping;
+      busy = false;
+      stopping = false;
+      if (closed) return;
+      selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac) !== ''));
+      status('Checking...');
+      let readError = '';
+      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      const ok = todo.filter((d) => results.get(d.mac) === '');
+      const bad = todo.filter((d) => results.get(d.mac));
+      const notSent = todo.length - ok.length - bad.length;
+      const newer = ok.filter((d) => { const x = devices.find((y) => y.mac === d.mac); return x && x.fwVersion && x.fwVersion !== before.get(d.mac); }).length;
+      status((stopped ? 'Stopped. ' : '') + `3CX accepted the firmware upgrade for ${ok.length} of ${plural(todo.length, 'phone')}.` +
+        (ok.length ? ` The phones download it and restart, which takes a few minutes${readError ? '' : `: ${newer} already ${newer === 1 ? 'shows' : 'show'} a new version`}. Reload later to see the rest.` : '') +
+        (readError ? `\nThe list could not be read again (${readError}).` : '') +
+        (bad.length || notSent ? `\n${[bad.length && `${bad.length} failed`, notSent && `${notSent} not sent`].filter(Boolean).join(' and ')}: ${bad.length + notSent === 1 ? 'it stays' : 'they stay'} selected.` : '') +
+        (bad.length ? '\n' + lines(bad, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
+    };
+    $('stop').onclick = () => { stopping = true; render(); status('Stopping...'); };
+
+    $('list').addEventListener('click', (e) => {
+      const th = e.target.closest('[data-sort]');
+      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((d) => d.key === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) if (fwSendable(shown[i])) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
+      lastIdx = idx;
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'model', 'online', 'fw', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.filter(fwSendable).forEach((d) => selected.add(d.key)); render(); };
+    $('selnone').onclick = () => { selected.clear(); render(); };
+    $('reload').onclick = () => { results = new Map(); load(); };
+
+    load();
+    return { isDirty: () => busy, destroy: () => { closed = true; stopping = true; } };
+  }
+
+  // =====================================================================
+  // Tool: DID numbers (add many numbers to a trunk, route many numbers at once)
+  // =====================================================================
+  // A trunk lists its numbers in Trunks.DidNumbers; adding numbers sends the trunk's whole list back with the new ones
+  // (PATCH Trunks). Each number is routed by an inbound rule (InboundRules: Data = the number, a destination for
+  // office hours, out of office hours and holidays); DidNumbers lists every number with its rule (RoutingRule).
+  // Routing a number changes its rule (PATCH) or creates one (POST), shaped like the PBX's other DID rules.
+  // After each change the tool reads 3CX again and reports what it has.
+  const TRUNK_DIDS = ['/Trunks?$select=Id,Number,DidNumbers,Gateway($select=Name)', '/Trunks?$select=Id,Number,DidNumbers,Gateway'];
+  const DID_MAX = 10000;
+  // "3100001000-999" = 3100001000 to 3100001999 (the end replaces the last digits), "3100001000-3100001999" too
+  function parseDids(text) {
+    const numbers = [], errors = [];
+    for (const tok of String(text || '').split(/[\s,;]+/).filter(Boolean)) {
+      const m = /^(\+?)(\d+)(?:-(\d+))?$/.exec(tok);
+      if (!m) { errors.push(`"${tok}" is not a number or range`); continue; }
+      const [, plus, a, b] = m;
+      if (!b) { numbers.push(plus + a); continue; }
+      const end = b.length < a.length ? a.slice(0, a.length - b.length) + b : b;
+      if (end.length !== a.length) { errors.push(`"${tok}": the end has more digits than the start`); continue; }
+      const from = BigInt(a), to = BigInt(end);
+      if (to < from) { errors.push(`"${tok}": the end is before the start`); continue; }
+      if (to - from >= BigInt(DID_MAX)) { errors.push(`"${tok}": more than ${DID_MAX} numbers`); continue; }
+      for (let x = from; x <= to; x++) numbers.push(plus + x.toString().padStart(a.length, '0'));
+    }
+    return { numbers: [...new Set(numbers)], errors };
+  }
+  const didKey = (trunkId, number) => `${trunkId}|${number}`;
+  // Peer types a DID can go to, and the destination type for them
+  const DID_TARGET = { Extension: 'Extension', Queue: 'Queue', RingGroup: 'RingGroup', IVR: 'IVR', RoutePoint: 'RoutePoint' };
+
+  function mountDids(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, destination" style="width:220px"></label>
+        <label>Trunk<select data-r="trunk"><option value="">All trunks</option></select></label>
+        <label>Show
+          <select data-r="filter"><option value="">All numbers</option><option value="free">Without a route</option><option value="routed">With a route</option><option value="sel">Selected only</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="add">Add numbers</button>
+        <span class="tx-sep"></span>
+        <button data-r="assign" disabled>Route</button>
+        <button data-r="unroute" disabled>Remove route</button>
+        <span class="tx-sep"></span>
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="csv">Export CSV</button>
+        <button data-r="reload">Reload</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let trunks = [];   // { id, number, name, dids: [] }
+    let rows = [];     // { key, number, trunk, rule }
+    let rules = [];
+    let peers = new Map();
+    let selected = new Set(); // row keys
+    let shown = [], lastIdx = null, busy = false, closed = false;
+    const lines = linesOf;
+
+    async function refresh() {
+      const [t, dids, r, p] = await Promise.all([
+        firstWorking(TRUNK_DIDS),
+        firstWorking(['/DidNumbers?$expand=RoutingRule', '/DidNumbers']).catch(() => []),
+        firstWorking(['/InboundRules?$expand=TrunkDN($select=Id,Number,Name)', '/InboundRules']).catch(() => []),
+        loadPeers().catch(() => new Map()),
+      ]);
+      peers = p;
+      rules = r.map(stripOdata);
+      trunks = t.filter((x) => Array.isArray(x.DidNumbers)).map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Gateway?.Name || x.Number || '#' + x.Id, dids: x.DidNumbers }));
+      const byKey = new Map();
+      const add = (trunkId, number, rule) => {
+        const k = didKey(trunkId, number);
+        const row = byKey.get(k) || { key: k, number: String(number), trunk: trunks.find((x) => x.id === trunkId), rule: null };
+        row.rule = row.rule || rule || null;
+        byKey.set(k, row);
+      };
+      for (const tr of trunks) for (const n of tr.dids) add(tr.id, n);
+      for (const d of dids) add(d.TrunkId, d.Number, d.RoutingRule ? stripOdata(d.RoutingRule) : null);
+      // A rule that DidNumbers did not link: the rule for this number (on this trunk, if the rule names one)
+      for (const row of byKey.values()) {
+        const full = rules.find((x) => (row.rule?.Id != null && x.Id === row.rule.Id) ||
+          (row.rule?.Id == null && String(x.Data) === row.number && (!x.TrunkDN?.Id || x.TrunkDN.Id === row.trunk?.id)));
+        if (full) row.rule = full;
+      }
+      rows = [...byKey.values()].sort((a, b) => cmp(a.number, b.number));
+      selected = new Set([...selected].filter((k) => byKey.has(k)));
+      lastIdx = null;
+      const keep = $('trunk').value;
+      $('trunk').innerHTML = '<option value="">All trunks</option>' + trunks.map((x) => `<option value="${x.id}">${esc(x.name)} (${x.dids.length})</option>`).join('');
+      $('trunk').value = keep;
+      if ($('trunk').selectedIndex < 0) $('trunk').selectedIndex = 0;
+      render();
+    }
+
+    async function load() {
+      status('Loading numbers...');
+      try {
+        await refresh();
+        status(`${plural(rows.length, 'number')} on ${plural(trunks.length, 'trunk')}, ${rows.filter((x) => !x.rule).length} without a route.`);
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    const dest = (row) => destText(row.rule?.OfficeHoursDestination, peers);
+    const ooo = (row) => {
+      const r = row.rule;
+      if (!r || !r.OutOfOfficeHoursDestination || destKey(r.OutOfOfficeHoursDestination) === destKey(r.OfficeHoursDestination)) return '';
+      return destText(r.OutOfOfficeHoursDestination, peers);
+    };
+    function visible() {
+      const q = $('search').value.trim().toLowerCase(), tr = $('trunk').value, f = $('filter').value;
+      return rows.filter((x) => {
+        if (tr && String(x.trunk?.id) !== tr) return false;
+        if (f === 'free' && x.rule) return false;
+        if (f === 'routed' && !x.rule) return false;
+        if (f === 'sel' && !selected.has(x.key)) return false;
+        return !q || q.split(/\s+/).every((w) => `${x.number} ${dest(x)} ${ooo(x)} ${x.rule?.RuleName || ''}`.toLowerCase().includes(w));
+      });
+    }
+
+    function render() {
+      shown = visible();
+      const html = shown.map((x) => {
+        const s = selected.has(x.key);
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${esc(x.key)}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div><b>${esc(x.number)}</b></div><div>${esc(x.trunk?.name || '')}</div>
+          <div title="${esc(dest(x))}">${x.rule ? esc(dest(x)) : '<span class="tx-faint">No route</span>'}</div>
+          <div title="${esc(ooo(x))}">${esc(ooo(x))}</div><div title="${esc(x.rule?.RuleName || '')}">${esc(x.rule?.RuleName || '')}</div></div>`;
+      }).join('');
+      const el = $('list');
+      el.style.setProperty('--cols', '38px minmax(130px,.8fr) minmax(120px,.8fr) minmax(180px,1.3fr) minmax(150px,1fr) minmax(120px,.8fr)');
+      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Trunk</div><div>Goes to</div><div>Out of office hours</div><div>Rule</div></div>' +
+        (html || `<div class="tx-empty">${rows.length ? 'No numbers match the filters.' : 'No DID numbers. Use Add numbers to add them to a trunk.'}</div>`);
+      const n = selected.size, routed = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null).length;
+      $('counts').textContent = `${shown.length} visible · ${n} selected`;
+      $('assign').textContent = n ? `Route ${plural(n, 'number')}` : 'Route';
+      $('assign').disabled = !n || busy;
+      $('unroute').disabled = !routed || busy;
+      for (const r of ['add', 'reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+
+    // --- Add numbers to a trunk ---
+    function openAdd() {
+      if (!trunks.length) return status('No trunk that can have DID numbers.');
+      const P = showPanel(`
+        <div class="tx-panel-h">Add numbers to a trunk</div>
+        <div class="tx-prow"><label>Trunk<select data-p="trunk" class="tx-wide">${trunks.map((x) => `<option value="${x.id}">${esc(x.name)} (${x.dids.length} numbers)</option>`).join('')}</select></label></div>
+        <label>Numbers: one per line, or separated by commas. A range: <code>3100001000-999</code> or <code>3100001000-3100001999</code>
+          <textarea data-p="text" rows="4" placeholder="3100001000-999"></textarea></label>
+        <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary" disabled>Add</button><button data-p="cancel">Cancel</button></div>`);
+      if ($('trunk').value) P('trunk').value = $('trunk').value;
+      const parsed = () => {
+        const { numbers, errors } = parseDids(P('text').value);
+        const tr = trunks.find((x) => String(x.id) === P('trunk').value);
+        const have = new Set(tr?.dids.map(String));
+        return { tr, errors, add: numbers.filter((n) => !have.has(n)), already: numbers.filter((n) => have.has(n)) };
+      };
+      const info = () => {
+        const { add, already, errors } = parsed();
+        P('info').textContent = errors.length ? errors.join('; ')
+          : !add.length && !already.length ? '' : `${plural(add.length, 'new number')}${add.length ? `: ${add[0]}${add.length > 1 ? ` to ${add[add.length - 1]}` : ''}` : ''}` +
+            (already.length ? `. ${plural(already.length, 'number')} ${already.length === 1 ? 'is' : 'are'} already on this trunk.` : '.');
+        P('info').className = errors.length ? 'tx-no' : 'tx-muted';
+        P('go').disabled = !!errors.length || !add.length;
+        P('go').textContent = add.length ? `Add ${plural(add.length, 'number')}` : 'Add';
+      };
+      P('text').oninput = info;
+      P('trunk').onchange = info;
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = async () => {
+        const { tr, add, errors } = parsed();
+        if (errors.length || !add.length || busy) return;
+        if (!confirm(`Add ${plural(add.length, 'number')} to trunk ${tr.name}?\n\n${lines(add, (n) => n, 10)}`)) return;
+        busy = true;
+        hidePanel();
+        render();
+        try {
+          status(`Adding ${plural(add.length, 'number')} to ${tr.name}...`);
+          // The trunk's list as 3CX has it now, so numbers added elsewhere in the meantime are kept
+          const cur = stripOdata(await api(`/Trunks(${tr.id})?$select=Id,DidNumbers`));
+          const list = [...new Set([...(cur.DidNumbers || []).map(String), ...add])];
+          await api(`/Trunks(${tr.id})`, { method: 'PATCH', body: JSON.stringify({ Id: tr.id, DidNumbers: list }) });
+          const after = new Set((stripOdata(await api(`/Trunks(${tr.id})?$select=Id,DidNumbers`)).DidNumbers || []).map(String));
+          const kept = add.filter((n) => after.has(n));
+          busy = false;
+          await refresh();
+          status(`${tr.name} now has ${kept.length} of the ${plural(add.length, 'new number')}.` +
+            (kept.length < add.length ? `\n3CX did not keep ${add.length - kept.length}: ${add.filter((n) => !after.has(n)).slice(0, 10).join(', ')}` : '') +
+            (kept.length ? '\nTick them and use Route to send them to a user, queue or other destination.' : ''));
+          $('filter').value = 'free';
+          render();
+        } catch (e) { busy = false; status('Error: ' + e.message); render(); }
+      };
+      info();
+    }
+
+    // --- Route numbers ---
+    function openAssign() {
+      const sel = rows.filter((x) => selected.has(x.key));
+      if (!sel.length || busy) return;
+      // Default: the most common length of user extension numbers
+      const lens = new Map();
+      for (const p of peers.values()) if (p.type === 'Extension') lens.set(p.number.length, (lens.get(p.number.length) || 0) + 1);
+      const common = [...lens].sort((a, b) => b[1] - a[1])[0]?.[0] || 3;
+      const P = showPanel(`
+        <div class="tx-panel-h">Route ${plural(sel.length, 'number')}</div>
+        <div class="tx-prow">
+          <label>How<select data-p="mode"><option value="one">All to one destination</option><option value="tail">Each to the extension in its last digits</option></select></label>
+          <label data-p="one-w">Destination${destField('dest', peers, { none: false })}</label>
+          <label data-p="tail-w" style="display:none">Last digits<input data-p="digits" type="number" min="1" max="8" value="${common}" style="width:80px"></label>
+        </div>
+        <label class="tx-inline"><input type="checkbox" data-p="all" checked> Also out of office hours and on holidays (the destination's own office hours then apply)</label>
+        <label class="tx-inline"><input type="checkbox" data-p="cid"> Make the number the outbound caller ID of the user it goes to</label>
+        <pre class="tx-report" data-p="prev" style="margin-top:10px;max-height:160px;overflow:auto"></pre>
+        <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary">Route</button><button data-p="cancel">Cancel</button></div>`);
+      const D = wireDest(P, 'dest');
+      // The destination for each number, or why it has none
+      const plan = () => sel.map((x) => {
+        if (P('mode').value === 'one') return { x, d: D.valid() ? D.get(peers) : null, why: 'enter the external number' };
+        const n = Number(P('digits').value) || 0, tail = x.number.slice(-n), p = peers.get(tail);
+        if (!n || !p || !DID_TARGET[p.type]) return { x, d: null, why: `no extension ${tail}` };
+        return { x, d: { To: DID_TARGET[p.type], Number: p.number, Name: p.name, Type: p.type } };
+      });
+      const prev = () => {
+        P('one-w').style.display = P('mode').value === 'one' ? '' : 'none';
+        P('tail-w').style.display = P('mode').value === 'tail' ? '' : 'none';
+        const pl = plan(), ok = pl.filter((p) => p.d);
+        P('prev').textContent = lines(pl, (p) => `${p.x.number} → ${p.d ? destText(p.d, peers) : 'skipped: ' + p.why}${p.x.rule ? `   (now: ${dest(p.x)})` : ''}`, 200);
+        P('go').disabled = !ok.length;
+        P('go').textContent = ok.length ? `Route ${plural(ok.length, 'number')}` : 'Route';
+      };
+      for (const n of ['mode', 'dest', 'dest-ext', 'digits']) { P(n).addEventListener('input', prev); P(n).addEventListener('change', prev); }
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => route(plan().filter((p) => p.d), P('all').checked, P('cid').checked);
+      prev();
+    }
+
+    async function route(todo, all, cid) {
+      if (!todo.length || busy) return;
+      const moving = todo.filter((p) => p.x.rule);
+      if (!confirm(`Route ${plural(todo.length, 'number')}?\n\n` + lines(todo, (p) => `${p.x.number} → ${destText(p.d, peers)}`) +
+        (moving.length ? `\n\n${plural(moving.length, 'number')} ${moving.length === 1 ? 'has' : 'have'} a route now, which changes.` : '') +
+        (cid ? '\n\nThe number becomes the outbound caller ID of the user it goes to.' : ''))) return;
+      busy = true;
+      hidePanel();
+      render();
+      // A new rule looks like the PBX's other DID rules; without one, like the console's defaults
+      const like = rules.find((r) => r.Condition === 'BasedOnDID') || {};
+      const base = {
+        Condition: 'BasedOnDID', CallType: like.CallType || 'AllCalls',
+        AlterDestinationDuringOutOfOfficeHours: like.AlterDestinationDuringOutOfOfficeHours ?? false,
+        AlterDestinationDuringHolidays: like.AlterDestinationDuringHolidays ?? false,
+        ...(like.Hours ? { Hours: clone(like.Hours) } : {}),
+      };
+      const errors = [], done = [];
+      for (let i = 0; i < todo.length && !closed; i++) {
+        const { x, d } = todo[i];
+        status(`Routing ${i + 1}/${todo.length}: ${x.number}`);
+        const dests = { OfficeHoursDestination: d, ...(all || !x.rule ? { OutOfOfficeHoursDestination: d, HolidaysDestination: d } : {}) };
+        try {
+          if (x.rule?.Id != null) await api(`/InboundRules(${x.rule.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: x.rule.Id, ...dests }) });
+          else {
+            await api('/InboundRules', { method: 'POST', body: JSON.stringify({ ...base, RuleName: x.number, Data: x.number,
+              TrunkDN: { Id: x.trunk.id, Number: x.trunk.number }, ...dests }) });
+          }
+          done.push(todo[i]);
+        } catch (e) { errors.push(`${x.number}: ${e.message}`); }
+      }
+      // Outbound caller ID: per user the last number routed to that user
+      let cids = 0;
+      if (cid && !closed) {
+        const byUser = new Map(done.filter((p) => p.d.Type === 'Extension' || p.d.To === 'Extension').map((p) => [p.d.Number, p.x.number]));
+        for (const [ext, number] of byUser) {
+          const u = peers.get(ext);
+          status(`Caller ID of ${ext}...`);
+          try { await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, OutboundCallerID: number }) }); cids++; }
+          catch (e) { errors.push(`caller ID of ${ext}: ${e.message}`); }
+        }
+      }
+      busy = false;
+      if (closed) return;
+      status('Checking...');
+      let readError = '';
+      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      const now = (p) => rows.find((r) => r.key === p.x.key);
+      const kept = done.filter((p) => destKey(now(p)?.rule?.OfficeHoursDestination) === destKey(p.d));
+      selected = new Set([...selected].filter((k) => !kept.some((p) => p.x.key === k)));
+      render();
+      status(`${kept.length} of ${plural(todo.length, 'number')} now go to their new destination in 3CX.` +
+        (cid ? ` Caller ID set for ${plural(cids, 'user')}.` : '') +
+        (readError ? `\nThe list could not be read again (${readError}).` : done.length > kept.length ? `\n${done.length - kept.length} accepted, but 3CX shows another destination: Reload later.` : '') +
+        (errors.length ? '\n' + errors.slice(0, 15).join('\n') : ''));
+    }
+
+    async function unroute() {
+      const sel = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null);
+      if (!sel.length || busy) return;
+      if (!confirm(`Remove the route of ${plural(sel.length, 'number')}?\n\nCalls to them then have no destination. The numbers stay on their trunk.\n\n` +
+        lines(sel, (x) => `${x.number} (now: ${dest(x)})`))) return;
+      busy = true;
+      render();
+      const errors = [];
+      for (let i = 0; i < sel.length && !closed; i++) {
+        status(`Removing ${i + 1}/${sel.length}: ${sel[i].number}`);
+        try { await api(`/InboundRules(${sel[i].rule.Id})`, { method: 'DELETE' }); } catch (e) { errors.push(`${sel[i].number}: ${e.message}`); }
+      }
+      busy = false;
+      if (closed) return;
+      try { await refresh(); } catch (e) { errors.push('reading again: ' + e.message); }
+      const left = sel.filter((x) => rows.find((r) => r.key === x.key)?.rule).length;
+      status(`${sel.length - left} of ${plural(sel.length, 'number')} have no route now.` + (errors.length ? '\n' + errors.join('\n') : ''));
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((x) => x.key === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
+      lastIdx = idx;
+      hidePanel();
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['trunk', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((x) => selected.add(x.key)); hidePanel(); render(); };
+    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
+    $('add').onclick = openAdd;
+    $('assign').onclick = openAssign;
+    $('unroute').onclick = unroute;
+    $('reload').onclick = () => { hidePanel(); load(); };
+    $('csv').onclick = () => downloadCsv(`3cx-dids-${today()}.csv`,
+      [['Number', 'Trunk', 'Goes to', 'Out of office hours', 'Rule'], ...rows.map((x) => [x.number, x.trunk?.name || '', x.rule ? dest(x) : '', ooo(x), x.rule?.RuleName || ''])]);
+
+    load();
+    return { isDirty: () => busy, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Queue & ring group settings (side by side, change many at once)
+  // =====================================================================
+  // Reads the settings of all queues or ring groups (only the fields this 3CX build has), lets you change one setting
+  // for many at once, and saves with PATCH Queues / RingGroups, sending only the changed fields. Then it reads them
+  // again and reports what 3CX did not keep.
+  const POLLING_LABEL = {
+    Hunt: 'Hunt (in order)', RingAll: 'Ring all', HuntRandomStart: 'Hunt, random start', NextAgent: 'Round robin (next agent)',
+    LongestWaiting: 'Longest waiting', LeastTalkTime: 'Least talk time', FewestAnswered: 'Fewest answered', HuntBy3s: 'Hunt by threes',
+    First3Available: 'First 3 available', SkillBasedRouting_RingAll: 'Skills: ring all', SkillBasedRouting_HuntRandomStart: 'Skills: hunt, random start',
+    SkillBasedRouting_RoundRobin: 'Skills: round robin', SkillBasedRouting_FewestAnswered: 'Skills: fewest answered',
+  };
+  const RING_LABEL = { Hunt: 'Hunt (in order)', RingAll: 'Ring all', Paging: 'Paging' };
+  const QREC_LABEL = { Disabled: 'Off', AllowToOptOut: 'On, caller can opt out', AskToOptIn: 'Caller must opt in' };
+  const QS_TYPES = {
+    queue: { label: 'Queues', one: 'queue', entity: 'Queues', members: 'Agents', width: 1700, fields: [
+      { key: 'PollingStrategy', label: 'Ring strategy', type: 'enum', values: POLLING_LABEL, w: 'minmax(150px,1fr)' },
+      { key: 'RingTimeout', label: 'Ring (s)', long: 'Ring time per agent (seconds)', type: 'int', w: '72px' },
+      { key: 'MasterTimeout', label: 'Max wait (s)', long: 'Maximum wait in the queue (seconds)', type: 'int', w: '90px' },
+      { key: 'MaxCallersInQueue', label: 'Max callers', long: 'Maximum callers in the queue', type: 'int', w: '86px' },
+      { key: 'WrapUpTime', label: 'Wrap-up (s)', long: 'Wrap-up time (seconds)', type: 'int', w: '86px' },
+      { key: 'SLATime', label: 'SLA (s)', long: 'SLA time (seconds)', type: 'int', w: '68px' },
+      { key: 'AnnounceQueuePosition', label: 'Position', long: 'Announce the queue position', type: 'bool', w: '70px' },
+      { key: 'AnnouncementInterval', label: 'Every (s)', long: 'Announce every (seconds)', type: 'int', w: '72px' },
+      { key: 'CallbackEnableTime', label: 'Callback (s)', long: 'Offer a callback after (seconds)', type: 'int', w: '88px' },
+      { key: 'PriorityQueue', label: 'Priority', long: 'Priority queue', type: 'bool', w: '66px' },
+      { key: 'Recording', label: 'Recording', type: 'enum', values: QREC_LABEL, w: 'minmax(100px,.7fr)' },
+      { key: 'ForwardNoAnswer', label: 'If no answer', long: 'Destination if no answer', type: 'dest', w: 'minmax(160px,1.1fr)' },
+      { key: 'IntroFile', label: 'Intro', long: 'Intro prompt', type: 'file', w: 'minmax(110px,.8fr)' },
+      { key: 'OnHoldFile', label: 'Music on hold', type: 'file', w: 'minmax(110px,.8fr)' },
+    ] },
+    ringgroup: { label: 'Ring groups', one: 'ring group', entity: 'RingGroups', members: 'Members', width: 0, fields: [
+      { key: 'RingStrategy', label: 'Ring strategy', type: 'enum', values: RING_LABEL, w: 'minmax(140px,1fr)' },
+      { key: 'RingTime', label: 'Ring (s)', long: 'Ring time (seconds)', type: 'int', w: '80px' },
+      { key: 'ForwardNoAnswer', label: 'If no answer', long: 'Destination if no answer', type: 'dest', w: 'minmax(180px,1.3fr)' },
+      { key: 'GreetingFile', label: 'Greeting', type: 'file', w: 'minmax(130px,1fr)' },
+    ] },
+  };
+
+  function mountQueueSettings(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Show<select data-r="type"><option value="queue">Queues</option><option value="ringgroup">Ring groups</option></select></label>
+        <label>Search<input data-r="search" placeholder="number, name" style="width:200px"></label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="change" disabled>Change setting</button>
+        <button data-r="revert" disabled>Undo changes</button>
+        <span class="tx-sep"></span>
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let type = 'queue';
+    let items = [];          // { id, number, name, members, raw }
+    let fields = [];         // the fields of this type that this 3CX returned
+    let pending = new Map(); // id -> { field: new value }
+    let selected = new Set();
+    let peers = new Map(), prompts = [];
+    let shown = [], lastIdx = null, busy = false, closed = false;
+    const T = () => QS_TYPES[type];
+    const lines = linesOf;
+
+    async function load() {
+      status(`Loading ${T().label.toLowerCase()}...`);
+      try {
+        const t = T();
+        const [res, p, cp] = await Promise.all([
+          getFields((sel) => `/${t.entity}?$select=Id,Number,Name${sel ? ',' + sel : ''}&$expand=${t.members}($select=Number)&$orderby=Number`, t.fields.map((f) => f.key)),
+          loadPeers().catch(() => new Map()),
+          getAll('/CustomPrompts?$select=Filename,DisplayName').catch(() => []),
+        ]);
+        if (closed) return;
+        peers = p;
+        prompts = cp.map((x) => ({ file: x.Filename, name: x.DisplayName || x.Filename })).sort((a, b) => cmp(a.name, b.name));
+        fields = t.fields.filter((f) => res.fields.includes(f.key));
+        items = res.data.map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Name || '', members: (x[t.members] || []).length, raw: stripOdata(x) }));
+        pending = new Map();
+        selected = new Set([...selected].filter((id) => items.some((x) => String(x.id) === id)));
+        const missing = t.fields.filter((f) => !res.fields.includes(f.key)).map((f) => f.long || f.label);
+        $('note').textContent = missing.length ? `Not available on this 3CX version: ${missing.join(', ')}.` : '';
+        $('note').style.display = missing.length ? 'block' : 'none';
+        status(`${plural(items.length, t.one)}. Tick some, then Change setting.`);
+        render();
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    const value = (x, f) => (pending.get(x.id) && f.key in pending.get(x.id) ? pending.get(x.id)[f.key] : x.raw[f.key]);
+    const fileName = (v) => prompts.find((p) => p.file === v)?.name || v || '';
+    function show(f, v) {
+      if (f.type === 'enum') return f.values[v] || v || '';
+      if (f.type === 'bool') return v === true ? 'yes' : v === false ? 'no' : '';
+      if (f.type === 'dest') return destText(v, peers);
+      if (f.type === 'file') return fileName(v);
+      return v ?? '';
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase();
+      shown = items.filter((x) => !q || q.split(/\s+/).every((w) => `${x.number} ${x.name}`.toLowerCase().includes(w)));
+      const el = $('list');
+      el.classList.toggle('tx-mw', !!T().width);
+      el.style.setProperty('--minw', T().width ? T().width + 'px' : 'auto');
+      el.style.setProperty('--cols', `38px 70px minmax(140px,1fr) 70px ${fields.map((f) => f.w).join(' ')}`);
+      const rows = shown.map((x) => {
+        const s = selected.has(String(x.id)), ch = pending.get(x.id) || {};
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${x.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div><b>${esc(x.number)}</b></div><div title="${esc(x.name)}">${esc(x.name)}</div><div>${x.members}</div>` +
+          fields.map((f) => { const t = String(show(f, value(x, f))); return `<div class="${f.key in ch ? 'tx-chg' : ''}" title="${esc(t)}">${esc(t)}</div>`; }).join('') + '</div>';
+      }).join('');
+      el.innerHTML = `<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>${T().members === 'Agents' ? 'Agents' : 'Members'}</div>` +
+        fields.map((f) => `<div title="${esc(f.long || f.label)}">${esc(f.label)}</div>`).join('') + '</div>' +
+        (rows || `<div class="tx-empty">${items.length ? 'Nothing matches the search.' : `No ${T().label.toLowerCase()}.`}</div>`);
+      const n = selected.size, changed = pending.size;
+      $('counts').textContent = `${shown.length} visible · ${n} selected${changed ? ` · ${changed} changed` : ''}`;
+      $('change').disabled = !n || busy || !fields.length;
+      $('change').textContent = n ? `Change setting of ${n}` : 'Change setting';
+      $('revert').disabled = !changed || busy;
+      $('save').disabled = !changed || busy;
+      $('save').textContent = changed ? `Save ${plural(changed, T().one)}` : 'Save';
+      for (const r of ['reload', 'selall', 'selnone', 'type']) $(r).disabled = busy;
+    }
+
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+
+    function openChange() {
+      const sel = items.filter((x) => selected.has(String(x.id)));
+      if (!sel.length) return;
+      const P = showPanel(`
+        <div class="tx-panel-h">Change a setting of ${plural(sel.length, T().one)}</div>
+        <div class="tx-prow">
+          <label>Setting<select data-p="field">${fields.map((f) => `<option value="${f.key}">${esc(f.long || f.label)}</option>`).join('')}</select></label>
+          <label>New value<span data-p="slot"></span></label>
+        </div>
+        <div class="tx-muted" data-p="now" style="margin-bottom:10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Apply to ${plural(sel.length, T().one)}</button><button data-p="cancel">Cancel</button>
+          <span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
+      let get = () => undefined;
+      const slot = () => {
+        const f = fields.find((x) => x.key === P('field').value);
+        const vals = [...new Set(sel.map((x) => JSON.stringify(value(x, f))))];
+        P('now').textContent = `Now: ${vals.map((v) => show(f, v === undefined ? undefined : JSON.parse(v)) || 'empty').slice(0, 6).join(' · ')}${vals.length > 6 ? ' …' : ''}`;
+        const first = sel.length ? value(sel[0], f) : undefined;
+        if (f.type === 'enum') {
+          P('slot').innerHTML = `<select data-p="v">${Object.entries(f.values).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join('')}</select>`;
+          if (first) P('v').value = first;
+          get = () => P('v').value;
+        } else if (f.type === 'bool') {
+          P('slot').innerHTML = '<select data-p="v"><option value="1">yes</option><option value="0">no</option></select>';
+          P('v').value = first ? '1' : '0';
+          get = () => P('v').value === '1';
+        } else if (f.type === 'int') {
+          P('slot').innerHTML = `<input data-p="v" type="number" min="0" step="1" style="width:120px" value="${esc(first ?? '')}">`;
+          get = () => { const n = Number(P('v').value); return P('v').value !== '' && Number.isInteger(n) && n >= 0 ? n : undefined; };
+        } else if (f.type === 'file') {
+          P('slot').innerHTML = `<select data-p="v" class="tx-wide"><option value="">(none)</option>${prompts.map((p) => `<option value="${esc(p.file)}">${esc(p.name)}</option>`).join('')}</select>`;
+          P('v').value = first || '';
+          if (P('v').selectedIndex < 0) P('v').value = '';
+          get = () => P('v').value;
+        } else if (f.type === 'dest') {
+          P('slot').innerHTML = destField('v', peers, { extras: [['VoiceMailOfDestination', 'Voicemail of the ' + T().one]] });
+          const D = wireDest(P, 'v');
+          D.set(first);
+          get = () => (D.valid() ? D.get(peers) : undefined);
+        }
+      };
+      P('field').onchange = slot;
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => {
+        const f = fields.find((x) => x.key === P('field').value), v = get();
+        if (v === undefined) return alert('Enter a valid value.');
+        for (const x of sel) {
+          const ch = { ...(pending.get(x.id) || {}) };
+          if (JSON.stringify(x.raw[f.key] ?? null) === JSON.stringify(v ?? null) || (f.type === 'dest' && destKey(x.raw[f.key]) === destKey(v))) delete ch[f.key];
+          else ch[f.key] = clone(v);
+          Object.keys(ch).length ? pending.set(x.id, ch) : pending.delete(x.id);
+        }
+        hidePanel();
+        render();
+      };
+      slot();
+    }
+
+    async function save() {
+      const todo = items.filter((x) => pending.has(x.id));
+      if (!todo.length || busy) return;
+      const label = (k) => fields.find((f) => f.key === k)?.long || fields.find((f) => f.key === k)?.label || k;
+      if (!confirm(`Save ${plural(todo.length, T().one)}?\n\n` + lines(todo, (x) => `${x.number} ${x.name}: ` +
+        Object.entries(pending.get(x.id)).map(([k, v]) => `${label(k)} → ${show(fields.find((f) => f.key === k), v) || 'empty'}`).join(', ')))) return;
+      busy = true;
+      hidePanel();
+      render();
+      const sent = new Map(), errors = [];
+      for (let i = 0; i < todo.length && !closed; i++) {
+        const x = todo[i], ch = pending.get(x.id);
+        status(`Saving ${i + 1}/${todo.length}: ${x.number} ${x.name}`);
+        try { await api(`/${T().entity}(${x.id})`, { method: 'PATCH', body: JSON.stringify({ Id: x.id, ...ch }) }); sent.set(x.id, ch); }
+        catch (e) { errors.push(`${x.number} ${x.name}: ${e.message}`); }
+      }
+      busy = false;
+      if (closed) return;
+      const failed = new Map(todo.filter((x) => !sent.has(x.id)).map((x) => [x.id, pending.get(x.id)]));
+      await load();
+      // Check what 3CX has now; what failed to save stays as a change
+      const lost = [];
+      for (const [id, ch] of sent) {
+        const x = items.find((y) => y.id === id);
+        const bad = Object.keys(ch).filter((k) => !(x && (covers(ch[k], x.raw[k]) || (isDest(ch[k]) && destKey(ch[k]) === destKey(x.raw[k])))));
+        if (bad.length) lost.push(`${x?.number || id} ${x?.name || ''}: 3CX did not keep ${bad.map(label).join(', ')}`);
+      }
+      pending = new Map([...failed].filter(([id]) => items.some((y) => y.id === id)));
+      render();
+      status(`Saved ${sent.size - lost.length} of ${plural(todo.length, T().one)}.` + (lost.length || errors.length ? '\n' + [...lost, ...errors].join('\n') : '') +
+        (failed.size ? `\n${plural(failed.size, 'change')} not saved stay as changes: Save tries again.` : ''));
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((x) => String(x.id) === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
+      lastIdx = idx;
+      hidePanel();
+      render();
+    });
+    $('type').onchange = () => {
+      if (pending.size && !confirm('Unsaved changes will be lost. Continue?')) { $('type').value = type; return; }
+      type = $('type').value;
+      selected.clear();
+      lastIdx = null;
+      hidePanel();
+      load();
+    };
+    $('search').oninput = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((x) => selected.add(String(x.id))); hidePanel(); render(); };
+    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
+    $('change').onclick = openChange;
+    $('revert').onclick = () => { pending = new Map(); render(); };
+    $('save').onclick = save;
+    $('reload').onclick = () => { if (pending.size && !confirm('Unsaved changes will be lost. Reload?')) return; hidePanel(); load(); };
+
+    load();
+    return { isDirty: () => busy || pending.size > 0, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Office hours per department
+  // =====================================================================
+  // Groups.Hours and Groups.BreakTime are schedules: Type, IgnoreHolidays and Periods of { DayOfWeek, Start, Stop }
+  // (times as HH:MM:SS). The tool shows every department's week side by side, lets you set or copy a week for many
+  // departments, and saves with PATCH Groups, keeping each department's own Type and IgnoreHolidays.
+  const HOURS_KIND = { Hours: 'Office hours', BreakTime: 'Break times' };
+
+  function mountOfficeHours(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Show<select data-r="kind"><option value="Hours">Office hours</option><option value="BreakTime">Break times</option></select></label>
+        <label>Search<input data-r="search" placeholder="department" style="width:200px"></label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="edit" disabled>Set hours</button>
+        <button data-r="revert" disabled>Undo changes</button>
+        <span class="tx-sep"></span>
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="save" class="tx-primary" disabled>Save</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let depts = [];          // { id, name, raw: { Hours, BreakTime, TimeZoneId } }
+    let pending = new Map(); // `${id}|${kind}` -> day ranges
+    let selected = new Set();
+    let shown = [], lastIdx = null, busy = false, closed = false;
+    const kind = () => $('kind').value;
+    const lines = linesOf;
+    const ranges = (d, k = kind()) => pending.get(`${d.id}|${k}`) || dayRanges(d.raw[k]);
+
+    async function load() {
+      status('Loading departments...');
+      try {
+        const { data, fields } = await getFields((sel) => `/Groups?$select=Id,Name${sel ? ',' + sel : ''}&$filter=${NO_FAVORITES}&$orderby=Name`, ['Hours', 'BreakTime', 'TimeZoneId']);
+        if (closed) return;
+        depts = data.map((g) => ({ id: g.Id, name: g.Name || '#' + g.Id, raw: stripOdata(g) })).sort((a, b) => cmp(a.name, b.name));
+        pending = new Map();
+        selected = new Set([...selected].filter((id) => depts.some((d) => String(d.id) === id)));
+        const missing = ['Hours', 'BreakTime'].filter((f) => !fields.includes(f));
+        $('note').textContent = missing.length ? `Not available on this 3CX version: ${missing.map((f) => HOURS_KIND[f]).join(', ')}.` : '';
+        $('note').style.display = missing.length ? 'block' : 'none';
+        status(`${plural(depts.length, 'department')}. Tick departments, then Set hours.`);
+        render();
+      } catch (e) { status('Error: ' + e.message); }
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase(), k = kind();
+      shown = depts.filter((d) => !q || d.name.toLowerCase().includes(q));
+      const el = $('list');
+      el.style.setProperty('--cols', `38px minmax(150px,1.2fr) repeat(7,minmax(95px,1fr)) minmax(110px,.8fr)`);
+      const rows = shown.map((d) => {
+        const s = selected.has(String(d.id)), by = ranges(d), ch = pending.has(`${d.id}|${k}`);
+        const sched = d.raw[k];
+        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${d.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
+          <div title="${esc(d.name)}"><b>${esc(d.name)}</b></div>` +
+          WEEK.map((day) => { const t = rangesText(by[day]); return `<div class="tx-wrap ${ch && t !== rangesText(dayRanges(sched)[day]) ? 'tx-chg' : ''}" title="${esc(day + ': ' + (t || 'closed'))}">${t ? esc(t.replace(/, /g, ' ')) : '<span class="tx-faint">–</span>'}</div>`; }).join('') +
+          `<div class="tx-muted" title="${esc(`Type: ${sched?.Type || '?'}${sched?.IgnoreHolidays ? ', ignores holidays' : ''}`)}">${esc(sched?.Type || '')}</div></div>`;
+      }).join('');
+      el.innerHTML = `<div class="tx-r tx-h"><div></div><div>Department</div>${WEEK.map((d) => `<div>${d}</div>`).join('')}<div>Type</div></div>` +
+        (rows || `<div class="tx-empty">${depts.length ? 'No departments match the search.' : 'No departments.'}</div>`);
+      const n = selected.size, ch = new Set([...pending.keys()].map((x) => x.split('|')[0])).size;
+      $('counts').textContent = `${shown.length} visible · ${n} selected${ch ? ` · ${plural(ch, 'department')} changed` : ''}`;
+      $('edit').disabled = !n || busy;
+      $('edit').textContent = n ? `Set ${HOURS_KIND[k].toLowerCase()} of ${plural(n, 'department')}` : 'Set hours';
+      $('revert').disabled = !pending.size || busy;
+      $('save').disabled = !pending.size || busy;
+      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+
+    function openEdit() {
+      const sel = depts.filter((d) => selected.has(String(d.id)));
+      if (!sel.length) return;
+      const k = kind();
+      const P = showPanel(`
+        <div class="tx-panel-h">${HOURS_KIND[k]} for ${plural(sel.length, 'department')}</div>
+        <div class="tx-prow">
+          <label>Start from<select data-p="from"><option value="">Empty week</option>${depts.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></label>
+          <button data-p="weekdays" type="button">Monday to all weekdays</button>
+        </div>
+        <div class="tx-hours">${WEEK.map((day) => `<label>${day}<input data-p="d-${day}" placeholder="closed"></label>`).join('')}</div>
+        <div class="tx-muted" style="margin:8px 0">Per day one or more ranges, such as <code>09:00-12:30, 13:00-17:30</code>. Empty is closed. 24:00 is the end of the day.</div>
+        ${sel.some((d) => ['AllHours', 'Never'].includes(d.raw[k]?.Type)) ? `<div class="tx-warn" style="margin-bottom:8px">Set to ${esc([...new Set(sel.map((d) => d.raw[k]?.Type).filter((t) => ['AllHours', 'Never'].includes(t)))].join(' / '))} in 3CX: ${esc(sel.filter((d) => ['AllHours', 'Never'].includes(d.raw[k]?.Type)).map((d) => d.name).join(', '))}. Their periods have no effect until that is changed in the department.</div>` : ''}
+        <div class="tx-no" data-p="err" style="margin-bottom:8px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Apply to ${plural(sel.length, 'department')}</button><button data-p="cancel">Cancel</button>
+          <span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
+      const fill = (by) => WEEK.forEach((day) => { P('d-' + day).value = rangesText(by[day] || []); });
+      P('from').value = String(sel[0].id);
+      fill(ranges(sel[0], k));
+      P('from').onchange = () => { const d = depts.find((x) => String(x.id) === P('from').value); fill(d ? ranges(d, k) : {}); };
+      P('weekdays').onclick = () => WEEK.slice(1, 5).forEach((day) => { P('d-' + day).value = P('d-Monday').value; });
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => {
+        const by = {};
+        try { for (const day of WEEK) by[day] = parseTimeRanges(P('d-' + day).value).map(([a, b]) => [a, b]); }
+        catch (e) { P('err').textContent = e.message; return; }
+        for (const d of sel) {
+          const key = `${d.id}|${k}`;
+          sameRanges(by, dayRanges(d.raw[k])) ? pending.delete(key) : pending.set(key, by);
+        }
+        hidePanel();
+        render();
+      };
+    }
+
+    async function save() {
+      const keys = [...pending.keys()];
+      if (!keys.length || busy) return;
+      const byDept = new Map();
+      for (const key of keys) { const [id, k] = key.split('|'); byDept.set(id, [...(byDept.get(id) || []), k]); }
+      const todo = depts.filter((d) => byDept.has(String(d.id)));
+      if (!confirm(`Save the hours of ${plural(todo.length, 'department')}?\n\n` + lines(todo, (d) => `${d.name}: ` + byDept.get(String(d.id)).map((k) => {
+        const by = pending.get(`${d.id}|${k}`);
+        return `${HOURS_KIND[k]} ` + (WEEK.filter((day) => by[day].length).map((day) => `${day.slice(0, 3)} ${rangesText(by[day])}`).join('; ') || 'closed all week');
+      }).join(' · ')))) return;
+      busy = true;
+      hidePanel();
+      render();
+      const errors = [], saved = [];
+      for (let i = 0; i < todo.length && !closed; i++) {
+        const d = todo[i], patch = { Id: d.id };
+        status(`Saving ${i + 1}/${todo.length}: ${d.name}`);
+        for (const k of byDept.get(String(d.id))) {
+          // The department's own Type and IgnoreHolidays stay; only the periods change
+          const own = d.raw[k] || {};
+          patch[k] = { ...(own.Type ? { Type: own.Type } : { Type: 'SpecificHours' }), IgnoreHolidays: own.IgnoreHolidays ?? false, Periods: periodsOf(pending.get(`${d.id}|${k}`)) };
+        }
+        try { await api(`/Groups(${d.id})`, { method: 'PATCH', body: JSON.stringify(patch) }); saved.push([d, patch]); }
+        catch (e) { errors.push(`${d.name}: ${e.message}`); }
+      }
+      busy = false;
+      if (closed) return;
+      const keep = new Map([...pending].filter(([key]) => !saved.some(([d]) => key.startsWith(d.id + '|'))));
+      await load();
+      const lost = [];
+      for (const [d, patch] of saved) {
+        const now = depts.find((x) => x.id === d.id);
+        const bad = Object.keys(patch).filter((k) => k !== 'Id' && !sameRanges(dayRanges(patch[k]), dayRanges(now?.raw[k])));
+        if (bad.length) lost.push(`${d.name}: 3CX shows other ${bad.map((k) => HOURS_KIND[k].toLowerCase()).join(' and ')}`);
+      }
+      pending = keep;
+      render();
+      status(`Saved ${saved.length - lost.length} of ${plural(todo.length, 'department')}.` + (lost.length || errors.length ? '\n' + [...lost, ...errors].join('\n') : '') +
+        (keep.size ? '\nWhat was not saved stays as a change: Save tries again.' : ''));
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((d) => String(d.id) === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
+      lastIdx = idx;
+      hidePanel();
+      render();
+    });
+    $('kind').onchange = () => { hidePanel(); render(); };
+    $('search').oninput = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.forEach((d) => selected.add(String(d.id))); hidePanel(); render(); };
+    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
+    $('edit').onclick = openEdit;
+    $('revert').onclick = () => { pending = new Map(); render(); };
+    $('save').onclick = save;
+    $('reload').onclick = () => { if (pending.size && !confirm('Unsaved changes will be lost. Reload?')) return; hidePanel(); load(); };
+
+    load();
+    return { isDirty: () => busy || pending.size > 0, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Audio files (which prompt files are used, and where)
+  // =====================================================================
+  // CustomPrompts lists the uploaded audio files. The tool reads the places that name an audio file, finds every
+  // file name in them, and shows per file where it is used. Reads only.
+  const AUDIO_SOURCES = [
+    { key: 'queues', label: 'queues', kind: 'Queue', make: (s) => `/Queues?$select=Id,Number,Name${s ? ',' + s : ''}&$orderby=Number`,
+      fields: ['IntroFile', 'OnHoldFile', 'GreetingFile', 'CallbackOfferPrompt', 'DestinationNoAnswerPrompt', 'ComfortPrompts', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
+    { key: 'ringGroups', label: 'ring groups', kind: 'Ring group', make: (s) => `/RingGroups?$select=Id,Number,Name${s ? ',' + s : ''}&$orderby=Number`,
+      fields: ['GreetingFile', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
+    { key: 'ivrs', label: 'digital receptionists', kind: 'Digital receptionist', make: (s) => `/Receptionists?$select=Id,Number,Name${s ? ',' + s : ''}&$orderby=Number`,
+      fields: ['PromptFilename', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
+    { key: 'groups', label: 'departments', kind: 'Department', make: (s) => `/Groups?$select=Id,Name${s ? ',' + s : ''}&$expand=OfficeHolidays($select=Name,HolidayPrompt)&$filter=${NO_FAVORITES}&$orderby=Name`,
+      fields: ['CustomPrompt', 'MusicOnHold', 'OfficeRoute', 'OutOfOfficeRoute', 'BreakRoute', 'HolidaysRoute'] },
+    { key: 'holidays', label: 'holidays', kind: 'Holiday', make: (s) => `/Holidays?$select=Id,Name${s ? ',' + s : ''}`, fields: ['HolidayPrompt'] },
+    { key: 'moh', label: 'music on hold settings', kind: 'Music on hold', one: true, make: (s) => `/MusicOnHoldSettings?$select=${s}`,
+      fields: ['MusicOnHold', ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => 'MusicOnHold' + n)] },
+    { key: 'conference', label: 'conference settings', kind: 'Conference', one: true, make: (s) => `/ConferenceSettings?$select=${s}`, fields: ['MusicOnHold'] },
+    { key: 'playlists', label: 'playlists', kind: 'Playlist', make: () => '/Playlists?$select=Name,PromptName,Files', fields: [] },
+  ];
+  const AUDIO_FIELD = {
+    IntroFile: 'Intro', OnHoldFile: 'Music on hold', GreetingFile: 'Greeting', CallbackOfferPrompt: 'Callback offer',
+    DestinationNoAnswerPrompt: 'No answer prompt', ComfortPrompts: 'Comfort message', PromptFilename: 'Menu prompt', CustomPrompt: 'Custom prompt',
+    MusicOnHold: 'Music on hold', HolidayPrompt: 'Holiday prompt', 'BreakRoute.Prompt': 'Break prompt', 'HolidaysRoute.Prompt': 'Holiday prompt',
+    'OutOfOfficeRoute.Prompt': 'Out of office prompt', 'OfficeRoute.Prompt': 'Office hours prompt', Files: 'In the playlist',
+  };
+  const isAudio = (v) => typeof v === 'string' && /\.(wav|mp3)$/i.test(v.trim());
+  // Every string in o that is an audio file name, or a known file name, with the path of its field
+  function audioRefs(o, known, path = '') {
+    const out = [];
+    if (Array.isArray(o)) o.forEach((x) => out.push(...audioRefs(x, known, path)));
+    else if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) out.push(...audioRefs(v, known, path ? `${path}.${k}` : k));
+    else if (typeof o === 'string' && o && (isAudio(o) || known.has(o.toLowerCase()))) out.push({ file: o, path });
+    return out;
+  }
+
+  function mountAudio(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="file, queue, department" style="width:240px"></label>
+        <label>Show
+          <select data-r="show"><option value="">All files</option><option value="used">Used</option><option value="unused">Not used</option><option value="missing">Used but not in the list</option></select>
+        </label>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="csv" disabled>Export CSV</button>
+        <button data-r="reload">Reload</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let files = [];   // { file, name, type, link, listed, uses: [{ where, what }] }
+    let closed = false;
+
+    async function load() {
+      status('Loading audio files and where they are used...');
+      $('reload').disabled = true;
+      const [prompts, ...got] = await Promise.allSettled([
+        getAll('/CustomPrompts?$select=Filename,DisplayName,PromptType,FileLink'),
+        ...AUDIO_SOURCES.map((s) => (s.fields.length ? getFields(s.make, s.fields, s.one).then((r) => r.data) : getAll(s.make()))),
+      ]);
+      if (closed) return;
+      $('reload').disabled = false;
+      const failed = [];
+      const map = new Map(); // lower-case file name -> entry
+      const entry = (file) => {
+        const k = file.toLowerCase();
+        if (!map.has(k)) map.set(k, { file, name: file, type: '', link: '', listed: false, uses: [] });
+        return map.get(k);
+      };
+      if (prompts.status === 'fulfilled') {
+        for (const p of prompts.value) {
+          if (!p.Filename) continue;
+          Object.assign(entry(p.Filename), { name: p.DisplayName || p.Filename, type: p.PromptType || '', link: p.FileLink || '', listed: true });
+        }
+      } else failed.push(`audio file list (${prompts.reason?.message || prompts.reason})`);
+      const known = new Set(map.keys());
+      got.forEach((r, i) => {
+        const s = AUDIO_SOURCES[i];
+        if (r.status !== 'fulfilled') { failed.push(`${s.label} (${r.reason?.message || r.reason})`); return; }
+        const list = s.one ? [r.value] : r.value;
+        for (const o of list) {
+          const raw = stripOdata(o);
+          const where = s.one ? s.kind : s.key === 'playlists' ? `Playlist ${raw.Name || raw.PromptName || ''}`.trim()
+            : `${s.kind} ${raw.Number ?? ''} ${raw.Name || ''}`.replace(/\s+/g, ' ').trim();
+          for (const ref of audioRefs({ ...raw, Id: undefined, Number: undefined, Name: undefined }, known)) {
+            let what = AUDIO_FIELD[ref.path] || AUDIO_FIELD[ref.path.split('.').pop()] || ref.path;
+            if (ref.path.startsWith('OfficeHolidays')) { const h = (raw.OfficeHolidays || []).find((x) => x.HolidayPrompt === ref.file); what = `Holiday prompt${h?.Name ? ' (' + h.Name + ')' : ''}`; }
+            if (s.key === 'moh' && /\d$/.test(ref.path)) what = `Music on hold ${ref.path.slice(-1)}`;
+            if (s.key === 'playlists' && ref.path === 'PromptName') continue; // the playlist's own name
+            entry(ref.file).uses.push({ where, what });
+          }
+        }
+      });
+      files = [...map.values()].sort((a, b) => cmp(a.name, b.name));
+      $('note').textContent = failed.length ? `Could not read: ${failed.join('; ')}. Files used there show as not used.` : '';
+      $('note').style.display = failed.length ? 'block' : 'none';
+      const used = files.filter((f) => f.listed && f.uses.length).length, missing = files.filter((f) => !f.listed).length;
+      status(`${plural(files.filter((f) => f.listed).length, 'audio file')}: ${used} used, ${files.filter((f) => f.listed && !f.uses.length).length} not used` +
+        (missing ? `, ${missing} used but not in the audio file list (a system prompt, or deleted)` : '') +
+        '.\nChecked: queues, ring groups, digital receptionists, departments (prompts, music on hold, holidays), holidays, music on hold, conference and playlists. Call flow apps and voicemail greetings are not checked.');
+      $('csv').disabled = !files.length;
+      render();
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase(), show = $('show').value;
+      const list = files.filter((f) => {
+        if (show === 'used' && !f.uses.length) return false;
+        if (show === 'unused' && (f.uses.length || !f.listed)) return false;
+        if (show === 'missing' && f.listed) return false;
+        return !q || q.split(/\s+/).every((w) => `${f.name} ${f.file} ${f.uses.map((u) => u.where + ' ' + u.what).join(' ')}`.toLowerCase().includes(w));
+      });
+      const el = $('list');
+      el.style.setProperty('--cols', 'minmax(200px,1fr) 90px 60px minmax(300px,2.2fr)');
+      el.innerHTML = '<div class="tx-r tx-h"><div>File</div><div>Type</div><div>Used</div><div>Where</div></div>' + (list.map((f) => {
+        const name = f.link ? `<a href="${esc(f.link)}" target="_blank" rel="noopener" title="Open ${esc(f.file)}">${esc(f.name)}</a>` : esc(f.name);
+        const where = f.uses.map((u) => `<span class="tx-tag" title="${esc(u.what)}">${esc(u.where)} · ${esc(u.what)}</span>`).join('');
+        return `<div class="tx-r"><div title="${esc(f.file)}">${name}${f.name !== f.file ? ` <span class="tx-faint">${esc(f.file)}</span>` : ''}</div>
+          <div>${f.listed ? esc(f.type) : '<span class="tx-warn" title="Used, but not in the audio file list">not listed</span>'}</div>
+          <div>${f.uses.length || '<span class="tx-faint">0</span>'}</div><div class="tx-wrap">${where || '<span class="tx-faint">Not used</span>'}</div></div>`;
+      }).join('') || `<div class="tx-empty">${files.length ? 'No files match.' : 'No audio files.'}</div>`);
+    }
+
+    $('search').oninput = render;
+    $('show').onchange = render;
+    $('reload').onclick = load;
+    $('csv').onclick = () => downloadCsv(`3cx-audio-${today()}.csv`, [['File', 'Name', 'Type', 'In the list', 'Used by', 'As'],
+      ...files.flatMap((f) => (f.uses.length ? f.uses : [{ where: '', what: '' }]).map((u) => [f.file, f.name, f.type, f.listed ? 'yes' : 'no', u.where, u.what]))]);
+
+    load();
+    return { isDirty: () => false, destroy: () => { closed = true; } };
+  }
+
+  // =====================================================================
   // Tool registry (add new tools here)
   // =====================================================================
+  // The menu shows the tools per group, in this order
+  const TOOL_GROUPS = ['Users', 'Phones', 'Call routing', 'Overview'];
   const TOOLS = [
-    { id: 'members', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
-    { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
-    { id: 'phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
-    { id: 'rps', icon: 'refresh', title: 'Phone RPS', mount: mountRps },
-    { id: 'routers', icon: 'share', title: 'Router phones', mount: mountRouters },
-    { id: 'blf', icon: 'grid', title: 'BLF keys', mount: mountBlf },
-    { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
-    { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
-    { id: 'holidays', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
+    { id: 'members', group: 'Users', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
+    { id: 'memberships', group: 'Users', icon: 'list', title: 'User memberships', mount: mountMemberships },
+    { id: 'template', group: 'Users', icon: 'copy', title: 'Copy from a template user', mount: mountTemplate },
+    { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf },
+    { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
+    { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware },
+    { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps },
+    { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters },
+    { id: 'queuesettings', group: 'Call routing', icon: 'sliders', title: 'Queue & ring group settings', mount: mountQueueSettings },
+    { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids },
+    { id: 'officehours', group: 'Call routing', icon: 'clock', title: 'Office hours', mount: mountOfficeHours },
+    { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
+    { id: 'outbound', group: 'Call routing', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
+    { id: 'tester', group: 'Call routing', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
+    { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth },
+    { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio },
   ];
 
   // =====================================================================
@@ -3793,8 +5595,8 @@
       q('tx-back').style.display = 'none';
       q('tx-title').textContent = '3CX Tools';
       q('tx-modal').classList.add('home');
-      q('tx-body').innerHTML = `<div class="tx-home">${TOOLS.map((t) =>
-        `<button class="tx-item" data-tool="${t.id}">${icon(t.icon)}${esc(t.title)}</button>`).join('')}</div>`;
+      q('tx-body').innerHTML = `<div class="tx-home">${TOOL_GROUPS.map((g) => `<div><h4>${esc(g)}</h4>${TOOLS.filter((t) => t.group === g).map((t) =>
+        `<button class="tx-item" data-tool="${t.id}">${icon(t.icon)}${esc(t.title)}</button>`).join('')}</div>`).join('')}</div>`;
     }
 
     function openTool(id) {
