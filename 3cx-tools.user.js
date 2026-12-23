@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.1.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, audio files (usage, bulk upload, download, rename), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.2.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.1.0';
+  const VERSION = '4.2.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -5929,6 +5929,7 @@
   // file name in them, and shows per file where it is used. Upload sends files the way the console does (POST
   // customPrompts, multipart). 3CX has no rename: Rename downloads the file (FileLink), uploads it under the new name,
   // points every place that uses it to the new name, and then deletes the old file (DELETE CustomPrompts('name')).
+  // Delete only takes files nothing uses, and only when every place could be read; it keeps a copy for Undo.
   const AUDIO_SOURCES = [
     { key: 'queues', label: 'queues', kind: 'Queue', make: (s) => `/Queues?$select=Id,Number,Name${s ? ',' + s : ''}&$orderby=Number`,
       fields: ['IntroFile', 'OnHoldFile', 'GreetingFile', 'CallbackOfferPrompt', 'DestinationNoAnswerPrompt', 'ComfortPrompts', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
@@ -6023,17 +6024,19 @@
         <label>Files
           <select data-r="show"><option value="">All files</option><option value="used">Used</option><option value="unused">Not used</option><option value="missing">Used but not in the list</option></select>
         </label>${SHOW_FILTER()}`,
-      tools: `<button data-r="upload">Upload files</button><button data-r="download">Download</button><button data-r="rename">Rename</button>
+      tools: `<button data-r="upload">Upload files</button><button data-r="download">Download</button><button data-r="rename">Rename</button><button data-r="delete" class="tx-danger">Delete</button>
         <input type="file" data-r="files" accept=".wav,.mp3,audio/wav,audio/mpeg" multiple style="display:none">`,
       render: () => render(), load,
       buttons: () => {
-        $('rename').disabled = $('download').disabled = !selected.size;
+        $('rename').disabled = $('download').disabled = $('delete').disabled = !selected.size;
         $('download').textContent = selected.size ? `Download ${plural(selected.size, 'file')}` : 'Download';
       },
     });
     const { $, status } = kit;
     let files = [];   // { file, name, type, link, listed, uses: [{ where, what, src, id, field }] }
     let selected = new Set();
+    let failed = [];  // what could not be read
+    let blocking = []; // of that, what 3CX has (not a 404): then it is not known which files are unused
     const fileKey = (f) => f.file.toLowerCase();
 
     const L = kit.list({
@@ -6053,11 +6056,13 @@
     async function load() {
       status('Loading audio files and where they are used...');
       const [prompts, ...got] = await Promise.allSettled([
-        getAll('/CustomPrompts?$select=Filename,DisplayName,PromptType,FileLink'),
+        getFields((x) => `/CustomPrompts?$select=Filename${x ? ',' + x : ''}`, ['DisplayName', 'PromptType', 'FileLink', 'CanBeDeleted']).then((r) => r.data),
         ...AUDIO_SOURCES.map((s) => (s.fields.length ? getFields(s.make, s.fields, s.one).then((r) => r.data) : getAll(s.make()))),
       ]);
       if (kit.closed) return '';
-      const failed = [];
+      failed = [];
+      blocking = [];
+      const fail = (what, e) => { failed.push(`${what} (${errorText(e)})`); if (!/-> 404\b/.test(String(e?.message ?? e))) blocking.push(failed[failed.length - 1]); };
       const map = new Map(); // lower-case file name -> entry
       const entry = (file) => {
         const k = file.toLowerCase();
@@ -6065,12 +6070,12 @@
         return map.get(k);
       };
       if (prompts.status === 'fulfilled') {
-        for (const p of prompts.value) if (p.Filename) Object.assign(entry(p.Filename), { name: p.DisplayName || p.Filename, type: p.PromptType || '', link: p.FileLink || '', listed: true });
-      } else failed.push(`audio file list (${errorText(prompts.reason)})`);
+        for (const p of prompts.value) if (p.Filename) Object.assign(entry(p.Filename), { name: p.DisplayName || p.Filename, type: p.PromptType || '', link: p.FileLink || '', listed: true, locked: p.CanBeDeleted === false });
+      } else fail('audio file list', prompts.reason);
       const known = new Set(map.keys());
       got.forEach((r, i) => {
         const s = AUDIO_SOURCES[i];
-        if (r.status !== 'fulfilled') { failed.push(`${s.label} (${errorText(r.reason)})`); return; }
+        if (r.status !== 'fulfilled') { fail(s.label, r.reason); return; }
         for (const o of s.one ? [r.value] : r.value) {
           const raw = stripOdata(o);
           const where = s.one ? s.kind : s.key === 'playlists' ? `Playlist ${raw.Name || raw.PromptName || ''}`.trim()
@@ -6179,6 +6184,52 @@
       if (error) return status(`The ZIP file could not be made: ${error}`);
       status(`${ok.length} of ${plural(sel.length, 'file')} downloaded${ok.length ? ` in one ZIP file (${sizeText(ok.reduce((n, r) => n + r.bytes.length, 0))})` : ''}.`);
       kit.showResults(got.map((r) => ({ ...r, text: r.state === 'ok' ? sizeText(r.bytes.length) : r.text })), 'Download');
+    };
+
+    // --- Delete files that nothing uses ---
+    $('delete').onclick = async () => {
+      if (kit.busy || !selected.size) return;
+      // Read every place again first: a file may have been taken into use since the list was read
+      kit.hideResults();
+      status('Checking that the files are not used...');
+      await load();
+      // A part this 3CX does not have (404) cannot use a file; one that could not be read for another reason might
+      if (blocking.length) return tell('Not deleted', `These could not be read, so it is not known whether the files are used there: ${blocking.join('; ')}.`);
+      const sel = files.filter((f) => selected.has(fileKey(f)));
+      const why = (f) => (f.uses.length ? `used ${f.uses.length}×` : f.locked ? '3CX does not allow deleting it' : f.type === 'Playlist' ? 'a playlist' : !f.link ? 'no download link, so it cannot be undone' : '');
+      const todo = sel.filter((f) => !why(f)), left = sel.filter(why);
+      if (!todo.length) return tell('Nothing to delete', left.map((f) => `${f.file}: ${why(f)}`).join('\n'));
+      const P = kit.panel(`
+        <div class="tx-panel-h">Delete ${plural(todo.length, 'file')} that nothing uses</div>
+        ${left.length ? `<div class="tx-muted" style="margin-bottom:6px">Left out: ${left.map((f) => `${esc(f.file)} (${esc(why(f))})`).join(', ')}.</div>` : ''}
+        <label class="tx-inline"><input type="checkbox" data-p="zip" checked> Save a ZIP file with them first (Undo keeps a copy only until the page is reloaded)</label>
+        <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary tx-red">Delete</button><button data-p="cancel">Cancel</button></div>`);
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const keepZip = P('zip').checked;
+        if (!(await preview({
+          title: `Delete ${plural(todo.length, 'file')}`, head: ['File', 'Name', 'Now', 'New'], action: 'Delete', danger: true, file: 'audio-delete',
+          note: `Each file is downloaded first, so Undo last change can upload it again.${keepZip ? ' The ZIP file is saved before anything is deleted.' : ''}`,
+          warn: ['Call flow apps and voicemail greetings are not checked: a file used only there shows as not used.'],
+          rows: todo.map((f) => [f.file, f.name === f.file ? '' : f.name, 'not used', 'deleted']),
+        }))) return;
+        // The copies first: nothing is deleted when a file cannot be downloaded
+        kit.begin();
+        const copies = await kit.run(todo, { verb: 'Downloading', label: (f) => f.file, key: fileKey, fn: async (f) => ({ blob: await fetchFile(f.link) }) });
+        kit.end();
+        const lost = copies.filter((r) => r.state !== 'ok');
+        if (lost.length) { kit.showResults(copies, 'Download'); return status(`Nothing was deleted: ${plural(lost.length, 'file')} could not be downloaded first.`); }
+        if (keepZip) download(`3cx-audio-deleted-${location.hostname}-${today()}.zip`, zip(await Promise.all(copies.map(async (r) => [r.item.file, new Uint8Array(await readBytes(r.blob))]))), 'application/zip');
+        await kit.batch({
+          title: 'Delete audio files', items: copies, noun: 'file', verb: 'Deleting', done: 'deleted', label: (r) => r.item.file, key: (r) => fileKey(r.item),
+          fn: async (r, undo) => {
+            await remove(r.item.file);
+            undo.add({ key: fileKey(r.item), label: r.item.file, rows: [['File', 'deleted', 'uploaded again']], fn: undoDelete(r.blob, r.item.file) });
+            return (await names()).has(fileKey(r.item)) ? { state: 'warn', text: '3CX still lists it' } : {};
+          },
+          after: () => selected.clear(),
+        });
+      };
     };
 
     // --- Rename: upload under the new name, point the places to it, delete the old file ---
@@ -6618,72 +6669,25 @@
   }
 
   // =====================================================================
-  // Tool: Renumber extensions (plan new numbers, make the import file, put every reference back)
+  // Tool: Renumber extensions (give users new numbers, and move everything that points to them)
   // =====================================================================
-  // 3CX cannot change the number of a user that exists. 3CX's advice: export the users to a CSV file, change the numbers,
-  // delete the users and import the file. The import does not bring back what points to the old numbers (queue agents,
-  // forwarding, BLF keys of other users, routes, ...), nor the users' own forwarding rules and hours. This tool does that,
-  // in three steps:
-  //   1. Plan: the new numbers, checked against what exists, saved as a plan file with every place that points to the old
-  //      numbers and the users' own settings.
-  //   2. Import file: 3CX's own export with only the number column changed, for the users in the plan.
-  //   3. Put back: after the import, each place points to the new number again, and the users get their own settings back.
-  // The tool deletes nothing: that is done in the 3CX console.
-  const PLAN_FORMAT = '3cx-tools/renumber-plan';
-  const RENUMBER_OWN = [...TEMPLATE_SECTIONS.flatMap((s) => s.fields), 'Blfs'];
-  const NUMBER_HEADERS = ['number', 'extension', 'extension number', 'ext', 'ext.', 'nummer', 'extensie', 'toestel'];
+  // 3CX cannot change the number of a user that exists. So per user the tool creates a new user with the new number and
+  // the settings of the old one (POST Users), copies the old user's own forwarding, exceptions and BLF keys to it, points
+  // every place that names the old number to the new one (as Replace in Where is it used), moves the phones, and only
+  // then deletes the old user (DELETE Users). The logins (passwords, e-mail) go to the new user last, when the old one is
+  // gone and they cannot clash. Creating first means that nothing is lost when a step fails: the old user is still there.
+  // There is no undo: to go back, renumber again. Users are done in an order that frees a number before it is taken
+  // again (101 → 102 after 102 → 103); a circle (101 ↔ 102) needs a free number in between.
+  const RENUMBER_FORMAT = '3cx-tools/renumber-backup';
+  // Fields a new user does not get from the old one at first: lists that are set later, and logins that must be unique
+  const RENUMBER_LATER = ['Id', 'Phones', 'ForwardingProfiles', 'ForwardingExceptions', 'Blfs', 'EmailAddress', 'AccessPassword', 'AuthID', 'AuthPassword',
+    'DeskphonePassword', 'VMPIN', 'SIPID', 'ClickToCallId'];
+  const RENUMBER_LOGINS = ['AuthID', 'AuthPassword', 'AccessPassword', 'VMPIN', 'DeskphonePassword', 'SIPID'];
+  const RENUMBER_SECRET = ['AccessPassword', 'AuthID', 'AuthPassword', 'DeskphonePassword', 'VMPIN', 'SIPID', 'Secret'];
+  const MUST_KEEP = ['Number', 'FirstName', 'LastName', 'Groups', 'PrimaryGroupId'];
+  const FULL_USER = ['Groups($expand=Rights),Phones,ForwardingProfiles,ForwardingExceptions', 'Groups,Phones,ForwardingProfiles', 'Groups,Phones'];
 
-  // The cells of a CSV text with where each one starts and ends, so one cell can be changed and the rest stays as it was
-  function csvSpans(s, sep) {
-    const rows = [];
-    let row = [], i = 0;
-    for (;;) {
-      const start = i;
-      let value = '', quoted = false;
-      if (s[i] === '"') {
-        quoted = true;
-        i++;
-        while (i < s.length) {
-          if (s[i] === '"') { if (s[i + 1] === '"') { value += '"'; i += 2; continue; } i++; break; }
-          value += s[i++];
-        }
-        while (i < s.length && s[i] !== sep && s[i] !== '\n' && s[i] !== '\r') i++;
-      } else while (i < s.length && s[i] !== sep && s[i] !== '\n' && s[i] !== '\r') value += s[i++];
-      row.push({ start, end: i, value: value.trim(), quoted });
-      if (i >= s.length) { rows.push(row); break; }
-      if (s[i] === sep) { i++; continue; }
-      i += s[i] === '\r' && s[i + 1] === '\n' ? 2 : 1;
-      rows.push(row);
-      row = [];
-      if (i >= s.length) break;
-    }
-    return rows;
-  }
-  // 3CX's export with new numbers in its number column. only: just the rows of these users. Resolves { text, changed, column, missing }
-  function renumberCsv(raw, map, only = true) {
-    const bom = raw.startsWith('\ufeff') ? '\ufeff' : '', s = raw.slice(bom.length), nl = s.includes('\r\n') ? '\r\n' : '\n';
-    const first = s.split(/\r?\n/)[0], sep = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
-    const rows = csvSpans(s, sep);
-    if (rows.length < 2) throw new Error('this file has no users');
-    // The number column: by its title, else the column that holds most of the old numbers
-    let col = rows[0].findIndex((c) => NUMBER_HEADERS.includes(c.value.toLowerCase()));
-    if (col < 0) {
-      const hits = rows[0].map((_, i) => rows.slice(1).filter((r) => map.has(r[i]?.value)).length);
-      col = hits.indexOf(Math.max(...hits));
-      if (!hits[col]) throw new Error('no column with the extension numbers was found');
-    }
-    const found = new Set(), out = [];
-    rows.forEach((r, n) => {
-      const cell = r[col], text = s.slice(r[0].start, r[r.length - 1].end);
-      if (n && cell && map.has(cell.value)) {
-        found.add(cell.value);
-        const to = cell.quoted ? `"${map.get(cell.value)}"` : map.get(cell.value), at = cell.start - r[0].start;
-        out.push(text.slice(0, at) + to + text.slice(at + cell.end - cell.start));
-      } else if (!n || !only) out.push(text);
-    });
-    return { text: bom + out.join(nl) + nl, changed: found.size, column: rows[0][col].value || `column ${col + 1}`, missing: [...map.keys()].filter((k) => !found.has(k)) };
-  }
-  // Point every destination and key in o from old numbers to new ones
+  // Point every destination in o from old numbers to new ones
   function mapNumbers(o, map, peers) {
     const out = clone(o);
     eachDest(out, (d) => { if (map.has(String(d.Number ?? ''))) { d.Number = map.get(String(d.Number)); d.Name = peers.get(d.Number)?.name || d.Name; } });
@@ -6701,42 +6705,61 @@
     }
     return renderBlfs(keys);
   }
+  // A copy without passwords and other secrets, for the file
+  const noSecrets = (o) => (Array.isArray(o) ? o.map(noSecrets) : o && typeof o === 'object'
+    ? Object.fromEntries(Object.entries(o).filter(([k]) => !RENUMBER_SECRET.includes(k) && !SNAP_SECRET.test(k)).map(([k, v]) => [k, noSecrets(v)])) : o);
+  const userByNumber = async (n) => (await getAll(`/Users?$filter=Number eq '${String(n).replace(/'/g, "''")}'&$select=Id,Number,FirstName,LastName`)).map(stripOdata)[0] || null;
+  async function readFullUser(id) {
+    let last;
+    for (const ex of FULL_USER) {
+      try { return stripOdata(await api(`/Users(${id})?$expand=${ex}`)); } catch (e) { last = e; if (!/-> 400/.test(e.message)) throw e; }
+    }
+    throw last;
+  }
+  // POST Users; a field 3CX refuses (named in a 400) is left out and the request sent again. Resolves the fields left out
+  async function createUser(body) {
+    const dropped = [];
+    for (let i = 0; i <= 20; i++) {
+      try { await api('/Users', { method: 'POST', body: JSON.stringify(body) }); return dropped; } catch (e) {
+        const reply = String(e.message).split(' -> ').slice(1).join(' -> ');
+        if (!/^400/.test(reply)) throw e;
+        const quoted = [...reply.matchAll(/['"]([A-Za-z0-9_]+)['"]/g)].map((m) => m[1]), keys = Object.keys(body).filter((k) => !MUST_KEEP.includes(k));
+        const bad = keys.find((k) => quoted.includes(k)) || keys.find((k) => new RegExp(`\\b${k}\\b`).test(reply));
+        if (!bad) throw e;
+        delete body[bad];
+        dropped.push(bad);
+      }
+    }
+    throw new Error('3CX refused the new user');
+  }
+  // The order to do the users in: a user whose new number is another user's old number comes after that user
+  function renumberOrder(items) {
+    const out = [], left = [...items];
+    while (left.length) {
+      const i = left.findIndex((x) => !left.some((y) => y !== x && y.old === x.new));
+      out.push(...left.splice(i < 0 ? 0 : i, 1));
+    }
+    return out;
+  }
 
   function mountRenumber(root, ctx) {
     const kit = toolKit(root, ctx, {
       ticks: true, filters: ['search', 'dept', 'filter'],
-      top: `<label>Step<select data-r="step"><option value="1">1. Plan the new numbers</option><option value="2">2. Make the import file</option><option value="3">3. Put everything back</option></select></label>
-        ${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}`,
-      tools: `<button data-r="numbers">New numbers</button><button data-r="unplan">Leave out of the plan</button><button data-r="loadplan">Load a plan file</button>
-        <input type="file" accept=".json,application/json" data-r="planfile" style="display:none">`,
-      foot: '<button data-r="saveplan" class="tx-primary">Save plan file</button><button data-r="csvfile">Make the import file</button><button data-r="putback" class="tx-primary">Put back</button>',
+      top: `${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}`,
+      tools: '<button data-r="numbers">New numbers</button><button data-r="unplan">Leave out of the plan</button>',
+      foot: '<button data-r="run" class="tx-primary">Renumber</button>',
       render: () => render(), load: (fresh) => load(fresh),
       buttons: () => {
-        const s = step();
-        $('numbers').style.display = $('unplan').style.display = $('saveplan').style.display = s === '1' ? '' : 'none';
-        $('loadplan').style.display = s === '1' ? 'none' : '';
-        $('csvfile').style.display = s === '2' ? '' : 'none';
-        $('putback').style.display = s === '3' ? '' : 'none';
-        $('numbers').disabled = !sel1.size;
-        $('unplan').disabled = ![...sel1].some((k) => plan.has(users.find((u) => u.key === k)?.Number));
-        $('saveplan').disabled = !plan.size;
-        $('saveplan').textContent = plan.size ? `Save plan file (${plural(plan.size, 'user')})` : 'Save plan file';
-        $('csvfile').disabled = !planFile;
-        const n = rows3.filter((r) => sel3.has(r.key)).length;
-        $('putback').disabled = !n;
-        $('putback').textContent = n ? `Put back ${plural(n, 'item')}` : 'Put back';
-        kit.able('dept', s === '1');
+        $('numbers').disabled = !selected.size;
+        $('unplan').disabled = ![...selected].some((k) => plan.has(users.find((u) => u.key === k)?.Number));
+        $('run').disabled = !plan.size;
+        $('run').textContent = plan.size ? `Renumber ${plural(plan.size, 'user')}` : 'Renumber';
       },
     });
     const { $, status } = kit;
-    const step = () => $('step').value;
     let users = [], peers = new Map();
-    let plan = new Map();      // step 1: old number -> new number
-    let planFile = null;       // the plan of step 1, or the plan file that was loaded
-    let sel1 = new Set(), sel3 = new Set();
-    let rows3 = [], refs = null;
-    const person = (u) => `${u.Number} ${u.name}`.trim();
-    $('step').value = ['2', '3'].includes(kit.stored('step')) ? kit.stored('step') : '1';
+    let plan = new Map();      // old number -> new number
+    let selected = new Set();
 
     // Why a new number cannot be used, or ''
     function planProblem(old) {
@@ -6747,39 +6770,26 @@
       const twice = [...plan].find(([o, n]) => n === to && o !== old);
       if (twice) return `also planned for ${twice[0]}`;
       const p = peers.get(to);
-      // A number that is renumbered away itself is free after the import
+      // A number that is renumbered away itself is free after that user is done
       if (p && !(plan.has(to) && plan.get(to) !== to)) return `${to} exists: ${peerText(p)}`;
+      // The new user is made before the old one goes, so numbers can't go round in a circle
+      for (let x = to, n = 0; plan.has(x) && n <= plan.size; x = plan.get(x), n++) if (plan.get(x) === old) return 'a circle: use a free number in between';
       return '';
     }
 
-    const L = kit.list({ selected: () => (step() === '3' ? sel3 : sel1), key: (r) => r.key, can: (r) => r.can !== false, why: (r) => r.why || '', empty: () => emptyText(), csv: 'renumber', cols: [] });
-    const emptyText = () => (step() === '1' ? 'No users match the filters.' : !planFile ? 'No plan yet: save one in step 1, or load a plan file.' : 'Nothing matches the filters.');
-    const COLS = {
-      1: [
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.key, csv: 'renumber', empty: 'No users match the filters.',
+      cols: [
         { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
         { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (u) => u.name },
         { id: 'Dept', label: 'Department', w: 'minmax(120px,1fr)', val: deptNames },
         { id: 'New', label: 'New number', w: '110px', val: (u) => plan.get(u.Number) || '', cls: (u) => (plan.has(u.Number) ? 'tx-chg' : '') },
         { id: 'Problem', label: 'Problem', w: 'minmax(200px,1.4fr)', val: (u) => planProblem(u.Number), cls: () => 'tx-no' },
       ],
-      2: [
-        { id: 'Old', label: 'Old number', w: '100px', val: (r) => r.old, html: (r) => `<b>${esc(r.old)}</b>` },
-        { id: 'New', label: 'New number', w: '100px', val: (r) => r.new },
-        { id: 'Name', label: 'Name', w: 'minmax(150px,1fr)', val: (r) => r.name },
-        { id: 'Places', label: 'Places', long: 'Places that point to it', w: '80px', val: (r) => r.places },
-      ],
-      3: [
-        { id: 'owner', label: 'Place', w: 'minmax(180px,1.3fr)', val: (r) => r.owner },
-        { id: 'what', label: 'What', w: 'minmax(140px,1fr)', val: (r) => r.what },
-        { id: 'now', label: 'Now', w: 'minmax(110px,.8fr)', val: (r) => r.now, cls: () => 'tx-faint' },
-        { id: 'new', label: 'New', w: '90px', val: (r) => r.to },
-        { id: 'state', label: 'State', w: 'minmax(150px,1fr)', val: (r) => r.state, cls: (r) => ({ done: 'tx-ok', changed: 'tx-warn', waiting: 'tx-muted' }[r.kind] || '') },
-      ],
-    };
+    });
 
     async function load(fresh = false) {
       kit.hidePanel();
-      if (step() === '3') return loadPutBack();
       status('Loading users...');
       try {
         const [list, p] = await Promise.all([loadUserList(userQueries('Id')), loadPeers()]);
@@ -6788,9 +6798,10 @@
         peers = p;
         kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
         if (fresh) plan = new Map();
+        for (const o of [...plan.keys()]) if (!users.some((u) => u.Number === o)) plan.delete(o);
+        selected = new Set([...selected].filter((k) => users.some((u) => u.key === k)));
         render();
-        status(step() === '1' ? 'Tick the users to renumber and click New numbers. Then save the plan file: it is needed in step 3.'
-          : `Make the file to import in 3CX, from 3CX's own export of the users. ${planFile ? '' : 'Load the plan file first.'}`);
+        status('Tick the users to renumber and click New numbers. Then click Renumber.');
         return '';
       } catch (e) {
         status('Error: ' + errorText(e));
@@ -6799,31 +6810,12 @@
     }
 
     function render() {
-      const s = step(), match = kit.matcher($('search').value), f = $('filter').value;
-      L.cols = COLS[s];
-      if (s === '1') {
-        const dept = $('dept').value;
-        return L.draw(users.filter((u) => match(u.Number, () => `${u.Number} ${u.name}`) && (!dept || u.depts.some((d) => d.id === dept)) && (f !== 'sel' || sel1.has(u.key))), users.length);
-      }
-      if (s === '2') {
-        const list = (planFile?.users || []).map((u) => ({ key: u.old, can: false, old: u.old, new: u.new, name: u.name, places: planFile.places.filter((p) => p.from === u.old).length }));
-        return L.draw(list.filter((r) => match(r.old, () => `${r.old} ${r.new} ${r.name}`)), list.length);
-      }
-      const list = rows3.filter((r) => match(r.from, () => `${r.from} ${r.to} ${r.owner} ${r.what}`) && (f !== 'sel' || sel3.has(r.key)));
-      const groups = (planFile?.users || []).map((u) => {
-        const has = peers.get(u.new);
-        return { key: u.old, rows: list.filter((r) => r.from === u.old), empty: 'Nothing points to this number.',
-          html: `<b>${esc(u.old)} → ${esc(u.new)}</b><span class="tx-gr">${esc(u.name)}</span><span class="sp"></span>
-            <span class="tx-gn ${has ? 'tx-ok' : 'tx-warn'}">${has ? `${u.new} exists` : `${u.new} does not exist yet: import the users first`}</span>` };
-      });
-      L.draw(list, rows3.length, groups);
+      const match = kit.matcher($('search').value), f = $('filter').value, dept = $('dept').value;
+      L.draw(users.filter((u) => match(u.Number, () => `${u.Number} ${u.name}`) && (!dept || u.depts.some((d) => d.id === dept)) && (f !== 'sel' || selected.has(u.key))), users.length);
     }
 
-    $('step').onchange = () => { kit.store({ step: step() }); kit.hideResults(); load(); };
-
-    // --- Step 1: the plan ---
     $('numbers').onclick = () => {
-      const sel = users.filter((u) => sel1.has(u.key));
+      const sel = users.filter((u) => selected.has(u.key));
       const P = kit.panel(`
         <div class="tx-panel-h">New numbers for ${plural(sel.length, 'user')}</div>
         <div class="tx-prow">
@@ -6860,184 +6852,161 @@
         kit.hidePanel();
         render();
         const bad = [...plan.keys()].filter(planProblem);
-        status(`${plural(plan.size, 'user')} in the plan.${bad.length ? ` ${plural(bad.length, 'problem')} to solve first: see the Problem column.` : ' Save the plan file next.'}`);
+        status(`${plural(plan.size, 'user')} in the plan.${bad.length ? ` ${plural(bad.length, 'problem')} to solve first: see the Problem column.` : ' Click Renumber next.'}`);
       };
       sync();
     };
-    $('unplan').onclick = () => { users.filter((u) => sel1.has(u.key)).forEach((u) => plan.delete(u.Number)); render(); };
+    $('unplan').onclick = () => { users.filter((u) => selected.has(u.key)).forEach((u) => plan.delete(u.Number)); render(); };
 
-    $('saveplan').onclick = async () => {
+    $('run').onclick = () => {
       const bad = [...plan.keys()].filter(planProblem);
       if (bad.length) return tell('Solve the problems first', bad.map((o) => `${o} → ${plan.get(o)}: ${planProblem(o)}`).join('\n'));
-      const list = users.filter((u) => plan.has(u.Number));
-      kit.begin();
-      status('Reading every place that points to these numbers...');
-      try {
-        refs = await loadRefs();
-        const olds = new Set(plan.keys());
-        const places = [
-          ...refs.places.filter((p) => p.kind !== 'cover' && olds.has(p.number)).map((p) => ({ ...p, from: p.number })),
-          ...refs.places.filter((p) => p.kind === 'cover').flatMap((p) => [...olds].filter((o) => rangeHas(p.range, o)).map((o) => ({ ...p, from: o }))),
-        ];
-        const read = await kit.run(list, { verb: 'Reading the settings of', label: person, key: (u) => u.key, fn: async (u) => ({ settings: await readTemplateFields(u.id, RENUMBER_OWN) }) });
-        kit.end();
-        const failed = read.filter((r) => r.state !== 'ok');
-        if (failed.length) { kit.showResults(read, 'Reading'); return status(`The settings of ${plural(failed.length, 'user')} could not be read, so no plan file was saved.`); }
-        planFile = {
-          format: PLAN_FORMAT, version: 1, pbx: location.host, made: new Date().toISOString(), failed: refs.failed,
-          users: read.map((r) => { const { Id, Number, ...settings } = r.settings; return { old: r.item.Number, new: plan.get(r.item.Number), name: r.item.name, settings }; }),
-          places,
-        };
-        saveJson(`3cx-renumber-plan-${location.hostname}-${today()}.json`, planFile);
-        status(`Plan saved: ${plural(list.length, 'user')}, ${plural(places.filter((p) => p.kind !== 'cover').length, 'place')} that point to their numbers.` +
-          (refs.failed.length ? ` Could not read: ${refs.failed.join('; ')}: places there are not in the plan.` : '') +
-          '\nThe file holds names and settings of these users: keep it until step 3 is done, then delete it. Next: step 2.');
-      } catch (e) { kit.end(); status('Error: ' + errorText(e)); }
-    };
-
-    // --- A plan file, for step 2 or 3 ---
-    $('loadplan').onclick = () => $('planfile').click();
-    $('planfile').onchange = async () => {
-      const f = $('planfile').files[0];
-      $('planfile').value = '';
-      try {
-        const j = JSON.parse(await f.text());
-        if (j.format !== PLAN_FORMAT || !Array.isArray(j.users)) throw new Error('this is not a plan file of Renumber extensions');
-        if (j.pbx !== location.host && !(await ask('A plan of another PBX', `This plan was made on ${j.pbx}, and this is ${location.host}. Use it anyway?`, 'Use it'))) return;
-        planFile = j;
-        load();
-      } catch (e) { tell('Cannot use this file', e.message); }
-    };
-
-    // --- Step 2: the import file ---
-    $('csvfile').onclick = () => {
-      const map = new Map(planFile.users.map((u) => [u.old, u.new]));
+      if (!plan.size || kit.busy) return;
       const P = kit.panel(`
-        <div class="tx-panel-h">Make the import file</div>
-        <ol class="tx-steps">
-          <li>Make a backup of 3CX first.</li>
-          <li>Export the users in the 3CX console (Users, Export), or let this tool read the export: <button data-p="read">Read the export from 3CX</button> or choose the file: <input type="file" accept=".csv,text/csv" data-p="file"></li>
-          <li><label class="tx-inline"><input type="checkbox" data-p="only" checked> Only the rows of the ${plural(map.size, 'user')} in the plan</label> <button data-p="go" class="tx-primary" disabled>Download the import file</button></li>
-          <li>Delete these users in the 3CX console, and import the file there.</li>
-          <li>Then step 3 puts everything back.</li>
-        </ol>
-        <div class="tx-muted" data-p="info"></div>
-        <div class="tx-warn" style="margin-top:6px">The export and the import file hold personal data and the passwords of the users. Delete both files after the import.</div>
-        <div class="tx-muted" style="margin-top:6px">What 3CX does not take over: voicemail messages, call history and recordings of the deleted users stay with the old numbers. 3CX may also not import BLF keys in every version: step 3 puts them back.</div>
-        <div class="tx-prow" style="margin:10px 0 0"><button data-p="cancel">Close</button></div>`);
-      let raw = '';
-      const use = (text, from) => {
-        try {
-          const r = renumberCsv(text, map, true);
-          raw = text;
-          P('go').disabled = false;
-          P('info').className = 'tx-muted';
-          P('info').textContent = `${from}: number column "${r.column}", ${r.changed} of the ${plural(map.size, 'user')} found.${r.missing.length ? ` Not in the export: ${r.missing.join(', ')}.` : ''}`;
-        } catch (e) { P('go').disabled = true; P('info').className = 'tx-no'; P('info').textContent = `${from}: ${e.message}`; }
-      };
-      P('read').onclick = async () => {
-        P('info').textContent = 'Reading...';
-        try {
-          const x = await api('/Users/Pbx.ExportExtensions()');
-          if (typeof x !== 'string' || !/[,;\t]/.test(x.split(/\r?\n/)[0] || '')) throw new Error('3CX did not return a CSV file here: export the users in the 3CX console, and choose that file');
-          use(x, 'Export of 3CX');
-        } catch (e) { P('info').className = 'tx-no'; P('info').textContent = errorText(e); }
-      };
-      P('file').onchange = async () => use(await P('file').files[0].text(), P('file').files[0].name);
-      P('go').onclick = () => {
-        const r = renumberCsv(raw, map, P('only').checked);
-        download(`3cx-import-renumbered-${today()}.csv`, r.text, 'text/csv');
-        status(`Import file made: ${plural(r.changed, 'user')} with a new number. Delete these users in 3CX, import the file, then go to step 3.`);
-      };
+        <div class="tx-panel-h">Renumber ${plural(plan.size, 'user')}</div>
+        <label class="tx-inline"><input type="checkbox" data-p="keep" checked> Keep the same logins: phones and the 3CX app keep working with the same passwords</label>
+        <label class="tx-inline"><input type="checkbox" data-p="copy" checked> Save a copy of these users first (a file without passwords)</label>
+        <div class="tx-muted" style="margin:8px 0 10px">The new user is created first; the old one is deleted only when everything else worked. Voicemail messages and greetings of the old users are not moved, and call history and recordings keep the old number.</div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Next</button><button data-p="cancel">Cancel</button></div>`);
       P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => run(P('keep').checked, P('copy').checked);
     };
 
-    // --- Step 3: put back ---
-    async function loadPutBack() {
-      rows3 = [];
-      if (!planFile) { render(); status('Load the plan file of step 1.'); return ''; }
-      status('Reading every place that points to an extension...');
+    async function run(keep, copy) {
+      const map = new Map(plan);
+      kit.begin();
+      status('Reading the users and every place that points to them...');
+      let refs, items;
       try {
         refs = await loadRefs();
-        if (kit.closed) return '';
-        peers = refs.cx.peers;
-        const map = new Map(planFile.users.map((u) => [u.old, u.new]));
-        const entity = (p) => { const s = REF_SOURCE[p.src]; return (refs.data[p.src] || []).find((e) => (s.single ? true : (e.Id ?? e.MacAddress ?? e.Link) === p.id)); };
-        const seen = new Set(), add = (place, from, restore) => {
-          const to = map.get(from), x = entity(place), c = { place, from, to, restore };
-          const key = `${place.src}:${place.id}:${place.kind}:${place.field}:${JSON.stringify(place.path || place.input || place.no || '')}:${from}`;
-          if (seen.has(key)) return;
-          seen.add(key);
-          const now = x ? REF_KINDS[place.kind].now(x, place, c) : undefined, empty = now == null || now === '';
-          const [kind, state] = place.kind === 'info' ? ['info', `change this in 3CX: ${place.why}`]
-            : !x ? ['gone', 'no longer in 3CX'] : now === to ? ['done', 'done'] : !peers.get(to) ? ['waiting', 'waiting for the new user']
-            : now === from ? ['todo', 'to do'] : empty ? ['restore', 'cleared: put back'] : ['changed', `changed since the plan: ${now}`];
-          rows3.push({ key, c, from, to, owner: place.owner, what: place.what, now: place.kind === 'cover' ? `range ${place.range.From}-${place.range.To}` : empty ? 'empty' : now, kind, state,
-            can: ['todo', 'restore'].includes(kind), why: kind === 'done' ? 'Done' : state });
-        };
-        for (const p of planFile.places || []) add(p, p.from, true);
-        // Places that point to an old number now, and were not in the plan
-        for (const p of refs.places) if (p.kind !== 'cover' && map.has(p.number)) add(p, p.number, false);
-        // The users' own settings, on the new user
-        for (const u of planFile.users) {
-          const nu = refs.cx.users.get(u.new), key = `own:${u.old}`;
-          let kind = 'waiting', state = 'waiting for the new user', sent = null;
-          if (nu) {
-            try {
-              const cur = await readTemplateFields(nu.Id, Object.keys(u.settings));
-              sent = ownSettings(u, cur, map);
-              [kind, state] = Object.keys(sent).length ? ['todo', `${plural(Object.keys(sent).length, 'setting')} to put back`] : ['done', 'done'];
-            } catch (e) { [kind, state] = ['changed', 'could not be read: ' + errorText(e)]; }
-          }
-          rows3.push({ key, own: u, from: u.old, to: u.new, owner: `User ${u.new} ${u.name}`, what: 'Own settings: forwarding, hours, voicemail, keys', now: '', kind, state, can: kind === 'todo', why: state });
+        const ids = new Set(users.filter((u) => map.has(u.Number)).map((u) => u.id));
+        items = [];
+        for (const u of users.filter((x) => map.has(x.Number))) {
+          const old = u.Number, full = await readFullUser(u.id);
+          const all = refs.places.filter((p) => p.number === old && p.kind !== 'cover');
+          items.push({ id: u.id, old, new: map.get(old), name: u.name, full, info: all.filter((p) => p.kind === 'info'),
+            places: all.filter((p) => p.kind !== 'info' && !(p.src === 'users' && ids.has(p.id))) });
         }
-        const keys = new Set(rows3.filter((r) => r.can).map((r) => r.key));
-        sel3 = new Set([...sel3].filter((k) => keys.has(k)));
-        if (!sel3.size) sel3 = keys;
-        render();
-        const count = (k) => rows3.filter((r) => r.kind === k).length;
-        status(`${plural(rows3.length, 'item')}: ${count('todo') + count('restore')} to put back, ${count('done')} done, ${count('waiting')} waiting for a new user, ${count('changed')} changed since the plan.` +
-          (refs.failed.length ? `\nCould not read: ${refs.failed.join('; ')}.` : ''));
-        return '';
       } catch (e) {
-        status('Error: ' + errorText(e));
-        return errorText(e);
+        kit.end();
+        return status('Error: ' + errorText(e));
       }
-    }
-    // The saved settings of a user, for the new user: only those that differ from what it has now
-    function ownSettings(u, cur, map) {
-      const out = {};
-      for (const [f, v] of Object.entries(u.settings)) {
-        if (!(f in cur)) continue;
-        const want = f === 'ForwardingProfiles' ? mapNumbers(profilesFor(v, { Number: u.old }, { Number: u.new, name: u.name }, cur.ForwardingProfiles || []), map, peers)
-          : f === 'Blfs' ? mapKeys(v, map, refs.cx) : mapNumbers(v, map, peers);
-        if (!covers(want, cur[f])) out[f] = want;
+      kit.end();
+      if (kit.closed) return;
+      items = renumberOrder(items);
+      if (copy) {
+        saveJson(`3cx-renumber-${location.hostname}-${today()}.json`, {
+          format: RENUMBER_FORMAT, version: 1, pbx: location.host, made: new Date().toISOString(),
+          users: items.map((x) => ({ old: x.old, new: x.new, name: x.name, user: noSecrets(x.full) })), places: items.flatMap((x) => x.places),
+        });
       }
-      return out;
+      status('Check every change in the preview.');
+      const info = items.flatMap((x) => x.info.map((p) => `${p.owner} · ${p.what} (${p.why})`));
+      const rows = items.flatMap((x) => {
+        const L1 = `${x.old} → ${x.new}`;
+        return [[L1, `User ${x.new} ${x.name}`, 'New user', '', `created with the settings of ${x.old}`],
+          ...x.places.map((p) => [L1, p.owner, p.what, x.old, x.new]),
+          ...(x.full.Phones || []).map((ph) => [L1, ph.Name || ph.TemplateName || 'Phone', `Phone ${ph.MacAddress}`, `on ${x.old}`, `on ${x.new}`]),
+          [L1, `User ${x.old} ${x.name}`, 'Old user', 'exists', 'deleted'],
+          [L1, `User ${x.new} ${x.name}`, 'Logins', '', keep ? `the same passwords as ${x.old}` : 'new passwords; welcome email']];
+      });
+      if (!(await preview({
+        title: `Renumber ${plural(items.length, 'user')}`, head: ['User', 'Place', 'What', 'Now', 'New'], action: 'Renumber', danger: true, file: 'renumber', rows,
+        warn: ['Undo is not possible: to go back, renumber again from the new to the old numbers.',
+          'Voicemail messages and greetings of the old users are not moved. Call history and recordings keep the old number.',
+          info.length && `Not changed: ${info.join('; ')}.`],
+      }))) return status('Nothing was renumbered.');
+      await kit.batch({
+        title: 'Renumber', items, noun: 'user', verb: 'Renumbering', done: 'renumbered', rest: 'The others were left as they are; see the results.',
+        label: (it) => `${it.old} → ${it.new} ${it.name}`, key: (it) => String(it.id),
+        fn: (it) => renumberOne(it, map, refs, keep),
+        after: (results) => results.forEach((r) => { if (r.item.deleted) plan.delete(r.item.old); }),
+      });
     }
 
-    $('putback').onclick = async () => {
-      const todo = rows3.filter((r) => sel3.has(r.key) && r.can);
-      if (!todo.length || kit.busy) return;
-      if (!(await preview({
-        title: `Put back ${plural(todo.length, 'item')}`, note: 'Each place points to the new number again. A place that was changed after the plan stays as it is.',
-        warn: [todo.some((r) => r.kind === 'restore') && 'Some places are empty now (3CX cleared them when it deleted the old user): they are filled in again.'],
-        head: ['Number', 'Place', 'What', 'Now', 'New'], rows: todo.map((r) => [`${r.from} → ${r.to}`, r.owner, r.what, r.own ? 'saved settings' : r.now, r.own ? 'put back' : r.to]), action: 'Put back', file: 'renumber',
-      }))) return;
-      const map = new Map(planFile.users.map((u) => [u.old, u.new]));
-      const items = [...refItems(todo.filter((r) => r.c).map((r) => r.c)), ...todo.filter((r) => r.own).map((r) => ({ key: r.key, label: r.owner, own: r.own }))];
-      await kit.batch({
-        title: 'Renumber: put back', items, noun: 'item', done: 'put back', label: (it) => it.label, key: (it) => (it.own ? it.key : null),
-        fn: async (it, undo) => {
-          if (!it.own) return refRun(it, undo, refs.cx, null);
-          const nu = refs.cx.users.get(it.own.new), fields = Object.keys(it.own.settings);
-          const target = { read: () => readTemplateFields(nu.Id, fields), write: (f) => api(`/Users(${nu.Id})`, patchOf(nu.Id, f)) };
-          const cur = await target.read(), sent = ownSettings(it.own, cur, map);
-          if (!Object.keys(sent).length) return { text: 'already done' };
-          return writeFields({ undo, key: it.key, label: it.label, rows: Object.keys(sent).map((f) => [templateName(f), 'put back', 'as before']), target, was: cur, sent, name: templateName });
-        },
-      });
-    };
+    // One user: create, own settings, places, phones, delete, logins, reprovision
+    async function renumberOne(it, map, refs, keep) {
+      const { old, full } = it, to = it.new, say = (m) => status(`${old} → ${to}: ${m}`), notes = [];
+      // 1. The new user (or the one an earlier run made)
+      say('creating the new user...');
+      let dropped = [];
+      const there = await userByNumber(to);
+      if (there && !(there.FirstName === full.FirstName && there.LastName === full.LastName)) throw new Error(`${to} exists`);
+      if (!there) {
+        const body = Object.fromEntries(Object.entries(full).filter(([k]) => !RENUMBER_LATER.includes(k) && !k.includes('@odata')));
+        body.Number = to;
+        if (Array.isArray(full.Groups)) body.Groups = full.Groups.filter((g) => !isHiddenDept(g.Name)).map((g) => ({ GroupId: g.GroupId, ...(g.Rights?.RoleName ? { Rights: { RoleName: g.Rights.RoleName } } : {}) }));
+        dropped = await createUser(body);
+      }
+      const made = await userByNumber(to);
+      if (!made) throw new Error(`3CX accepted the new user, but ${to} was not found afterwards`);
+      const newId = made.Id;
+      refs.cx.peers.set(to, { id: newId, number: to, name: it.name, type: 'Extension' });
+      refs.cx.users.set(to, { Id: newId, Number: to });
+      // 2. The old user's own forwarding, exceptions and keys, with every number of the plan changed
+      say('copying the forwarding and keys...');
+      try {
+        const own = stripOdata(await api(`/Users(${newId})?$select=Id&$expand=ForwardingProfiles`));
+        const patch = {};
+        // Numbers first, then the statuses matched by name (so a number is changed only once)
+        if (Array.isArray(full.ForwardingProfiles)) patch.ForwardingProfiles = profilesFor(mapNumbers(full.ForwardingProfiles, map, refs.cx.peers), { Number: null }, { Number: to, name: it.name }, own.ForwardingProfiles || []);
+        if (full.Blfs) patch.Blfs = mapKeys(full.Blfs, map, refs.cx);
+        if (full.ForwardingExceptions?.length) patch.ForwardingExceptions = mapNumbers(full.ForwardingExceptions.map(({ Id, ...e }) => e), map, refs.cx.peers);
+        if (Object.keys(patch).length) await api(`/Users(${newId})`, patchOf(newId, patch));
+      } catch (e) { notes.push(`forwarding and keys not copied: ${errorText(e)}`); }
+      // 3. Every place that points to the old number
+      say(`moving ${plural(it.places.length, 'place')}...`);
+      let placesDone = 0, placesBad = 0;
+      for (const item of refItems(it.places.map((p) => ({ place: p, from: old, to })))) {
+        try {
+          const r = await refRun(item, { add() {} }, refs.cx, null);
+          if (r.state && r.state !== 'ok') { placesBad++; notes.push(`${item.label}: ${r.text}`); } else placesDone += item.changes.length;
+        } catch (e) { placesBad++; notes.push(`${item.label}: ${errorText(e)}`); }
+      }
+      // 4. The phones
+      const phones = (full.Phones || []).map(({ Id, ...ph }) => ph);
+      let phonesOk = true;
+      if (phones.length) {
+        say(`moving ${plural(phones.length, 'phone')}...`);
+        let off = false;
+        try {
+          await api(`/Users(${it.id})`, patchOf(it.id, { Phones: [] }));
+          off = true;
+          await api(`/Users(${newId})`, patchOf(newId, { Phones: phones }));
+          const now = stripOdata(await api(`/Users(${newId})?$select=Id&$expand=Phones`)).Phones || [];
+          const lost = phones.filter((ph) => !now.some((x) => macKey(x.MacAddress) === macKey(ph.MacAddress)));
+          if (lost.length) { phonesOk = false; notes.push(`3CX did not keep ${plural(lost.length, 'phone')} on ${to}: ${lost.map((ph) => ph.MacAddress).join(', ')}`); }
+        } catch (e) { phonesOk = false; notes.push(`phones not moved: ${errorText(e)}`); }
+        // Phones that did not reach the new user go back to the old one, so they are not lost
+        if (!phonesOk && off) {
+          try {
+            await api(`/Users(${newId})`, patchOf(newId, { Phones: [] }));
+            await api(`/Users(${it.id})`, patchOf(it.id, { Phones: full.Phones }));
+            notes.push(`the phones are back on ${old}`);
+          } catch (e) { notes.push(`the phones could not be put back on ${old} either (${errorText(e)}): add them in 3CX`); }
+        }
+      }
+      // 5. The old user, only when all went well
+      const why = !phonesOk ? 'the phones did not move' : placesBad ? `${plural(placesBad, 'place')} did not change` : '';
+      if (why) return { state: 'warn', text: `${old} is still there, because ${why}. ${notes.join('; ')}` };
+      say(`deleting ${old}...`);
+      try { await api(`/Users(${it.id})`, { method: 'DELETE' }); } catch (e) { return { state: 'warn', text: `${old} is still there: 3CX did not delete it (${errorText(e)}). ${notes.join('; ')}`.trim() }; }
+      it.deleted = true;
+      // 6. The logins, now that the old user is gone
+      say('setting the logins...');
+      try {
+        const logins = { ...(full.EmailAddress ? { EmailAddress: full.EmailAddress } : {}),
+          ...(keep ? Object.fromEntries(RENUMBER_LOGINS.filter((k) => full[k]).map((k) => [k, full[k]])) : {}) };
+        if (Object.keys(logins).length) await api(`/Users(${newId})`, patchOf(newId, logins));
+        if (!keep) await api(`/Users(${newId})/Pbx.SendWelcomeEmail`, { method: 'POST', body: '{}' });
+      } catch (e) { notes.push(`logins: ${errorText(e)}`); }
+      // 7. The phones get their configuration with the new number
+      for (const ph of phones) {
+        try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: ph.MacAddress }) }); } catch (e) { notes.push(`reprovision of ${ph.MacAddress}: ${errorText(e)}`); }
+      }
+      const text = `${to} created, ${plural(placesDone, 'place')}, ${plural(phones.length, 'phone')}, ${old} deleted${dropped.length ? `; left out: ${dropped.join(', ')}` : ''}`;
+      return notes.length ? { state: 'warn', text: `${text}. ${notes.join('; ')}` } : { text };
+    }
 
     load();
     return kit.handle();
@@ -7061,7 +7030,7 @@
     { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf,
       about: 'Edit the phone keys of a user, or copy them to others', words: 'buttons speed dial parking' },
     { id: 'renumber', group: 'Users', icon: 'shuffle', title: 'Renumber extensions', mount: mountRenumber,
-      about: 'Plan new numbers, and put every reference back', words: 'change number migrate csv import' },
+      about: 'Give users new numbers, and move everything that points to them', words: 'change number migrate move' },
     { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones,
       about: 'Language, time zone, ring tone and more; reprovision', words: 'transfer screensaver backlight led date format' },
     { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware,
@@ -7087,7 +7056,7 @@
     { id: 'usage', group: 'Overview', icon: 'target', title: 'Where is it used', mount: mountUsage,
       about: 'Every place that points to an extension, and replace it', words: 'references find replace unused orphan' },
     { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio,
-      about: 'Which prompts and music are used, and where; upload, download and rename', words: 'wav mp3 unused prompt upload download zip rename replace' },
+      about: 'Which prompts and music are used; upload, download, rename, delete', words: 'wav mp3 unused prompt upload download zip rename replace delete remove' },
     { id: 'snapshot', group: 'Overview', icon: 'layers', title: 'Snapshot & compare', mount: mountSnapshot,
       about: 'Save the configuration, and see what changed', words: 'backup diff difference export json' },
   ];

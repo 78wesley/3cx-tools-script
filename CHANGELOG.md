@@ -2,6 +2,14 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.2.0 – 2026-12-23
+
+### Added
+- **Audio files**: delete the files nothing uses, many at once. The tool reads every place again first, and deletes nothing when one of them can't be read (a part your 3CX version doesn't have doesn't count). Each file is downloaded first, so **Undo last change** can upload it again, and a ZIP file with them is saved too (you can turn that off).
+
+### Changed
+- **Renumber extensions** now does the work itself through the API, without exporting and importing a CSV file. Per user it creates a new user with the new number and the same settings, points everything to it, moves the phones, and deletes the old user only when all of that worked. You choose whether the users keep their passwords or get new ones with the welcome e-mail.
+
 ## 4.1.0 – 2026-12-23
 
 ### Added
