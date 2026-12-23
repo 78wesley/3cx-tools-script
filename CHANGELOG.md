@@ -2,6 +2,11 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.3.0 – 2026-12-23
+
+### Added
+- **Where is it used**: delete users nothing uses. A user is only deleted when nothing points to it, it has no IP phone and it isn't registered with a phone or app; system owners and admins are left out. The tool reads every place again first. A copy of the users (without passwords) is saved first, and **Undo last change** creates them again with the same number, settings and logins.
+
 ## 4.2.0 – 2026-12-23
 
 ### Added

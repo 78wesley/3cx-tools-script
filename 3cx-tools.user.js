@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.2.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.3.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.2.0';
+  const VERSION = '4.3.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -6298,6 +6298,41 @@
   // =====================================================================
   // Tool: Where is it used (every place that points to an extension, and replace it)
   // =====================================================================
+  // Users as they are now: phones, registration and roles, for Delete users (later queries for older 3CX versions)
+  const USERS_LIVE = [
+    '/Users?$select=Id,Number,FirstName,LastName,IsRegistered&$expand=Phones($select=MacAddress),Groups($select=GroupId,Name;$expand=Rights($select=RoleName))',
+    '/Users?$select=Id,Number,FirstName,LastName,IsRegistered&$expand=Phones($select=MacAddress)',
+    '/Users?$select=Id,Number,FirstName,LastName,IsRegistered&$expand=Phones',
+    '/Users?$select=Id,Number,FirstName,LastName',
+  ];
+  // Roles that run the PBX: such a user is deleted in 3CX itself, never in bulk
+  const ADMIN_ROLES = { system_owners: 'a system owner', system_admins: 'a system admin' };
+  // Undo of deleting a user: the same number, settings and logins again (as Renumber creates a user)
+  const recreateUser = (full, name) => async () => {
+    const n = String(full.Number);
+    if (await userByNumber(n)) throw new Error('the number is used again');
+    const body = Object.fromEntries(Object.entries(full).filter(([k]) => !RENUMBER_LATER.includes(k) && !k.includes('@odata')));
+    body.Number = n;
+    if (Array.isArray(full.Groups)) body.Groups = full.Groups.filter((g) => !isHiddenDept(g.Name)).map((g) => ({ GroupId: g.GroupId, ...(g.Rights?.RoleName ? { Rights: { RoleName: g.Rights.RoleName } } : {}) }));
+    const dropped = await createUser(body), made = await userByNumber(n), notes = [];
+    if (!made) throw new Error(`3CX accepted the user, but ${n} was not found afterwards`);
+    const id = made.Id;
+    try {
+      const own = stripOdata(await api(`/Users(${id})?$select=Id&$expand=ForwardingProfiles`)), patch = {};
+      if (Array.isArray(full.ForwardingProfiles)) patch.ForwardingProfiles = profilesFor(full.ForwardingProfiles, { Number: null }, { Number: n, name }, own.ForwardingProfiles || []);
+      // A key for the user's own number points to the user's new Id
+      if (full.Blfs) patch.Blfs = mapKeys(full.Blfs, new Map([[n, n]]), { users: new Map([[n, { Id: id }]]) });
+      if (full.ForwardingExceptions?.length) patch.ForwardingExceptions = full.ForwardingExceptions.map(({ Id, ...e }) => e);
+      if (Object.keys(patch).length) await api(`/Users(${id})`, patchOf(id, patch));
+    } catch (e) { notes.push(`forwarding and keys not put back: ${errorText(e)}`); }
+    try {
+      const logins = { ...(full.EmailAddress ? { EmailAddress: full.EmailAddress } : {}), ...Object.fromEntries(RENUMBER_LOGINS.filter((k) => full[k]).map((k) => [k, full[k]])) };
+      if (Object.keys(logins).length) await api(`/Users(${id})`, patchOf(id, logins));
+    } catch (e) { notes.push(`logins not put back: ${errorText(e)}`); }
+    if (dropped.length) notes.push(`left out: ${dropped.join(', ')}`);
+    return notes.join('; ');
+  };
+
   const USAGE_TYPES = [['Extension', 'Users'], ['Queue', 'Queues'], ['RingGroup', 'Ring groups'], ['IVR', 'Digital receptionists'], ['RoutePoint', 'Call flow apps'], ['Fax', 'Fax'], ['other', 'Other']];
 
   function mountUsage(root, ctx) {
@@ -6307,9 +6342,14 @@
         <label>Type<select data-r="type"><option value="">All types</option>${options(USAGE_TYPES)}<option value="missing">Does not exist</option></select></label>
         <label>Used<select data-r="used"><option value="">Used or not</option><option value="yes">Used</option><option value="no">Not used</option></select></label>
         ${SHOW_FILTER()}`,
-      tools: '<button data-r="replace">Replace with another extension</button><span class="tx-muted">Click a place to open it</span>',
+      tools: '<button data-r="replace">Replace with another extension</button><button data-r="deluser" class="tx-danger">Delete users</button><span class="tx-muted">Click a place to open it</span>',
       render: () => render(), load,
-      buttons: () => { $('replace').disabled = !selected.size; },
+      buttons: () => {
+        $('replace').disabled = !selected.size;
+        const n = rows.filter((r) => selected.has(r.number) && r.type === 'Extension').length;
+        $('deluser').disabled = !n;
+        $('deluser').textContent = n ? `Delete ${plural(n, 'user')}` : 'Delete users';
+      },
     });
     const { $, status } = kit;
     let refs = { places: [], cx: { peers: new Map(), users: new Map() }, failed: [] };
@@ -6425,6 +6465,73 @@
       };
       sync();
       P('to').focus();
+    };
+
+    // --- Delete users that nothing uses, that have no phone and are not registered now ---
+    $('deluser').onclick = async () => {
+      if (kit.busy) return;
+      // Read every place again first: a user may have been taken into use since the list was read
+      kit.hideResults();
+      status('Checking that the users are not used...');
+      const problem = await load();
+      // A part this 3CX does not have (404) cannot point to a user; one that could not be read for another reason might
+      const blocking = refs.failed.filter((f) => !/\(404\)/.test(f));
+      if (problem || blocking.length) return tell('Not deleted', `${problem ? `The places could not be read (${problem})` : `These could not be read: ${blocking.join('; ')}`}, so it is not known whether the users are used.`);
+      const sel = rows.filter((r) => selected.has(r.number) && r.type === 'Extension');
+      if (!sel.length) return;
+      let live;
+      try { live = new Map((await firstWorking(USERS_LIVE)).map((u) => [String(u.Number), stripOdata(u)])); } catch (e) { return status('Error: ' + errorText(e)); }
+      const role = (u) => (u?.Groups || []).map((g) => ADMIN_ROLES[g.Rights?.RoleName]).find(Boolean);
+      const why = (r) => {
+        const u = live.get(r.number);
+        if (r.uses.length) return `used ${r.uses.length}×`;
+        if (r.info.length) return `named in ${placeText(r.info[0])}`;
+        if (!u) return 'not found among the users';
+        if (role(u)) return `${role(u)}: delete it in 3CX itself`;
+        if (!Array.isArray(u.Phones)) return 'phones unknown';
+        if (u.Phones.length) return `has ${plural(u.Phones.length, 'phone')}`;
+        if (!('IsRegistered' in u)) return 'registration unknown';
+        if (u.IsRegistered === true) return 'registered now';
+        return '';
+      };
+      const todo = sel.filter((r) => !why(r)), left = sel.filter(why);
+      if (!todo.length) return tell('Nothing to delete', left.map((r) => `${r.number} ${r.name}: ${why(r)}`).join('\n'));
+      const P = kit.panel(`
+        <div class="tx-panel-h">Delete ${plural(todo.length, 'user')} that nothing uses</div>
+        <div class="tx-muted" style="margin-bottom:6px">Nothing points to ${todo.length === 1 ? 'this user' : 'these users'}, and ${todo.length === 1 ? 'it has' : 'they have'} no IP phone and no phone or app registered now.</div>
+        ${left.length ? `<div class="tx-muted" style="margin-bottom:6px">Left out: ${left.map((r) => `${esc(r.number)} (${esc(why(r))})`).join(', ')}.</div>` : ''}
+        <label class="tx-inline"><input type="checkbox" data-p="copy" checked> Save a copy of these users first (a file without passwords)</label>
+        <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary tx-red">Delete</button><button data-p="cancel">Cancel</button></div>`);
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const copy = P('copy').checked;
+        // Everything of each user, for the copy and for Undo
+        kit.begin();
+        const read = await kit.run(todo, { verb: 'Reading', label: (r) => `${r.number} ${r.name}`.trim(), key: (r) => r.number, fn: async (r) => ({ full: await readFullUser(live.get(r.number).Id) }) });
+        kit.end();
+        if (kit.closed) return;
+        const bad = read.filter((x) => x.state !== 'ok');
+        if (bad.length) { kit.showResults(read, 'Reading'); return status(`Nothing was deleted: ${plural(bad.length, 'user')} could not be read.`); }
+        if (copy) saveJson(`3cx-deleted-users-${location.hostname}-${today()}.json`, { format: '3cx-tools/deleted-users', version: 1, pbx: location.host, made: new Date().toISOString(), users: read.map((x) => noSecrets(x.full)) });
+        const items = read.map((x) => ({ number: x.item.number, name: x.item.name, full: x.full }));
+        if (!(await preview({
+          title: `Delete ${plural(items.length, 'user')}`, head: ['Number', 'Name', 'E-mail', 'Now', 'New'], action: 'Delete', danger: true, file: 'delete-users',
+          note: 'Undo last change creates them again with the same number, settings and logins, until the page is reloaded.',
+          warn: ['Voicemail messages, greetings, call history and recordings of these users are lost: Undo does not bring those back.',
+            'Call flow apps are not checked: a user used only there shows as not used.'],
+          rows: items.map((x) => [x.number, x.name, x.full.EmailAddress || '', 'exists', 'deleted']),
+        }))) return status('Nothing was deleted.');
+        await kit.batch({
+          title: 'Delete users', undoNote: 'Voicemail messages, greetings, call history and recordings do not come back.', items, noun: 'user', verb: 'Deleting', done: 'deleted',
+          label: (x) => `${x.number} ${x.name}`.trim(), key: (x) => x.number,
+          fn: async (x, undo) => {
+            await api(`/Users(${x.full.Id})`, { method: 'DELETE' });
+            undo.add({ key: x.number, label: `${x.number} ${x.name}`.trim(), rows: [['User', 'deleted', 'created again']], fn: recreateUser(x.full, x.name) });
+            return (await userByNumber(x.number)) ? { state: 'warn', text: '3CX still lists this user' } : {};
+          },
+          after: (results) => results.forEach((r) => { if (r.state === 'ok') selected.delete(r.item.number); }),
+        });
+      };
     };
 
     load();
@@ -7054,7 +7161,7 @@
     { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth,
       about: 'What looks wrong, with a link to where you fix it', words: 'offline errors problems' },
     { id: 'usage', group: 'Overview', icon: 'target', title: 'Where is it used', mount: mountUsage,
-      about: 'Every place that points to an extension, and replace it', words: 'references find replace unused orphan' },
+      about: 'Every place that points to an extension, and replace it; delete unused users', words: 'references find replace unused orphan delete remove users' },
     { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio,
       about: 'Which prompts and music are used; upload, download, rename, delete', words: 'wav mp3 unused prompt upload download zip rename replace delete remove' },
     { id: 'snapshot', group: 'Overview', icon: 'layers', title: 'Snapshot & compare', mount: mountSnapshot,
