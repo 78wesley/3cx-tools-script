@@ -2,6 +2,11 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.5.0 – 2026-12-23
+
+### Added
+- **Where is it used**: **Delete** also takes queues, ring groups and digital receptionists that nothing points to, next to users. **Undo last change** creates them again with the same number, settings and agents, members or keys.
+
 ## 4.4.0 – 2026-12-23
 
 ### Added

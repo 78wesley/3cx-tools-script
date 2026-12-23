@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.4.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.5.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.4.0';
+  const VERSION = '4.5.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -6298,7 +6298,7 @@
   // =====================================================================
   // Tool: Where is it used (every place that points to an extension, and replace it)
   // =====================================================================
-  // Users as they are now: phones, registration and roles, for Delete users (later queries for older 3CX versions)
+  // Users as they are now: phones, registration and roles, for Delete (later queries for older 3CX versions)
   const USERS_LIVE = [
     '/Users?$select=Id,Number,FirstName,LastName,IsRegistered&$expand=Phones($select=MacAddress),Groups($select=GroupId,Name;$expand=Rights($select=RoleName))',
     '/Users?$select=Id,Number,FirstName,LastName,IsRegistered&$expand=Phones($select=MacAddress)',
@@ -6333,6 +6333,20 @@
     return notes.join('; ');
   };
 
+  // Undo of deleting a queue, ring group or digital receptionist: the same number, settings and members again
+  const recreateEntity = (K, full) => async () => {
+    const n = String(full.Number);
+    if (await entityByNumber(K.set, n)) throw new Error('the number is used again');
+    const { dropped } = await createCopy(K, entityBody(K, full, n, true));
+    return dropped.length ? `left out: ${dropped.join(', ')}` : '';
+  };
+  // What Delete takes: the peer type -> the kind of Renumber (RENUMBER_KINDS), with what each one loses
+  const DELETABLE = { Extension: 'user', Queue: 'queue', RingGroup: 'ringgroup', IVR: 'ivr' };
+  const DELETE_LOSES = {
+    user: 'Voicemail messages, greetings, call history and recordings of these users are lost: Undo does not bring those back.',
+    queue: 'The statistics and call history of these queues are lost: Undo does not bring those back.',
+  };
+
   const USAGE_TYPES = [['Extension', 'Users'], ['Queue', 'Queues'], ['RingGroup', 'Ring groups'], ['IVR', 'Digital receptionists'], ['RoutePoint', 'Call flow apps'], ['Fax', 'Fax'], ['other', 'Other']];
 
   function mountUsage(root, ctx) {
@@ -6342,13 +6356,14 @@
         <label>Type<select data-r="type"><option value="">All types</option>${options(USAGE_TYPES)}<option value="missing">Does not exist</option></select></label>
         <label>Used<select data-r="used"><option value="">Used or not</option><option value="yes">Used</option><option value="no">Not used</option></select></label>
         ${SHOW_FILTER()}`,
-      tools: '<button data-r="replace">Replace with another extension</button><button data-r="deluser" class="tx-danger">Delete users</button><span class="tx-muted">Click a place to open it</span>',
+      tools: '<button data-r="replace">Replace with another extension</button><button data-r="del" class="tx-danger">Delete</button><span class="tx-muted">Click a place to open it</span>',
       render: () => render(), load,
       buttons: () => {
         $('replace').disabled = !selected.size;
-        const n = rows.filter((r) => selected.has(r.number) && r.type === 'Extension').length;
-        $('deluser').disabled = !n;
-        $('deluser').textContent = n ? `Delete ${plural(n, 'user')}` : 'Delete users';
+        const n = rows.filter((r) => selected.has(r.number) && DELETABLE[r.type]);
+        $('del').disabled = !n.length;
+        $('del').textContent = n.length ? `Delete ${plural(n.length, noun(n))}` : 'Delete';
+        $('del').title = 'Delete the ticked users, queues, ring groups and digital receptionists that nothing uses';
       },
     });
     const { $, status } = kit;
@@ -6467,25 +6482,30 @@
       P('to').focus();
     };
 
-    // --- Delete users that nothing uses, that have no phone and are not registered now ---
-    $('deluser').onclick = async () => {
+    // --- Delete what nothing uses: users (also without a phone, and not registered now), queues, ring groups, menus ---
+    // A name for the ticked rows: their kind when they are all the same, else "extension"
+    const noun = (list) => { const k = new Set(list.map((r) => DELETABLE[r.type])); return k.size === 1 ? RENUMBER_KINDS[[...k][0]].one : 'extension'; };
+    $('del').onclick = async () => {
       if (kit.busy) return;
-      // Read every place again first: a user may have been taken into use since the list was read
+      // Read every place again first: something may have been taken into use since the list was read
       kit.hideResults();
-      status('Checking that the users are not used...');
+      status('Checking that nothing uses them...');
       const problem = await load();
-      // A part this 3CX does not have (404) cannot point to a user; one that could not be read for another reason might
+      // A part this 3CX does not have (404) cannot point to anything; one that could not be read for another reason might
       const blocking = refs.failed.filter((f) => !/\(404\)/.test(f));
-      if (problem || blocking.length) return tell('Not deleted', `${problem ? `The places could not be read (${problem})` : `These could not be read: ${blocking.join('; ')}`}, so it is not known whether the users are used.`);
-      const sel = rows.filter((r) => selected.has(r.number) && r.type === 'Extension');
+      if (problem || blocking.length) return tell('Not deleted', `${problem ? `The places could not be read (${problem})` : `These could not be read: ${blocking.join('; ')}`}, so it is not known whether they are used.`);
+      const sel = rows.filter((r) => selected.has(r.number) && DELETABLE[r.type]);
       if (!sel.length) return;
-      let live;
-      try { live = new Map((await firstWorking(USERS_LIVE)).map((u) => [String(u.Number), stripOdata(u)])); } catch (e) { return status('Error: ' + errorText(e)); }
+      let live = new Map();
+      if (sel.some((r) => r.type === 'Extension')) {
+        try { live = new Map((await firstWorking(USERS_LIVE)).map((u) => [String(u.Number), stripOdata(u)])); } catch (e) { return status('Error: ' + errorText(e)); }
+      }
       const role = (u) => (u?.Groups || []).map((g) => ADMIN_ROLES[g.Rights?.RoleName]).find(Boolean);
       const why = (r) => {
-        const u = live.get(r.number);
         if (r.uses.length) return `used ${r.uses.length}×`;
         if (r.info.length) return `named in ${placeText(r.info[0])}`;
+        if (r.type !== 'Extension') return '';
+        const u = live.get(r.number);
         if (!u) return 'not found among the users';
         if (role(u)) return `${role(u)}: delete it in 3CX itself`;
         if (!Array.isArray(u.Phones)) return 'phones unknown';
@@ -6494,40 +6514,50 @@
         if (u.IsRegistered === true) return 'registered now';
         return '';
       };
-      const todo = sel.filter((r) => !why(r)), left = sel.filter(why);
+      const todo = sel.filter((r) => !why(r)), left = sel.filter(why), users = todo.some((r) => r.type === 'Extension');
       if (!todo.length) return tell('Nothing to delete', left.map((r) => `${r.number} ${r.name}: ${why(r)}`).join('\n'));
       const P = kit.panel(`
-        <div class="tx-panel-h">Delete ${plural(todo.length, 'user')} that nothing uses</div>
-        <div class="tx-muted" style="margin-bottom:6px">Nothing points to ${todo.length === 1 ? 'this user' : 'these users'}, and ${todo.length === 1 ? 'it has' : 'they have'} no IP phone and no phone or app registered now.</div>
+        <div class="tx-panel-h">Delete ${plural(todo.length, noun(todo))} that nothing uses</div>
+        <div class="tx-muted" style="margin-bottom:6px">Nothing points to ${todo.length === 1 ? 'it' : 'them'}${users ? '; the users have no IP phone and no phone or app registered now' : ''}.</div>
         ${left.length ? `<div class="tx-muted" style="margin-bottom:6px">Left out: ${left.map((r) => `${esc(r.number)} (${esc(why(r))})`).join(', ')}.</div>` : ''}
-        <label class="tx-inline"><input type="checkbox" data-p="copy" checked> Save a copy of these users first (a file without passwords)</label>
+        <label class="tx-inline"><input type="checkbox" data-p="copy" checked> Save a copy of them first (a file without passwords)</label>
         <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary tx-red">Delete</button><button data-p="cancel">Cancel</button></div>`);
       P('cancel').onclick = kit.hidePanel;
       P('go').onclick = async () => {
         const copy = P('copy').checked;
-        // Everything of each user, for the copy and for Undo
+        // Everything of each one, for the copy and for Undo
         kit.begin();
-        const read = await kit.run(todo, { verb: 'Reading', label: (r) => `${r.number} ${r.name}`.trim(), key: (r) => r.number, fn: async (r) => ({ full: await readFullUser(live.get(r.number).Id) }) });
+        const read = await kit.run(todo, {
+          verb: 'Reading', label: (r) => `${r.number} ${r.name}`.trim(), key: (r) => r.number,
+          fn: async (r) => {
+            const K = RENUMBER_KINDS[DELETABLE[r.type]];
+            if (r.type === 'Extension') return { K, full: await readFullUser(live.get(r.number).Id) };
+            const e = await entityByNumber(K.set, r.number);
+            if (!e) throw new Error(`no ${K.one} with this number`);
+            return { K, full: await readFullEntity(K, e.Id) };
+          },
+        });
         kit.end();
         if (kit.closed) return;
         const bad = read.filter((x) => x.state !== 'ok');
-        if (bad.length) { kit.showResults(read, 'Reading'); return status(`Nothing was deleted: ${plural(bad.length, 'user')} could not be read.`); }
-        if (copy) saveJson(`3cx-deleted-users-${location.hostname}-${today()}.json`, { format: '3cx-tools/deleted-users', version: 1, pbx: location.host, made: new Date().toISOString(), users: read.map((x) => noSecrets(x.full)) });
-        const items = read.map((x) => ({ number: x.item.number, name: x.item.name, full: x.full }));
+        if (bad.length) { kit.showResults(read, 'Reading'); return status(`Nothing was deleted: ${plural(bad.length, 'item')} could not be read.`); }
+        const items = read.map((x) => ({ number: x.item.number, name: x.item.name, K: x.K, full: x.full, user: x.item.type === 'Extension' }));
+        if (copy) saveJson(`3cx-deleted-${location.hostname}-${today()}.json`, { format: '3cx-tools/deleted', version: 1, pbx: location.host, made: new Date().toISOString(),
+          items: items.map((x) => ({ type: x.K.Kind, ...noSecrets(x.full) })) });
+        const kinds = new Set(items.map((x) => DELETABLE[x.user ? 'Extension' : x.K.peer]));
         if (!(await preview({
-          title: `Delete ${plural(items.length, 'user')}`, head: ['Number', 'Name', 'E-mail', 'Now', 'New'], action: 'Delete', danger: true, file: 'delete-users',
-          note: 'Undo last change creates them again with the same number, settings and logins, until the page is reloaded.',
-          warn: ['Voicemail messages, greetings, call history and recordings of these users are lost: Undo does not bring those back.',
-            'Call flow apps are not checked: a user used only there shows as not used.'],
-          rows: items.map((x) => [x.number, x.name, x.full.EmailAddress || '', 'exists', 'deleted']),
+          title: `Delete ${plural(items.length, noun(todo))}`, head: ['Number', 'Name', 'Type', 'E-mail', 'Now', 'New'], action: 'Delete', danger: true, file: 'delete',
+          note: `Undo last change creates them again with the same number and settings${users ? ' (users also with their logins)' : ''}, until the page is reloaded.`,
+          warn: [...[...kinds].map((k) => DELETE_LOSES[k]).filter(Boolean), 'Call flow apps are not checked: something used only there shows as not used.'],
+          rows: items.map((x) => [x.number, x.name, x.K.Kind, x.full.EmailAddress || '', 'exists', 'deleted']),
         }))) return status('Nothing was deleted.');
         await kit.batch({
-          title: 'Delete users', undoNote: 'Voicemail messages, greetings, call history and recordings do not come back.', items, noun: 'user', verb: 'Deleting', done: 'deleted',
+          title: 'Delete', undoNote: [...kinds].map((k) => DELETE_LOSES[k]).filter(Boolean).join(' '), items, noun: noun(todo), verb: 'Deleting', done: 'deleted',
           label: (x) => `${x.number} ${x.name}`.trim(), key: (x) => x.number,
           fn: async (x, undo) => {
-            await api(`/Users(${x.full.Id})`, { method: 'DELETE' });
-            undo.add({ key: x.number, label: `${x.number} ${x.name}`.trim(), rows: [['User', 'deleted', 'created again']], fn: recreateUser(x.full, x.name) });
-            return (await userByNumber(x.number)) ? { state: 'warn', text: '3CX still lists this user' } : {};
+            await api(`/${x.user ? 'Users' : x.K.set}(${x.full.Id})`, { method: 'DELETE' });
+            undo.add({ key: x.number, label: `${x.number} ${x.name}`.trim(), rows: [[x.K.Kind, 'deleted', 'created again']], fn: x.user ? recreateUser(x.full, x.name) : recreateEntity(x.K, x.full) });
+            return (await (x.user ? userByNumber(x.number) : entityByNumber(x.K.set, x.number))) ? { state: 'warn', text: '3CX still lists it' } : {};
           },
           after: (results) => results.forEach((r) => { if (r.state === 'ok') selected.delete(r.item.number); }),
         });
@@ -7390,7 +7420,7 @@
     { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth,
       about: 'What looks wrong, with a link to where you fix it', words: 'offline errors problems' },
     { id: 'usage', group: 'Overview', icon: 'target', title: 'Where is it used', mount: mountUsage,
-      about: 'Every place that points to an extension, and replace it; delete unused users', words: 'references find replace unused orphan delete remove users' },
+      about: 'Every place that points to an extension, and replace it; delete what nothing uses', words: 'references find replace unused orphan delete remove users queues ring groups receptionists' },
     { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio,
       about: 'Which prompts and music are used; upload, download, rename, delete', words: 'wav mp3 unused prompt upload download zip rename replace delete remove' },
     { id: 'snapshot', group: 'Overview', icon: 'layers', title: 'Snapshot & compare', mount: mountSnapshot,
