@@ -36,7 +36,7 @@ It uses your existing admin session, asks for confirmation before bulk changes, 
 
 ### Updates
 
-Tampermonkey checks GitHub for a new version (once a day by default, or right away via **Utilities → Check for userscript updates**). It installs an update when the `@version` in `3cx-tools.user.js` on `master` is higher than the installed one.
+Tampermonkey checks GitHub for a new version (once a day by default, or right away via **Utilities → Check for userscript updates**). It installs an update when the `@version` in `3cx-tools.user.js` on `master` is higher than the installed one. What changed in each version is in the [changelog](CHANGELOG.md).
 
 The script only starts on pages of the 3CX admin console (URLs with `#/office/...`). On other sites it does nothing, and it only ever talks to the site it runs on.
 
