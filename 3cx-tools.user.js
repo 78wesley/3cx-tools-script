@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.12.0
+// @version      3.12.1
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, copy settings from a template user, BLF key editor and copier, phone settings, bulk firmware upgrade and RPS resend, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays per department, outbound rules manager and tester, health check, audio file usage
 // @author       @78wesley
 // @license      MIT
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.12.0';
+  const VERSION = '3.12.1';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -3922,6 +3922,7 @@
     ])],
     rules: ['inbound rules', () => firstWorking(['/InboundRules?$select=Id,RuleName,Data,OfficeHoursDestination,OutOfOfficeHoursDestination,HolidaysDestination', '/InboundRules'])],
     dids: ['DID numbers', () => firstWorking(['/DidNumbers?$expand=RoutingRule($select=Id)', '/DidNumbers'])],
+    trunks: ['trunks', () => firstWorking(TRUNK_DIDS)],
     peers: ['extensions', () => loadPeers()],
   };
   // Forwarding of a digital receptionist key: only these types name an extension in ForwardDN
@@ -3999,8 +4000,9 @@
 
     if (s.dids) {
       const ruled = new Set((s.rules || []).map((r) => String(r.Data || '')));
+      const bridge = new Set((s.trunks || []).filter(isWebMeetingTrunk).map((t) => t.Id)); // dial-in numbers of web meetings
       add('dids', 'info', 'DID numbers without a route', 'Calls to these numbers have no destination. Use DID numbers to assign them.',
-        s.dids.filter((x) => !x.RoutingRule && !ruled.has(String(x.Number))).map((x) => ({ a: x.Number, b: '', c: '' })), ['dids']);
+        s.dids.filter((x) => !x.RoutingRule && !ruled.has(String(x.Number)) && !bridge.has(x.TrunkId)).map((x) => ({ a: x.Number, b: '', c: '' })), ['dids']);
     }
     return out;
   }
@@ -4574,9 +4576,15 @@
   // A trunk lists its numbers in Trunks.DidNumbers; adding numbers sends the trunk's whole list back with the new ones
   // (PATCH Trunks). Each number is routed by an inbound rule (InboundRules: Data = the number, a destination for
   // office hours, out of office hours and holidays); DidNumbers lists every number with its rule (RoutingRule).
+  // The web meeting bridge trunk is left out (see isWebMeetingTrunk).
   // Routing a number changes its rule (PATCH) or creates one (POST), shaped like the PBX's other DID rules.
   // After each change the tool reads 3CX again and reports what it has.
-  const TRUNK_DIDS = ['/Trunks?$select=Id,Number,DidNumbers,Gateway($select=Name)', '/Trunks?$select=Id,Number,DidNumbers,Gateway'];
+  const TRUNK_DIDS = ['Id,Number,DidNumbers,Tags,Gateway($select=Name,TemplateFilename)', 'Id,Number,DidNumbers,Gateway($select=Name,TemplateFilename)',
+    'Id,Number,DidNumbers,Gateway($select=Name)', 'Id,Number,DidNumbers,Gateway'].map((x) => '/Trunks?$select=' + x);
+  // The web meeting bridge is a trunk too (tag WM; the console leaves it out of outbound rules). Its numbers are dial-in
+  // numbers for web meetings, not DIDs to route, so the tools leave it out. Without tags: by its gateway name or template.
+  const isWebMeetingTrunk = (t) => (t.Tags || []).some((x) => (x?.Name ?? x) === 'WM') ||
+    /web\s*meeting/i.test(`${t.Gateway?.Name || ''} ${t.Gateway?.TemplateFilename || ''}`);
   const DID_MAX = 10000;
   // "3100001000-999" = 3100001000 to 3100001999 (the end replaces the last digits), "3100001000-3100001999" too
   function parseDids(text) {
@@ -4645,7 +4653,14 @@
       ]);
       peers = p;
       rules = r.map(stripOdata);
-      trunks = t.filter((x) => Array.isArray(x.DidNumbers)).map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Gateway?.Name || x.Number || '#' + x.Id, dids: x.DidNumbers }));
+      const bridges = t.filter(isWebMeetingTrunk), bridgeIds = new Set(bridges.map((x) => x.Id));
+      trunks = t.filter((x) => Array.isArray(x.DidNumbers) && !bridgeIds.has(x.Id))
+        .map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Gateway?.Name || x.Number || '#' + x.Id, dids: x.DidNumbers }));
+      const bridgeNumbers = new Set([...bridges.flatMap((x) => x.DidNumbers || []), ...dids.filter((d) => bridgeIds.has(d.TrunkId)).map((d) => d.Number)].map(String));
+      const note = bridgeNumbers.size ? `${plural(bridgeNumbers.size, 'number')} of the web meeting bridge (${bridges.map((x) => x.Gateway?.Name || x.Number).join(', ')}) ` +
+        `${bridgeNumbers.size === 1 ? 'is' : 'are'} not shown: those are dial-in numbers for web meetings.` : '';
+      $('note').textContent = note;
+      $('note').style.display = note ? 'block' : 'none';
       const byKey = new Map();
       const add = (trunkId, number, rule) => {
         const k = didKey(trunkId, number);
@@ -4654,7 +4669,7 @@
         byKey.set(k, row);
       };
       for (const tr of trunks) for (const n of tr.dids) add(tr.id, n);
-      for (const d of dids) add(d.TrunkId, d.Number, d.RoutingRule ? stripOdata(d.RoutingRule) : null);
+      for (const d of dids) if (!bridgeIds.has(d.TrunkId)) add(d.TrunkId, d.Number, d.RoutingRule ? stripOdata(d.RoutingRule) : null);
       // A rule that DidNumbers did not link: the rule for this number (on this trunk, if the rule names one)
       for (const row of byKey.values()) {
         const full = rules.find((x) => (row.rule?.Id != null && x.Id === row.rule.Id) ||
