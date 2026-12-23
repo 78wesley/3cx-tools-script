@@ -2,6 +2,36 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.0.0 – 2026-12-23
+
+Every tool now works the same way, and there are four new tools. The major version changed because every tool's buttons and confirmations changed.
+
+### Added
+- **Edit users**: names, e-mail, mobile, outbound caller ID and department of all users in one sheet.
+  - Click a cell to change it; Enter and Tab go to the next cell.
+  - Paste a block of cells from Excel into a cell, or paste a list with column titles (English or Dutch), matched by extension number.
+  - Set one value for all ticked users.
+  - A new department keeps the user's role.
+- **Where is it used**: every place that points to an extension, such as queue agents, ring group members, menu keys, forwarding rules, BLF keys and routes. It also shows the extensions nothing uses, and numbers that are used but don't exist. **Replace** points the places you pick to another extension. Type a number in the menu's search box to open it for that number.
+- **Snapshot & compare**: save the configuration to a file, and compare two snapshots, a snapshot with the PBX now, or two PBXs. It never saves passwords or PINs, and saves users only when you tick them. It only compares: nothing is put back.
+- **Renumber extensions**: 3CX can't change the number of a user, and advises to export, delete and import. This tool helps in three steps:
+  1. Plan the new numbers and save a plan file with every place that points to the old numbers.
+  2. Make the import file from 3CX's own export, with only the number column changed.
+  3. After the import, put back the queue memberships, forwarding, BLF keys, routes and each user's own settings.
+
+  It deletes nothing itself.
+- **Copy settings** in **Queue & ring group settings**: make one queue or ring group the template, and copy chosen parts of its settings to others.
+- **Undo last change** in every tool that changes something. It puts back what 3CX had before the last run, but leaves alone what was changed in 3CX since. The old values are kept in memory only, until you reload the page. Firmware upgrades, RPS requests and reprovisioning can't be undone.
+- **Health check**: each finding links to the tool where you fix it, already filtered. **Back** returns to the health check.
+- The menu has a line about each tool and a search box.
+
+### Changed
+- Before a bulk change, a preview lists every change with its current and new value. Long lists are no longer cut short, and you can export the preview as CSV. It replaces the browser's confirmation box.
+- After a run, a results panel lists what went well and what didn't, with 3CX's own reason for each failure. **Copy** puts the results on the clipboard, and clicking an item finds it in the list.
+- In every list you can click a column title to sort, show **Selected only** and **Export CSV**. A run can be stopped with **Stop**.
+- Each tool remembers its filters and sort order while the browser tab is open. **Clear filters** resets them.
+- Changes that could not be saved stay marked or selected, so the next **Save** tries them again.
+
 ## 3.12.1 – 2026-12-23
 
 ### Fixed

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.12.1
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, copy settings from a template user, BLF key editor and copier, phone settings, bulk firmware upgrade and RPS resend, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays per department, outbound rules manager and tester, health check, audio file usage
+// @version      4.0.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, audio file usage, snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.12.1';
+  const VERSION = '4.0.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -251,8 +251,17 @@
   // =====================================================================
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const pad = (n) => String(n).padStart(2, '0');
-  const cmp = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true });
+  const collator = new Intl.Collator(undefined, { numeric: true });
+  const cmp = (a, b) => collator.compare(String(a), String(b));
+  const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const refs = (root) => (name) => root.querySelector(`[data-r="${name}"]`);
+  // <option>s from [value, text] pairs, with an optional first one that has no value
+  const options = (pairs, first) => (first == null ? '' : `<option value="">${esc(first)}</option>`) +
+    pairs.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
+  const deptNames = (x) => x.depts.map((d) => d.name).join(', ');
+  const deptOptions = (list) => options([...new Map(list.flatMap((x) => x.depts).map((d) => [d.id, d.name]))].sort((a, b) => cmp(a[1], b[1])), 'All departments');
+  const onlineDot = (online) => (typeof online === 'boolean' ? `<span class="tx-dot ${online ? 'on' : ''}" title="${online ? 'Online' : 'Offline'}"></span>` : '');
 
   function download(filename, text, type = 'application/json') {
     const a = document.createElement('a');
@@ -261,6 +270,39 @@
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+
+  const csvCell = (v) => (/[",;\r\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ''));
+  // With a byte order mark, so Excel reads the accents right
+  const downloadCsv = (filename, rows) => download(filename, '\ufeff' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
+  const today = () => { const t = new Date(); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
+  const clock = (t) => `${pad(t.getHours())}:${pad(t.getMinutes())}`;
+  const saveJson = (filename, o) => download(filename, JSON.stringify(o, null, 2));
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* no permission, or an old browser */ }
+    const el = document.createElement('textarea');
+    el.value = text;
+    document.getElementById('tx-modal').append(el);
+    el.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* not supported */ }
+    el.remove();
+    return ok;
+  }
+
+  // The errors of api() read "PATCH /Users(5) -> 400: {...}". This makes a sentence of one, with 3CX's own reason
+  const STATUS_TEXT = { 400: '3CX refused it', 401: 'you are no longer logged in', 403: 'you have no permission for this', 404: 'not found in 3CX',
+    409: '3CX reports a conflict', 429: 'too many requests', 500: '3CX had an internal error' };
+  function errorText(e) {
+    const raw = String(e?.message ?? e), m = / -> (\d{3})(?:: ?([\s\S]*))?$/.exec(raw);
+    if (!m) return raw;
+    let why = '';
+    try {
+      const j = JSON.parse(m[2]), err = j.error ?? j;
+      why = typeof err === 'string' ? err : [err.message, ...(err.details || []).map((d) => [d.target, d.message].filter(Boolean).join(': '))].filter(Boolean).join(' · ');
+    } catch { why = String(m[2] || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300); }
+    return `${STATUS_TEXT[m[1]] || (Number(m[1]) >= 500 ? '3CX did not answer' : '3CX refused it')} (${m[1]})${why ? ': ' + why : ''}`;
   }
 
   // =====================================================================
@@ -284,6 +326,10 @@
     sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
     clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
     music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    table: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="9" x2="9" y2="21"/>',
+    shuffle: '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>',
+    target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+    layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
     refresh: '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -318,7 +364,7 @@
     }
     #tx-overlay{position:fixed;inset:0;background:var(--tx-backdrop);z-index:99999;display:none;align-items:center;justify-content:center;font:13px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--tx-fg)}
     #tx-overlay *{box-sizing:border-box}
-    #tx-modal{background:var(--tx-bg);color:var(--tx-fg);width:min(1480px,96vw);height:min(920px,92vh);border-radius:10px;box-shadow:var(--tx-shadow);display:flex;flex-direction:column;overflow:hidden}
+    #tx-modal{position:relative;background:var(--tx-bg);color:var(--tx-fg);width:min(1480px,96vw);height:min(920px,92vh);border-radius:10px;box-shadow:var(--tx-shadow);display:flex;flex-direction:column;overflow:hidden}
     #tx-modal header{display:flex;align-items:center;gap:10px;padding:12px 18px;background:var(--tx-accent);color:var(--tx-accent-fg);flex:none}
     #tx-modal header h2{margin:0;font-size:16px;font-weight:600;flex:1;color:inherit}
     #tx-modal header button{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);color:#fff;border-radius:5px;padding:4px 10px;cursor:pointer;font-size:12px}
@@ -327,10 +373,15 @@
     #tx-body{flex:1;display:flex;flex-direction:column;min-height:0}
 
     /* Home */
-    #tx-modal.home{width:min(820px,94vw);height:auto;max-height:92vh}
-    .tx-home{padding:6px 10px 12px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:0 18px;align-items:start}
+    #tx-modal.home{width:min(1000px,94vw);height:auto;max-height:92vh}
+    .tx-find{padding:14px 22px 4px;flex:none}
+    #tx-overlay .tx-find input{width:100%;height:38px;font-size:14px;padding:8px 12px}
+    .tx-home{padding:0 10px 14px;overflow:auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:0 18px;align-items:start}
+    .tx-home > .tx-empty{grid-column:1/-1}
     #tx-overlay .tx-home h4{margin:12px 12px 2px;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--tx-muted)}
-    #tx-overlay .tx-item{display:flex;width:100%;gap:14px;align-items:center;text-align:left;padding:12px;border:0;border-radius:6px;background:none;color:var(--tx-fg);cursor:pointer;font:14px system-ui,sans-serif;margin:0}
+    #tx-overlay .tx-item{display:flex;width:100%;gap:14px;align-items:center;text-align:left;padding:8px 12px;border:0;border-radius:6px;background:none;color:var(--tx-fg);cursor:pointer;font:14px/1.35 system-ui,sans-serif;margin:0}
+    .tx-item > span{min-width:0}
+    .tx-item small{display:block;font-size:12px;color:var(--tx-muted)}
     #tx-overlay .tx-item:hover,#tx-overlay .tx-item:focus-visible{background:var(--tx-hover);outline:none}
     .tx-item svg{color:var(--tx-accent);flex:none}
 
@@ -358,6 +409,35 @@
     .tx-scroll{flex:1;overflow:auto;min-height:0;background:var(--tx-bg)}
     .tx-foot{display:flex;gap:10px;align-items:center;padding:10px 18px;border-top:1px solid var(--tx-border);background:var(--tx-bg-alt);flex:none}
     .tx-status{color:var(--tx-muted);white-space:pre-wrap;max-height:90px;overflow:auto;overflow-wrap:anywhere}
+    .tx-foot button{flex:none}
+    #tx-overlay .tx-primary.tx-red{background:var(--tx-danger);border-color:var(--tx-danger)}
+    #tx-overlay .tx-primary.tx-red:hover{background:var(--tx-danger)}
+
+    /* Dialogs, and the preview of a change */
+    .tx-layer{position:absolute;inset:0;z-index:20;background:var(--tx-backdrop);display:flex;align-items:center;justify-content:center;padding:24px}
+    .tx-dialog{display:flex;flex-direction:column;width:min(520px,100%);max-height:100%;overflow:hidden;background:var(--tx-bg);border-radius:8px;box-shadow:var(--tx-shadow)}
+    .tx-dialog.wide{width:min(1120px,100%)}
+    #tx-overlay .tx-dialog h3{margin:0;padding:14px 18px;font-size:15px;border-bottom:1px solid var(--tx-border);flex:none}
+    .tx-dbody{overflow:auto;min-height:0;padding:6px 0}
+    .tx-dnote{padding:6px 18px;white-space:pre-line;overflow-wrap:anywhere}
+    .tx-preview{margin-top:6px;border-top:1px solid var(--tx-border)}
+    .tx-list.tx-preview .tx-r > div{white-space:normal;overflow-wrap:anywhere}
+    .tx-list.tx-preview .tx-r > div:first-child{padding-left:18px}
+    .tx-list .tx-r:not(.tx-h) > div.tx-was{color:var(--tx-faint)}
+    .tx-list .tx-r:not(.tx-h) > div.tx-new{color:var(--tx-new-fg);font-weight:600}
+
+    /* Results of a run */
+    .tx-results{flex:none;display:flex;flex-direction:column;max-height:38%;border-top:2px solid var(--tx-accent);background:var(--tx-bg)}
+    .tx-rh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 18px;flex:none}
+    #tx-overlay .tx-rh button{padding:4px 10px;border:1px solid var(--tx-input-border);background:var(--tx-btn-bg);color:var(--tx-fg);border-radius:5px;cursor:pointer;font:12px system-ui,sans-serif}
+    #tx-overlay .tx-rh button:hover{background:var(--tx-btn-hover)}
+    .tx-rb{overflow:auto;min-height:0;padding:0 8px 8px}
+    .tx-rl{display:grid;grid-template-columns:16px minmax(160px,1fr) minmax(200px,3fr);gap:10px;padding:4px 10px;border-radius:4px;overflow-wrap:anywhere}
+    .tx-rl b{font-weight:600}
+    .tx-rl.go{cursor:pointer}
+    .tx-rl.go:hover{background:var(--tx-hover)}
+    @keyframes tx-flash{0%,60%{box-shadow:inset 0 0 0 2px var(--tx-accent)}100%{box-shadow:inset 0 0 0 2px transparent}}
+    .tx-list .tx-r.tx-flash{animation:tx-flash 2.5s}
     .tx-note{padding:8px 18px;border-bottom:1px solid var(--tx-border);color:var(--tx-warn);flex:none}
 
     /* Panel (forms above the list) */
@@ -379,13 +459,16 @@
     .tx-list [data-sort]{cursor:pointer;user-select:none}
     .tx-list .tx-row{cursor:pointer;user-select:none}
     .tx-list .tx-row:hover{background:var(--tx-hover)}
+    .tx-list .tx-go .tx-b{padding:2px 10px!important;font-size:12px!important}
+    .tx-grp .tx-b{padding:2px 10px!important;font-size:12px!important;flex:none}
+    .tx-list .tx-row.sel{background:var(--tx-on)}
     .tx-list .tx-row.add{background:var(--tx-add)}
     .tx-list .tx-row.del{background:var(--tx-del)}
-    .tx-list .tx-row.sel{background:var(--tx-on)}
     .tx-faint{color:var(--tx-faint)}
     #tx-overlay input[type=checkbox]{margin:0;width:16px;height:16px;position:static;opacity:1;appearance:auto;-webkit-appearance:checkbox;accent-color:var(--tx-accent);vertical-align:middle}
     .tx-list .tx-row input[type=checkbox]{pointer-events:none}
     .tx-empty{padding:20px;color:var(--tx-faint)}
+    .tx-empty.tx-in{padding:6px 10px 6px 38px}
     .tx-badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;font-weight:600;background:var(--tx-member-bg);color:var(--tx-member-fg)}
     .tx-badge.new{background:var(--tx-new-bg);color:var(--tx-new-fg)}
     .tx-badge.rem{background:var(--tx-rem-bg);color:var(--tx-rem-fg)}
@@ -424,8 +507,15 @@
     .tx-no{color:var(--tx-danger)}
     .tx-list .tx-r.tx-hitrow{background:var(--tx-add)}
 
-    /* Phone settings (wider than the window: the list scrolls sideways) */
-    .tx-list.tx-hs .tx-r{min-width:1560px}
+    /* Renumber: the steps of the import */
+    .tx-steps{margin:0 0 8px 18px;padding:0}
+    .tx-steps li{margin:6px 0}
+    /* Edit users: cells to type in */
+    .tx-list .tx-r > div.tx-ed{padding:2px 4px}
+    .tx-cell{display:block;min-height:26px;padding:4px 6px;border-radius:3px;cursor:text;outline:none;overflow:hidden;text-overflow:ellipsis}
+    .tx-cell.tx-cur,.tx-cell:focus{box-shadow:inset 0 0 0 2px var(--tx-accent)}
+    #tx-overlay .tx-in{width:100%;height:28px!important;padding:2px 6px!important}
+    /* A cell with a change that is not saved yet */
     .tx-list .tx-r > div.tx-chg{background:var(--tx-add);color:var(--tx-new-fg);font-weight:600}
 
     /* Phone RPS */
@@ -470,9 +560,10 @@
     .tx-matrix .mc.del{background:var(--tx-del);color:var(--tx-rem-fg)}
     .tx-matrix .mc.tgtcol{box-shadow:inset 2px 0 0 var(--tx-accent),inset -2px 0 0 var(--tx-accent)}
 
-    /* Health check, template user, DIDs, queue settings, office hours, audio */
+    /* Lists wider than the window scroll sideways */
     .tx-list.tx-mw .tx-r{min-width:var(--minw)}
     .tx-dest{display:flex;gap:6px;align-items:center}
+    .tx-places{flex-direction:column;flex-wrap:nowrap;gap:3px;max-height:220px;overflow:auto;padding:6px 8px;border:1px solid var(--tx-border);border-radius:5px;background:var(--tx-bg)}
     .tx-hours{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px 12px}
     #tx-overlay .tx-hours input{width:100%}
     .tx-panel code{font:12px ui-monospace,Consolas,monospace;background:var(--tx-btn-hover);padding:0 4px;border-radius:3px}
@@ -487,6 +578,8 @@
   const THEME_LABEL = { auto: '◐ Auto', light: '☀ Light', dark: '☾ Dark' };
   const lsGet = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
+  const ssGet = (k) => { try { return JSON.parse(sessionStorage.getItem(k)) || {}; } catch { return {}; } };
+  const ssSet = (k, v) => { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch { /* ignore */ } };
 
   function pageIsDark() {
     for (const el of [document.querySelector('app-root'), document.body, document.documentElement]) {
@@ -497,6 +590,470 @@
       return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
     }
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  }
+
+  // =====================================================================
+  // Dialogs: questions, and the preview of a change
+  // =====================================================================
+  // They open inside the window, over the tool. The tool can't be used until the dialog is closed, so what the
+  // preview shows is what the run does.
+  const dialogs = []; // the open dialogs, the last one on top: Escape closes only that one
+
+  // buttons: [{ value, label, cls, focus }], or { gap } for space, or { run } to do something without closing. Resolves with
+  // the value of the button that was clicked, null for Escape. wire(el, close) adds behaviour to what is in html.
+  function openDialog({ title, html, buttons, cls = '', wire }) {
+    return new Promise((resolve) => {
+      const host = document.getElementById('tx-modal'), behind = [...host.children].filter((x) => !x.matches('.tx-layer')), focus = document.activeElement;
+      const el = document.createElement('div');
+      el.className = 'tx-layer';
+      el.innerHTML = `<div class="tx-dialog ${cls}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><h3>${esc(title)}</h3>
+        <div class="tx-dbody">${html}</div>
+        <div class="tx-foot">${buttons.map((b, i) => (b.gap ? '<span class="sp"></span>' : `<button data-b="${i}" class="${b.cls || ''}"${b.focus ? ' autofocus' : ''}>${esc(b.label)}</button>`)).join('')}</div></div>`;
+      const entry = { cancel: () => close(null) };
+      function close(value) {
+        const i = dialogs.indexOf(entry);
+        if (i < 0) return;
+        dialogs.splice(i, 1);
+        el.remove();
+        if (!dialogs.length) behind.forEach((x) => x.removeAttribute('inert'));
+        focus?.focus?.();
+        resolve(value);
+      }
+      el.addEventListener('click', (e) => {
+        const b = buttons[e.target.closest('[data-b]')?.dataset.b];
+        if (!b) return;
+        if (b.run) b.run(e.target.closest('[data-b]')); else close(b.value);
+      });
+      dialogs.push(entry);
+      behind.forEach((x) => x.setAttribute('inert', ''));
+      host.append(el);
+      wire?.(el, close);
+      (el.querySelector('[autofocus]') || el.querySelector('.tx-foot .tx-primary') || el.querySelector('.tx-foot button'))?.focus();
+    });
+  }
+  const paragraphs = (text) => `<div class="tx-dnote">${esc(text)}</div>`;
+  // A question with two answers: true or false
+  const ask = async (title, text, yes = 'Continue', no = 'Cancel') =>
+    (await openDialog({ title, html: paragraphs(text), buttons: [{ gap: true }, { label: no, value: false }, { label: yes, value: true, cls: 'tx-primary' }] })) === true;
+  const tell = (title, text = '') => openDialog({ title, html: text ? paragraphs(text) : '', buttons: [{ gap: true }, { label: 'OK', value: true, cls: 'tx-primary' }] });
+
+  // The preview of a bulk change, before anything is written: every change on its own line, not cut off, and to save
+  // as CSV. head: column titles ("Now" and "New" get their own colours); rows: the cells of each line; warn: things to
+  // know before going on. Resolves true when the user goes on.
+  const PREVIEW_MAX = 2000; // more lines than this only slow the browser down; the CSV has them all
+  async function preview({ title, note = '', warn = [], head, rows, action, danger = false, file = 'changes', widths }) {
+    const cls = head.map((h) => (h === 'Now' ? 'tx-was' : h === 'New' ? 'tx-new' : ''));
+    const line = (r) => `<div class="tx-r">${r.map((c, i) => `<div class="${cls[i]}" title="${esc(c)}">${esc(c)}</div>`).join('')}</div>`;
+    const html = (note ? paragraphs(note) : '') + warn.filter(Boolean).map((w) => `<div class="tx-dnote tx-warn">⚠ ${esc(w)}</div>`).join('') +
+      `<div class="tx-list tx-preview" style="--cols:${widths || `repeat(${head.length},minmax(110px,1fr))`}"><div class="tx-r tx-h">${head.map((h) => `<div>${esc(h)}</div>`).join('')}</div>
+        ${rows.slice(0, PREVIEW_MAX).map(line).join('')}${rows.length > PREVIEW_MAX ? `<div class="tx-empty">…and ${rows.length - PREVIEW_MAX} more. Export CSV has them all.</div>` : ''}</div>`;
+    return (await openDialog({
+      title, html, cls: 'wide',
+      buttons: [{ label: 'Export CSV', run: () => downloadCsv(`3cx-${file}-${today()}.csv`, [head, ...rows]) }, { gap: true },
+        { label: 'Cancel', value: false, focus: danger }, { label: action, value: true, cls: danger ? 'tx-primary tx-red' : 'tx-primary' }],
+    })) === true;
+  }
+
+  // =====================================================================
+  // Undo: the last run of each tool
+  // =====================================================================
+  // A run keeps, per item it changed, what 3CX had before and how to put that back. It is kept in memory only, until
+  // the page is reloaded or the tool makes its next change: the old values can hold personal data.
+  const lastRuns = new Map(); // tool id -> { title, at, items: [{ key, label, rows: [[what, now, back to]], fn }] }
+
+  const patchOf = (id, fields) => ({ method: 'PATCH', body: JSON.stringify({ ...(id == null ? {} : { Id: id }), ...fields }) });
+
+  // Something of which fields are written: read() returns them as 3CX has them now, write(fields) writes some of them, always
+  // right after a read. This one is an entity; query holds the $select and $expand of the fields.
+  const entityFields = (path, id, query) => ({ read: async () => stripOdata(await api(path + query)), write: (fields) => api(path, patchOf(id, fields)) });
+
+  // Write fields: read what 3CX has, write, read again and compare. The old values go into undo, a record from kit.batch.
+  // rows: the lines of the undo preview; name(field): what to call it; same(a, b, field): compares values; was: the old
+  // values, if the caller just read them. Returns the result for the item.
+  async function writeFields({ undo, key, label, rows, target, sent, was, name = (k) => k, same = covers }) {
+    const missing = (got) => Object.keys(sent).filter((k) => !same(sent[k], got[k], k));
+    const before = was || await target.read();
+    if (!missing(before).length) return { text: '3CX already had this' };
+    await target.write(sent);
+    undo.add({ key, label, rows, fn: putBack(target, before, sent, name, same) });
+    const lost = missing(await target.read());
+    return lost.length ? { state: 'warn', text: `3CX did not take over: ${lost.map(name).join(', ')}` } : {};
+  }
+
+  // Undo of that: only the fields that still have what the run wrote. What was changed in 3CX after the run stays.
+  const putBack = (target, before, sent, name = (k) => k, same = covers) => async () => {
+    const now = await target.read(), all = Object.keys(sent), ours = all.filter((k) => same(sent[k], now[k], k));
+    if (!ours.length) throw new Error('changed in 3CX after this run, so it is left as it is');
+    const back = Object.fromEntries(ours.map((k) => [k, before[k] ?? null]));
+    await target.write(back);
+    const after = await target.read(), lost = ours.filter((k) => !same(back[k], after[k], k));
+    if (lost.length) throw new Error(`3CX did not put back: ${lost.map(name).join(', ')}`);
+    return ours.length < all.length ? `left as it is, because it was changed in 3CX after this run: ${all.filter((k) => !ours.includes(k)).map(name).join(', ')}` : '';
+  };
+
+  // =====================================================================
+  // What every tool has: layout, status bar, panel, filters, list, runs, results
+  // =====================================================================
+  // toolKit(root, ctx, options) draws the frame of a tool in root:
+  //   top, tools, foot  HTML of the filters, of the buttons above the list and of those at the bottom
+  //   ticks     the rows can be ticked: adds Check visible and Uncheck all
+  //   filters   names (data-r) of the search box and the selects in top that filter the list. The kit remembers them while the
+  //             browser tab is open, sets them for a link from another tool, and shows Clear filters
+  //   render    draws the list, called when a filter changes
+  //   buttons   sets the text of the tool's buttons, and disables those that can't be used now. The kit calls it after every
+  //             change; during a run it disables them all but Stop
+  //   load      reads the tool's data and draws it; resolves '' or what went wrong
+  //   dirty     true when there are changes that are not saved
+  const RESULT_MARK = { ok: ['✓', 'tx-ok', 'done'], fail: ['✕', 'tx-no', 'failed'], warn: ['⚠', 'tx-warn', 'to check'], skip: ['–', 'tx-muted', 'not done'] };
+  const RESULT_ORDER = ['fail', 'warn', 'skip', 'ok'];
+  const SHOW_FILTER = (...more) => `<label>Show<select data-r="filter"><option value="all">All</option>${options([...more, ['sel', 'Selected only']])}</select></label>`;
+  const DEPT_FILTER = '<label>Department<select data-r="dept"><option value="">All departments</option></select></label>';
+  const SEARCH_FILTER = (hint) => `<label>Search<input data-r="search" placeholder="${esc(hint)}" style="width:230px"></label>`;
+
+  function toolKit(root, ctx, { top = '', tools = '', foot = '', ticks = false, filters = [], render = () => {}, buttons = () => {}, load = async () => '', dirty = () => false }) {
+    root.innerHTML = `
+      <div class="tx-top">${top}</div>
+      <div class="tx-tools">
+        ${ticks ? '<button data-r="selall">Check visible</button><button data-r="selnone">Uncheck all</button>' : ''}${ticks && tools ? '<span class="tx-sep"></span>' : ''}${tools}
+        <span class="sp"></span>${ticks ? '<span class="tx-muted">Shift-click selects a range</span>' : ''}
+        <button data-r="clear">Clear filters</button><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-results" data-r="results" role="region" aria-label="Results" style="display:none"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status" role="status"></span><span class="sp"></span>
+        <button data-r="stop" style="display:none">Stop</button>
+        <button data-r="undo" style="display:none">Undo last change</button>
+        <button data-r="csv">Export CSV</button>
+        <button data-r="reload">Reload</button>
+        ${foot}
+      </div>`;
+    const $ = refs(root);
+    const storeKey = 'tx-f-' + ctx.id;
+    const kit = { $, busy: false, stopping: false, closed: false, L: null, dirty };
+    const status = kit.status = (m) => { $('status').textContent = m; };
+
+    const allButtons = () => [...root.querySelectorAll('.tx-top button, .tx-tools button, .tx-foot button')];
+    const syncRun = () => {
+      const run = lastRuns.get(ctx.id);
+      $('undo').style.display = run && !kit.busy ? '' : 'none';
+      if (run) $('undo').title = `${run.title}, ${clock(run.at)}`;
+      $('stop').style.display = kit.busy ? '' : 'none';
+    };
+    const off = new Set(); // filters this 3CX version has no data for
+    kit.sync = () => {
+      const all = allButtons();
+      all.forEach((b) => { b.disabled = false; });
+      // During a run the choices above the list can't change what it works on
+      root.querySelectorAll('.tx-top select, .tx-top input').forEach((el) => { el.disabled = kit.busy || off.has(el.dataset.r); });
+      syncRun();
+      if (kit.L) $('counts').textContent = kit.L.counts();
+      buttons();
+      if (kit.busy) all.forEach((b) => { b.disabled = b !== $('stop') || kit.stopping; });
+    };
+    // Unsaved changes: true when there are none, or when they may go
+    kit.discardOk = async () => !kit.dirty() || ask('Discard the changes?', 'The changes you have not saved yet are lost.', 'Discard');
+
+    // --- Panel: a form above the list ---
+    kit.panel = (html) => {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      p.scrollTop = 0;
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    };
+    kit.hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+    kit.note = (text) => { $('note').textContent = text; $('note').style.display = text ? 'block' : 'none'; };
+
+    // --- Filters ---
+    const def = Object.fromEntries(filters.map((n) => [n, $(n).value]));
+    const value = (n) => $(n).dataset.want ?? $(n).value;
+    const put = (n, v) => {
+      const el = $(n);
+      delete el.dataset.want;
+      el.value = v;
+      // An option that is not there yet (departments and models come with the data): fill() picks it later
+      if (el.tagName === 'SELECT' && el.value !== v) { el.value = def[n]; if (el.selectedIndex < 0) el.selectedIndex = 0; el.dataset.want = v; }
+    };
+    const store = kit.store = (o) => ssSet(storeKey, { ...ssGet(storeKey), ...o });
+    kit.stored = (k) => ssGet(storeKey)[k];
+    // "Selected only" and "Changes only" are not remembered: nothing is selected or changed when the tool opens
+    const saveFilters = () => store({ filters: Object.fromEntries(filters.filter((n) => value(n) !== def[n] && !['sel', 'changed'].includes(value(n))).map((n) => [n, value(n)])) });
+    const syncClear = () => { $('clear').style.display = filters.some((n) => value(n) !== def[n]) ? '' : 'none'; };
+    kit.fill = (n, html) => {
+      const el = $(n), v = value(n);
+      el.innerHTML = html;
+      el.value = v;
+      if (el.selectedIndex < 0) el.selectedIndex = 0;
+      delete el.dataset.want;
+      syncClear();
+    };
+    // A filter this 3CX version has no data for
+    kit.able = (n, ok) => { if (ok) off.delete(n); else off.add(n); $(n).disabled = !ok || kit.busy; $(n).title = ok ? '' : 'Not available on this 3CX version'; };
+    // Show exactly these filters, the others at their default
+    kit.setFilters = (values, keep = true) => {
+      for (const n of filters) put(n, values?.[n] ?? def[n]);
+      if (keep) saveFilters();
+      syncClear();
+    };
+    kit.clearFilters = () => { kit.setFilters({}); render(); };
+    for (const n of filters) {
+      $(n).addEventListener($(n).tagName === 'SELECT' ? 'change' : 'input', () => { delete $(n).dataset.want; saveFilters(); syncClear(); render(); });
+    }
+    // Opened by a link: its filters, without forgetting the user's own
+    kit.setFilters(ctx.params?.filters || kit.stored('filters'), false);
+
+    // The search box: every word must be in the text; "1xx" is a number that starts with 1
+    kit.matcher = (q) => {
+      const text = String(q).trim().toLowerCase(), prefix = /^\d+x+$/.test(text) ? text.replace(/x/g, '') : null, words = text.split(/\s+/).filter(Boolean);
+      return (number, hay) => (prefix !== null ? String(number).startsWith(prefix) : !words.length || words.every((w) => hay().toLowerCase().includes(w)));
+    };
+
+    // --- List: columns to sort by, rows to tick (shift-click for a range), CSV of what is shown ---
+    // cols: [{ id, label, long, w, val, text, html, title, cls, wrap, sort, csv }]. val(row) is what the column sorts by,
+    // text(row) what it says (default: val), html(row) the cell when it is more than that text; sort and csv: false to leave
+    // it out of those. selected() returns the Set of ticked keys (strings); without it the rows can't be ticked. can(row):
+    // may be ticked; why(row): the title when it may not.
+    // onTick(keys) runs after ticking; onClick(event, row) may handle a click itself (return true); extra() adds to the
+    // counts, or counts() makes them; csvCols: columns that only the CSV has; rowAttr(row): more HTML attributes.
+    kit.list = ({ cols, key, selected, can = () => true, why = () => '', rowClass = () => '', rowAttr = () => '', onTick = () => {}, onClick = () => false,
+      empty = 'Nothing matches the filters.', extra = () => '', counts, minWidth = 0, csv = ctx.id, csvCols = [] }) => {
+      const el = $('list');
+      let [, by, dir] = /^(.+):(-?1)$/.exec(kit.stored('sort') || '') || [null, null, 1];
+      dir = Number(dir);
+      let anchor = null, byKey = null; // the key of the last clicked row; row elements by key
+      let total = 0, groups = null, all = []; // rows without filters; the groups, when there are any; all rows the filters leave
+      const folded = new Set(); // keys of the groups that are closed
+      const text = (c, r) => { const v = c.text ? c.text(r) : c.val(r); return v == null || v === Infinity || v === -Infinity ? '' : String(v); };
+      const order = (d, x, y) => {
+        const e = (x == null || x === '') - (y == null || y === ''); // empty values last, whichever way it is sorted
+        return e || (x === y ? 0 : d * (typeof x === 'number' && typeof y === 'number' ? x - y : cmp(x ?? '', y ?? '')));
+      };
+      const rowHtml = (r) => {
+        const k = String(key(r)), ok = !!selected && can(r), on = ok && selected().has(k), off = selected && !ok ? why(r) : '';
+        const tick = selected ? `<div>${ok ? `<input type="checkbox" tabindex="-1" ${on ? 'checked' : ''}>` : ''}</div>` : '';
+        return `<div class="tx-r ${!selected ? '' : ok ? 'tx-row' : 'tx-off'} ${on ? 'sel' : ''} ${rowClass(r)}" data-k="${esc(k)}"${off ? ` title="${esc(off)}"` : ''} ${rowAttr(r)}>${tick}` +
+          L.cols.map((c) => {
+            const t = text(c, r);
+            return `<div class="${c.wrap ? 'tx-wrap ' : ''}${c.cls ? c.cls(r) : ''}"${off ? '' : ` title="${esc(c.title ? c.title(r) : t)}"`}>${c.html ? c.html(r) : esc(t)}</div>`;
+          }).join('') + '</div>';
+      };
+      const rowEl = (k) => {
+        if (!byKey) byKey = new Map([...el.children].filter((x) => x.dataset.k != null).map((x) => [x.dataset.k, x]));
+        return byKey.get(k);
+      };
+      const groupHtml = (g) => {
+        const open = !folded.has(g.key), ticks = selected ? g.rows.filter(can) : [], on = ticks.filter((r) => selected().has(String(key(r)))).length;
+        const box = ticks.length ? `<input type="checkbox" data-gsel title="Tick all shown rows below" ${on === ticks.length ? 'checked' : ''}${on && on < ticks.length ? ' data-some' : ''}>` : '';
+        return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div></div>` +
+          (open ? g.rows.map(rowHtml).join('') || `<div class="tx-empty tx-in">${esc(g.empty || 'Nothing here.')}</div>` : '');
+      };
+      const L = kit.L = {
+        cols, minWidth, shown: [], // shown: the rows on screen, in order
+        // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty }], to
+        // show the rows under a header that folds
+        draw(rows, count = rows.length, inGroups = null) {
+          const first = L.cols[0], col = L.cols.find((c) => c.id === by && c.sort !== false) || first, d = col.id === by ? dir : 1;
+          const at = new Map(rows.map((r) => [r, [col.val(r), first.val(r)]]));
+          const sorted = (list) => [...list].sort((a, b) => { const x = at.get(a), y = at.get(b); return order(d, x[0], y[0]) || order(1, x[1], y[1]); });
+          groups = inGroups?.map((g) => ({ ...g, rows: sorted(g.rows) })) || null;
+          all = groups ? groups.flatMap((g) => g.rows) : sorted(rows);
+          L.shown = groups ? groups.filter((g) => !folded.has(g.key)).flatMap((g) => g.rows) : all;
+          total = count;
+          byKey = null;
+          el.classList.toggle('tx-mw', !!L.minWidth);
+          el.style.setProperty('--minw', `${L.minWidth}px`);
+          el.style.setProperty('--cols', (selected ? '38px ' : '') + L.cols.map((c) => c.w).join(' '));
+          el.innerHTML = `<div class="tx-r tx-h">${selected ? '<div></div>' : ''}${L.cols.map((c) => (c.sort === false ? `<div title="${esc(c.long || '')}">${esc(c.label)}</div>`
+            : `<div data-sort="${esc(c.id)}" title="${esc(`${c.long ? c.long + '. ' : ''}Click to sort`)}">${esc(c.label)}${c === col ? (d > 0 ? ' ▲' : ' ▼') : ''}</div>`)).join('')}</div>` +
+            ((groups ? groups.map(groupHtml) : all.map(rowHtml)).join('') || `<div class="tx-empty">${esc(typeof empty === 'function' ? empty() : empty)}</div>`);
+          el.querySelectorAll('[data-some]').forEach((x) => { x.indeterminate = true; });
+          kit.sync();
+        },
+        fold(on) { folded.clear(); if (on) groups?.forEach((g) => folded.add(g.key)); render(); },
+        unfold(k) { if (folded.delete(k)) render(); },
+        // Draw some rows again, without the whole list
+        refresh(keys) {
+          const rows = new Map(L.shown.map((r) => [String(key(r)), r]));
+          for (const k of keys) {
+            const old = rowEl(k);
+            if (!old || !rows.has(k)) continue;
+            old.insertAdjacentHTML('afterend', rowHtml(rows.get(k)));
+            byKey.set(k, old.nextElementSibling);
+            old.remove();
+          }
+        },
+        counts: counts || (() => `${L.shown.length}${total !== L.shown.length ? ` of ${total}` : ''} visible${selected ? ` · ${selected().size} selected` : ''}${extra()}`),
+        csv: () => {
+          const out = [...csvCols, ...L.cols.filter((c) => c.csv !== false)];
+          downloadCsv(`3cx-${csv}-${today()}.csv`, [out.map((c) => c.long || c.label), ...all.map((r) => out.map((c) => text(c, r)))]);
+        },
+        // Show the row with this key; false when it is not in the list now
+        go(k) {
+          const g = groups?.find((x) => folded.has(x.key) && x.rows.some((r) => String(key(r)) === String(k)));
+          if (g) { folded.delete(g.key); render(); }
+          const row = rowEl(String(k));
+          if (!row) return false;
+          row.scrollIntoView?.({ block: 'center' });
+          row.classList.add('tx-flash');
+          setTimeout(() => row.classList.remove('tx-flash'), 2500);
+          return true;
+        },
+      };
+      const tick = (rows, on) => {
+        const keys = rows.filter(can).map((r) => String(key(r)));
+        keys.forEach((k) => (on ? selected().add(k) : selected().delete(k)));
+        onTick(keys);
+        if (groups || (filters.includes('filter') && value('filter') !== def.filter)) return render(); // such as Selected only
+        L.refresh(keys);
+        kit.sync();
+      };
+      el.addEventListener('click', (e) => {
+        const th = e.target.closest('[data-sort]');
+        if (th) {
+          const at = L.cols.some((c) => c.id === by) ? by : L.cols[0].id;
+          dir = at === th.dataset.sort ? -dir : 1;
+          by = th.dataset.sort;
+          store({ sort: `${by}:${dir}` });
+          return render();
+        }
+        const head = e.target.closest('.tx-grp');
+        if (head) {
+          const g = groups.find((x) => String(x.key) === head.dataset.g);
+          if (e.target.closest('[data-gsel]')) { if (!kit.busy) tick(g.rows, !g.rows.filter(can).every((r) => selected().has(String(key(r))))); return; }
+          if (e.target.closest('a, button')) return;
+          if (!folded.delete(g.key)) folded.add(g.key);
+          return render();
+        }
+        const at = e.target.closest('.tx-r[data-k]'), i = at ? L.shown.findIndex((r) => String(key(r)) === at.dataset.k) : -1;
+        if (i < 0 || kit.busy || onClick(e, L.shown[i]) || !selected || !can(L.shown[i])) return;
+        const k = at.dataset.k, from = e.shiftKey && anchor !== null ? L.shown.findIndex((r) => String(key(r)) === anchor) : -1;
+        anchor = k;
+        tick(from < 0 ? [L.shown[i]] : L.shown.slice(Math.min(i, from), Math.max(i, from) + 1), !selected().has(k));
+      });
+      if (ticks) {
+        $('selall').onclick = () => tick(L.shown, true);
+        $('selnone').onclick = () => { selected().clear(); onTick([]); render(); };
+      }
+      $('csv').onclick = L.csv;
+      return L;
+    };
+    // Go to an item from a link or a result: without the filters if they hide it
+    kit.go = (k) => { if (!kit.L?.go(k)) { kit.clearFilters(); kit.L?.go(k); } };
+
+    // --- Runs: one write per item, with progress, a reason per item that fails, and Stop ---
+    kit.begin = () => { kit.busy = true; kit.stopping = false; kit.hidePanel(); kit.hideResults(); kit.sync(); };
+    kit.end = () => { kit.busy = false; kit.stopping = false; kit.sync(); };
+    // fn(item, i) writes one item; it may return { state, text } for the results. Resolves [{ item, key, label, state, text }]
+    kit.run = async (items, { verb, label, key, fn }) => {
+      const out = [];
+      for (let i = 0; i < items.length; i++) {
+        const k = key?.(items[i]), r = { item: items[i], key: k == null ? null : String(k), label: label(items[i]), state: 'ok', text: '' };
+        if (kit.stopping) Object.assign(r, { state: 'skip', text: 'stopped before this one' });
+        else {
+          status(`${verb} ${i + 1}/${items.length}: ${r.label}`);
+          try { Object.assign(r, await fn(items[i], i)); } catch (e) { Object.assign(r, { state: 'fail', text: errorText(e) }); }
+        }
+        out.push(r);
+      }
+      return out;
+    };
+    // A whole run: write each item with fn(item, undo, i), read the tool's data again and show what happened. title: what
+    // Undo calls it, undoNote: what to know before undoing; after(results) runs before the data is read again; rest: said
+    // when not everything went through; more(results): said at the end.
+    kit.record = (title, note = '') => ({ title, note, at: new Date(), items: [], add(x) { this.items.push(x); } });
+    kit.keep = (record) => { if (record.items.length) lastRuns.set(ctx.id, record); };
+    kit.batch = async ({ title, undoNote = '', items, noun = 'item', verb = 'Saving', done = 'saved', rest = '', label, key, fn, after = () => {}, more = () => '' }) => {
+      const undo = kit.record(title, undoNote);
+      kit.begin();
+      const results = await kit.run(items, { verb, label, key, fn: (x, i) => fn(x, undo, i) });
+      const stopped = kit.stopping;
+      kit.keep(undo);
+      if (kit.closed) return results;
+      after(results);
+      status('Checking...');
+      const problem = await load();
+      if (kit.closed) return results;
+      kit.end();
+      const ok = results.filter((r) => r.state === 'ok').length;
+      status(`${stopped ? 'Stopped. ' : ''}${ok} of ${plural(items.length, noun)} ${done}.${ok < items.length && rest ? ' ' + rest : ''}${more(results) ? ' ' + more(results) : ''}` +
+        (problem ? `\nThe list could not be read again (${problem}). Click Reload.` : ''));
+      kit.showResults(results);
+      return results;
+    };
+
+    // --- Results: what happened to each item, to copy or to click ---
+    kit.hideResults = () => { $('results').style.display = 'none'; $('results').innerHTML = ''; };
+    kit.showResults = (items, title = 'Results') => {
+      const el = $('results'), count = (s) => items.filter((r) => r.state === s).length;
+      const sorted = [...items].sort((a, b) => RESULT_ORDER.indexOf(a.state) - RESULT_ORDER.indexOf(b.state));
+      const trouble = sorted.filter((r) => r.state !== 'ok');
+      let all = false;
+      const line = (r) => `<div class="tx-rl ${r.key != null ? 'go' : ''}"${r.key != null ? ` data-go="${esc(r.key)}" title="Show it in the list"` : ''}>` +
+        `<span class="${RESULT_MARK[r.state][1]}">${RESULT_MARK[r.state][0]}</span><b>${esc(r.label)}</b><span>${esc(r.text)}</span></div>`;
+      const draw = () => {
+        const list = all ? sorted : trouble;
+        el.innerHTML = `<div class="tx-rh"><b>${esc(title)}</b>` +
+          RESULT_ORDER.filter(count).map((s) => `<span class="tx-badge ${{ ok: 'new', fail: 'rem' }[s] || 'off'}">${count(s)} ${RESULT_MARK[s][2]}</span>`).join('') +
+          (trouble.length < items.length ? `<button data-x="all">${all ? (trouble.length ? 'Show less' : 'Hide the list') : (trouble.length ? 'Show all' : 'Show the list')}</button>` : '') +
+          '<span class="sp"></span><button data-x="copy">Copy</button><button data-x="csv">Export CSV</button><button data-x="close" title="Close the results" aria-label="Close the results">×</button></div>' +
+          (list.length ? `<div class="tx-rb">${list.map(line).join('')}</div>` : '');
+      };
+      el.onclick = async (e) => {
+        const x = e.target.closest('[data-x]')?.dataset.x, go = e.target.closest('[data-go]');
+        if (x === 'close') kit.hideResults();
+        else if (x === 'all') { all = !all; draw(); }
+        else if (x === 'csv') downloadCsv(`3cx-results-${today()}.csv`, [['Result', 'Item', 'Details'], ...sorted.map((r) => [RESULT_MARK[r.state][2], r.label, r.text])]);
+        else if (x === 'copy') {
+          const ok = await copyText([`${title} (${location.host}, ${today()} ${clock(new Date())})`, $('status').textContent,
+            ...sorted.map((r) => `${RESULT_MARK[r.state][0]} ${r.label}${r.text ? ': ' + r.text : ''}`)].join('\n'));
+          const b = el.querySelector('[data-x="copy"]');
+          if (b) b.textContent = ok ? 'Copied' : 'Copying failed';
+        } else if (go) kit.go(go.dataset.go);
+      };
+      draw();
+      el.style.display = '';
+    };
+
+    // --- The buttons every tool has ---
+    $('clear').onclick = kit.clearFilters;
+    $('stop').onclick = () => { kit.stopping = true; kit.sync(); status('Stopping after this one...'); };
+    $('reload').onclick = async () => { if (await kit.discardOk()) { kit.hideResults(); kit.hidePanel(); load(true); } };
+    $('undo').onclick = async () => {
+      const run = lastRuns.get(ctx.id);
+      if (!run || kit.busy || !(await kit.discardOk())) return;
+      if (!(await preview({
+        title: `Undo: ${run.title} (${clock(run.at)})`, note: `Puts back what 3CX had before. What was changed in 3CX after that run stays as it is.${run.note ? ' ' + run.note : ''}`,
+        head: ['Item', 'What', 'Now', 'New'], rows: run.items.flatMap((x) => x.rows.map((r) => [x.label, ...r])), action: `Undo ${plural(run.items.length, 'change')}`, file: 'undo',
+      }))) return;
+      lastRuns.delete(ctx.id);
+      kit.begin();
+      const results = await kit.run([...run.items].reverse(), {
+        verb: 'Undoing', label: (x) => x.label, key: (x) => x.key, fn: async (x) => { const text = await x.fn(); return text ? { state: 'warn', text } : {}; },
+      });
+      // What was not undone because of Stop can be undone later
+      const left = results.filter((r) => r.state === 'skip').map((r) => r.item).reverse();
+      if (left.length) lastRuns.set(ctx.id, { ...run, items: left });
+      if (kit.closed) return;
+      const problem = await load(true);
+      if (kit.closed) return;
+      kit.end();
+      status(`${results.filter((r) => r.state === 'ok').length} of ${plural(results.length, 'change')} undone.${problem ? `\nThe list could not be read again (${problem}). Click Reload.` : ''}`);
+      kit.showResults(results, 'Undo');
+    };
+    syncClear();
+    syncRun();
+    allButtons().forEach((b) => { b.disabled = b !== $('reload'); }); // until the data is in
+
+    // What a tool returns to the window. Leaving during a run stops it after the current item
+    kit.handle = ({ destroy = () => {}, ...more } = {}) => ({
+      isDirty: () => (kit.busy ? 'A change is still running. It stops after the current item if you leave.' : kit.dirty() ? 'The changes you have not saved yet are lost.' : ''),
+      destroy: () => { kit.closed = true; kit.stopping = true; destroy(); },
+      ...more,
+    });
+    return kit;
   }
 
   // =====================================================================
@@ -552,6 +1109,9 @@
     const depts = await getDepartments().catch(() => []);
     const data = await firstWorking(queries);
     const users = data.map((u) => ({
+      raw: stripOdata(u),
+      // Departments the user has a role in (not those an admin only looks into)
+      ownDepts: (u.Groups || []).filter((g) => g.Rights?.RoleName !== 'observers' && !isHiddenDept(g.Name)).length,
       id: u.Id,
       Number: String(u.Number),
       name: `${u.FirstName || ''} ${u.LastName || ''}`.trim(),
@@ -583,273 +1143,194 @@
   const groupQueries = (entity, field, select) => [`${field}($select=${select})`, field]
     .map((x) => `/${entity}?$select=Id,Name,Number&$expand=${x}&$orderby=Number`);
 
-  function mountMembers(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Type
+  function mountMembers(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'phone', 'reg', 'filter'],
+      top: `<label>Type
           <select data-r="type"><option value="queue">Queue</option><option value="ringgroup">Ring group</option></select>
         </label>
-        <label><span data-r="grouplabel">Queue</span>
-          <select data-r="group" class="tx-wide"><option>Loading...</option></select>
-        </label>
-        <label>Search (number, name, e-mail)
-          <input data-r="search" placeholder="e.g. 1xx, john, support" style="min-width:220px">
-        </label>
-        <label>Department
-          <select data-r="dept"><option value="">All departments</option></select>
-        </label>
+        <label><span data-r="grouplabel">Queue</span><select data-r="group" class="tx-wide"><option value="">Loading...</option></select></label>
+        ${SEARCH_FILTER('1xx, john, support')}${DEPT_FILTER}
         <label>Phone
           <select data-r="phone"><option value="">Any</option><option value="yes">Has phone</option><option value="no">No phone</option></select>
         </label>
         <label>Registered
           <select data-r="reg"><option value="">Any</option><option value="yes">Registered</option><option value="no">Not registered</option></select>
         </label>
-        <label>Show
-          <select data-r="filter">
-            <option value="all">All users</option>
-            <option value="members">Selected only</option>
-            <option value="nonmembers">Not selected only</option>
-            <option value="changed">Changes only</option>
-          </select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck visible</button>
-        <button data-r="revert">Undo changes</button>
-        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
-        <span class="sp"></span>
-        <span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span>
-        <span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        ${SHOW_FILTER(['nonmembers', 'Not selected only'], ['changed', 'Changes only'])}`,
+      tools: '<button data-r="revert" title="Back to the members 3CX has now">Discard changes</button>',
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load, dirty: () => changes() > 0,
+      buttons: () => { $('save').disabled = $('revert').disabled = !changes(); },
+    });
+    const { $, status } = kit;
     const T = () => MEMBER_TYPES[$('type').value];
 
-    let users = [];
-    let groups = [];
-    let feats = {};
-    let original = new Set();
-    let selected = new Set();
-    let shownGroup = '';
-    let shownType = 'queue';
-    let sortKey = 'Number';
-    let shown = [];
-    let lastIdx = null;
+    let users = [], groups = [], feats = {};
+    let original = new Set(), selected = new Set(); // numbers: the members 3CX has, and those that are ticked
+    let shownGroup = '', shownType = 'queue';
 
     const curGroup = () => groups.find((g) => String(g.Id) === $('group').value);
-    const diff = () => ({
-      add: [...selected].filter((n) => !original.has(n)),
-      del: [...original].filter((n) => !selected.has(n)),
+    const diff = () => ({ add: [...selected].filter((n) => !original.has(n)), del: [...original].filter((n) => !selected.has(n)) });
+    const changes = () => { const { add, del } = diff(); return add.length + del.length; };
+    const mark = (u) => { const s = selected.has(u.Number), o = original.has(u.Number); return s && !o ? 'add' : !s && o ? 'remove' : o ? 'member' : ''; };
+
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.Number, empty: 'No users match the filters.', csv: 'members',
+      rowClass: (u) => ({ add: 'add', remove: 'del' }[mark(u)] || ''),
+      extra: () => { const { add, del } = diff(); return ` · +${add.length} / −${del.length}`; },
+      cols: [
+        { id: 'Number', label: 'Number', w: '100px', val: (u) => u.Number,
+          html: (u) => `${feats.reg ? `<span class="tx-dot ${u.reg ? 'on' : ''}" title="${u.reg ? 'Registered' : 'Not registered'}"></span>` : ''}<b>${esc(u.Number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (u) => u.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(130px,1fr)', val: deptNames },
+        { id: 'Phone', label: 'Phone', w: 'minmax(110px,.9fr)', val: (u) => u.phones.join(', '), cls: () => 'tx-faint' },
+        { id: 'Email', label: 'E-mail', w: 'minmax(160px,1.2fr)', val: (u) => u.email, cls: () => 'tx-faint' },
+        { id: 'Status', label: 'Status', w: '110px', val: mark,
+          html: (u) => ({ add: '<span class="tx-badge new">+ add</span>', remove: '<span class="tx-badge rem">− remove</span>', member: '<span class="tx-badge">member</span>' }[mark(u)] || '') },
+      ],
     });
 
     async function loadUsers() {
       status('Loading users...');
       const res = await loadUserList(USERS_MEMBERS);
       ({ users, feats } = res);
-      const deptOpts = res.depts;
-      $('dept').innerHTML = '<option value="">All departments</option>' +
-        deptOpts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
-      for (const [k, el] of [['depts', 'dept'], ['phones', 'phone'], ['reg', 'reg']]) {
-        $(el).disabled = !feats[k];
-        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
-      }
+      kit.fill('dept', options(res.depts.map((d) => [d.id, d.name]), 'All departments'));
+      kit.able('dept', feats.depts);
+      kit.able('phone', feats.phones);
+      kit.able('reg', feats.reg);
     }
 
-    async function loadGroups(keepId) {
+    // pick(group): the one to show; keep: the changes to mark again, where 3CX does not have them yet
+    async function loadGroups(pick = () => false, keep = null) {
       const t = T();
       $('grouplabel').textContent = t.label;
       status(`Loading ${t.plural}...`);
       const list = await firstWorking(groupQueries(t.entity, t.field, t.fields));
       if (T() !== t) return; // type was switched again while loading
       groups = list;
-      $('group').innerHTML = groups
-        .map((g) => `<option value="${g.Id}">${esc(g.Number)} – ${esc(g.Name)} (${(g[t.field] || []).length})</option>`)
-        .join('') || `<option value="">No ${t.plural} found</option>`;
-      if (keepId && groups.some((g) => String(g.Id) === String(keepId))) $('group').value = String(keepId);
+      $('group').innerHTML = options(groups.map((g) => [g.Id, `${g.Number} – ${g.Name} (${(g[t.field] || []).length})`])) || `<option value="">No ${t.plural} found</option>`;
+      const g = groups.find(pick);
+      if (g) $('group').value = String(g.Id);
       setGroup();
-      status(`Loaded ${groups.length} ${groups.length === 1 ? t.label.toLowerCase() : t.plural}, ${users.length} user${users.length === 1 ? '' : 's'}.`);
+      if (keep && String(curGroup()?.Id) === keep.id) {
+        keep.add.forEach((n) => selected.add(n));
+        keep.del.forEach((n) => selected.delete(n));
+        render();
+      }
+      status(`${plural(groups.length, t.label.toLowerCase())}, ${plural(users.length, 'user')}. Tick the users that should be in it.`);
     }
 
     function setGroup() {
-      const g = curGroup();
-      original = new Set((g?.[T().field] || []).map((m) => String(m.Number)));
+      original = new Set((curGroup()?.[T().field] || []).map((m) => String(m.Number)));
       selected = new Set(original);
-      lastIdx = null;
       shownGroup = $('group').value;
       shownType = $('type').value;
+      if (shownGroup) kit.store({ group: { type: shownType, id: shownGroup } });
       render();
     }
 
-    async function loadAll(keepId) {
+    // The changes that are not saved stay (when a save failed); fresh: drop them
+    async function load(fresh = false) {
+      const was = $('group').value, keep = fresh ? null : { id: was, ...diff() };
       try {
         await loadUsers();
-        await loadGroups(keepId);
+        await loadGroups((g) => String(g.Id) === was, keep);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
-    }
-
-    function visibleUsers() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
-      const f = $('filter').value;
-      const dept = $('dept').value;
-      const phone = $('phone').value;
-      const reg = $('reg').value;
-      return users
-        .filter((u) => {
-          if (q) {
-            if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
-            else {
-              const hay = `${u.Number} ${u.name} ${u.email} ${u.depts.map((d) => d.name).join(' ')}`.toLowerCase();
-              if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
-            }
-          }
-          if (dept && !u.depts.some((d) => d.id === dept)) return false;
-          if (phone === 'yes' && !u.phones.length) return false;
-          if (phone === 'no' && u.phones.length) return false;
-          if (reg === 'yes' && u.reg !== true) return false;
-          if (reg === 'no' && u.reg !== false) return false;
-          const s = selected.has(u.Number), o = original.has(u.Number);
-          if (f === 'members' && !s) return false;
-          if (f === 'nonmembers' && s) return false;
-          if (f === 'changed' && s === o) return false;
-          return true;
-        })
-        .sort((a, b) => {
-          if (sortKey === 'Name') return cmp(a.name, b.name);
-          if (sortKey === 'Dept') return cmp(a.depts[0]?.name || '~', b.depts[0]?.name || '~');
-          return cmp(a.Number, b.Number);
-        });
     }
 
     function render() {
-      shown = visibleUsers();
-      const arrow = (k) => (sortKey === k ? ' ▲' : '');
-      const rows = shown.map((u) => {
-        const s = selected.has(u.Number), o = original.has(u.Number);
-        const cls = s && !o ? 'add' : !s && o ? 'del' : '';
-        const badge = s && !o ? '<span class="tx-badge new">+ add</span>'
-          : !s && o ? '<span class="tx-badge rem">− remove</span>'
-          : o ? '<span class="tx-badge">member</span>' : '';
-        const dot = feats.reg ? `<span class="tx-dot ${u.reg ? 'on' : ''}" title="${u.reg ? 'Registered' : 'Not registered'}"></span>` : '';
-        const deptTxt = u.depts.map((d) => d.name).join(', ');
-        const phoneTxt = feats.phones ? (u.phones.join(', ') || '—') : '';
-        return `<div class="tx-r tx-row ${cls}" data-n="${esc(u.Number)}">
-          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div>${dot}<b>${esc(u.Number)}</b></div>
-          <div title="${esc(u.name)}">${esc(u.name)}</div>
-          <div title="${esc(deptTxt)}">${esc(deptTxt)}</div>
-          <div class="tx-faint" title="${esc(phoneTxt)}">${esc(phoneTxt)}</div>
-          <div class="tx-faint" title="${esc(u.email)}">${esc(u.email)}</div>
-          <div>${badge}</div>
-        </div>`;
-      }).join('');
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 100px minmax(150px,1.2fr) minmax(130px,1fr) minmax(110px,.9fr) minmax(160px,1.2fr) 110px');
-      list.innerHTML = `
-        <div class="tx-r tx-h">
-          <div></div>
-          <div data-sort="Number">Number${arrow('Number')}</div>
-          <div data-sort="Name">Name${arrow('Name')}</div>
-          <div data-sort="Dept">Department${arrow('Dept')}</div>
-          <div>Phone</div>
-          <div>E-mail</div>
-          <div>Status</div>
-        </div>
-        ${rows || '<div class="tx-empty">No users match the filters.</div>'}`;
-      const { add, del } = diff();
-      $('counts').textContent = `${shown.length} visible · ${selected.size} selected · +${add.length} / −${del.length}`;
-      $('save').disabled = !(add.length || del.length);
+      const match = kit.matcher($('search').value);
+      const f = $('filter').value, dept = $('dept').value, phone = $('phone').value, reg = $('reg').value;
+      L.draw(users.filter((u) => {
+        if (!match(u.Number, () => [u.Number, u.name, u.email, deptNames(u)].join(' '))) return false;
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        if (phone && !!u.phones.length !== (phone === 'yes')) return false;
+        if (reg && u.reg !== (reg === 'yes')) return false;
+        const s = selected.has(u.Number);
+        return f === 'sel' ? s : f === 'nonmembers' ? !s : f === 'changed' ? s !== original.has(u.Number) : true;
+      }), users.length);
     }
 
-    $('list').addEventListener('click', (e) => {
-      const th = e.target.closest('[data-sort]');
-      if (th) { sortKey = th.dataset.sort; return render(); }
-      const row = e.target.closest('.tx-row');
-      if (!row) return;
-      const n = row.dataset.n;
-      const idx = shown.findIndex((u) => u.Number === n);
-      const turnOn = !selected.has(n);
-      if (e.shiftKey && lastIdx !== null && lastIdx < shown.length) {
-        const [a, b] = [Math.min(lastIdx, idx), Math.max(lastIdx, idx)];
-        for (let i = a; i <= b; i++) turnOn ? selected.add(shown[i].Number) : selected.delete(shown[i].Number);
-      } else {
-        turnOn ? selected.add(n) : selected.delete(n);
-      }
-      lastIdx = idx;
-      render();
-    });
-
-    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.Number)); render(); };
-    $('selnone').onclick = () => { shown.forEach((u) => selected.delete(u.Number)); render(); };
     $('revert').onclick = () => { selected = new Set(original); render(); };
-    for (const r of ['search']) $(r).oninput = () => { lastIdx = null; render(); };
-    for (const r of ['filter', 'dept', 'phone', 'reg']) $(r).onchange = () => { lastIdx = null; render(); };
     // On cancel the dropdown goes back, so Save can never apply these changes to another group
-    const discardOk = () => {
-      const { add, del } = diff();
-      return !(add.length || del.length) || confirm('Unsaved changes will be lost. Continue?');
-    };
-    $('group').onchange = () => {
-      if (!discardOk()) { $('group').value = shownGroup; return; }
+    $('group').onchange = async () => {
+      if (!(await kit.discardOk())) { $('group').value = shownGroup; return; }
+      kit.hideResults();
       setGroup();
     };
-    $('type').onchange = () => {
-      if (!discardOk()) { $('type').value = shownType; return; }
+    const switchType = async (pick) => {
       groups = []; // nothing can be saved until the new list is in
+      $('group').innerHTML = '<option value="">Loading...</option>';
       setGroup();
-      loadGroups().catch((e) => status('Error: ' + e.message));
+      try { await loadGroups(pick); } catch (e) { status('Error: ' + errorText(e)); }
     };
-    $('reload').onclick = () => { if (discardOk()) loadAll($('group').value); };
+    $('type').onchange = async () => {
+      if (!(await kit.discardOk())) { $('type').value = shownType; return; }
+      kit.hideResults();
+      switchType();
+    };
 
     $('save').onclick = async () => {
-      const t = T();
-      const g = curGroup();
-      const { add, del } = diff();
-      if (!g || !(add.length || del.length)) return;
-      const msg = `${t.label} ${g.Number} – ${g.Name}\n\n` +
-        (add.length ? `Add (${add.length}): ${add.join(', ')}\n` : '') +
-        (del.length ? `Remove (${del.length}): ${del.join(', ')}\n` : '') + '\nSave?';
-      if (!confirm(msg)) return;
-
-      // Existing members keep their settings; new ones get defaults
-      const delSet = new Set(del);
-      const newList = (g[t.field] || [])
-        .filter((m) => !delSet.has(String(m.Number)))
-        .map(t.clean)
-        .concat(add.map(t.make));
-
-      status('Saving...');
-      $('save').disabled = true;
-      try {
-        await api(`/${t.entity}(${g.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: g.Id, [t.field]: newList }) });
-        await loadGroups(g.Id);
-        status(`Saved: +${add.length} / −${del.length}`);
-      } catch (e) {
-        status('Error: ' + e.message);
-        render();
-      }
+      const t = T(), g = curGroup(), { add, del } = diff();
+      if (!g || !changes()) return;
+      const name = (n) => users.find((u) => u.Number === n)?.name || '';
+      const by = (list) => list.sort(cmp);
+      const lines = [...by(add).map((n) => [n, name(n), '', 'member']), ...by(del).map((n) => [n, name(n), 'member', 'removed'])];
+      if (!(await preview({
+        title: `${t.label} ${g.Number} – ${g.Name}`, note: `${plural(add.length, 'user')} to add, ${del.length} to remove.`,
+        head: ['Number', 'Name', 'Now', 'New'], rows: lines, action: 'Save', file: 'members',
+      }))) return;
+      await kit.batch({
+        title: `Members of ${t.label.toLowerCase()} ${g.Number}`, items: [g], noun: t.label.toLowerCase(), label: (x) => `${t.label} ${x.Number} ${x.Name}: +${add.length} / −${del.length}`,
+        fn: async (x, undo) => {
+          const before = await readMembers(t, x.Id);
+          await writeMembers(t, x.Id, membersWith(t, before, add, del));
+          undo.add({ label: `${t.label} ${x.Number} ${x.Name}`, rows: lines.map(([n, who, was, now]) => [`${n} ${who}`, now, was || 'removed']), fn: undoMembers(t, x.Id, before, add, del) });
+          const now = new Set((await readMembers(t, x.Id)).map((m) => String(m.Number)));
+          const wrong = [...add.filter((n) => !now.has(n)).map((n) => `${n} is not in it`), ...del.filter((n) => now.has(n)).map((n) => `${n} is still in it`)];
+          return wrong.length ? { state: 'warn', text: wrong.join(', ') } : {};
+        },
+      });
     };
 
-    loadAll();
-    return { isDirty: () => { const { add, del } = diff(); return !!(add.length || del.length); } };
+    // The group from a link, or the last one of this browser tab
+    const start = ctx.params?.group || kit.stored('group');
+    if (start?.type === 'ringgroup') $('type').value = 'ringgroup';
+    (async () => {
+      try {
+        await loadUsers();
+        await loadGroups((g) => (start?.number ? String(g.Number) === start.number : String(g.Id) === start?.id));
+      } catch (e) { status('Error: ' + errorText(e)); }
+    })();
+    return kit.handle();
   }
+
+  // --- The members of one queue or ring group (t: a MEMBER_TYPES entry) ---
+  const readMembers = async (t, id) => stripOdata(await api(`/${t.entity}(${id})?$select=Id&$expand=${t.field}`))[t.field] || [];
+  const writeMembers = (t, id, list) => api(`/${t.entity}(${id})`, patchOf(id, { [t.field]: list }));
+  // Existing members keep their place and settings, new ones come last with the defaults
+  const membersWith = (t, list, add, del) => {
+    const out = new Set(del), have = new Set(list.map((m) => String(m.Number)));
+    return list.filter((m) => !out.has(String(m.Number))).map(t.clean).concat(add.filter((n) => !have.has(n)).map(t.make));
+  };
+  // Back to the list as it was, in its order; when the members were changed after that, only add and del are turned around
+  const undoMembers = (t, id, before, add, del) => async () => {
+    const numbers = (list) => list.map((m) => String(m.Number)), had = numbers(before);
+    const now = await readMembers(t, id), untouched = numbers(now).join() === numbers(membersWith(t, before, add, del)).join();
+    const lost = before.filter((m) => del.includes(String(m.Number)) && !numbers(now).includes(String(m.Number)));
+    await writeMembers(t, id, untouched ? before.map(t.clean) : [...membersWith(t, now, [], add.filter((n) => !had.includes(n))), ...lost.map(t.clean)]);
+    return untouched ? '' : 'the members were changed again in 3CX after this run; only this run was turned back';
+  };
 
   // =====================================================================
   // Outbound rules: shared helpers
   // =====================================================================
   const ROUTE_SLOTS = 5;
-  const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
-  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const routeSet = (x) => !!x && Number(x.TrunkId) > 0; // 3CX uses TrunkId -1 for an unconfigured route
   const byPrio = (a, b) => (Number(a.Priority) || 0) - (Number(b.Priority) || 0);
 
@@ -954,184 +1435,175 @@
   // =====================================================================
   // Tool: Outbound rules manager
   // =====================================================================
-  function mountOutbound(root, ctx) {
-    root.innerHTML = `
-      <div class="tx-view" data-r="listview">
-        <div class="tx-tools">
-          <input data-r="search" placeholder="Search name, prefix, trunk, department" style="width:270px">
-          <button data-r="new">New</button>
-          <button data-r="multi">Edit</button>
-          <button data-r="dup">Duplicate</button>
-          <button data-r="del" class="tx-danger">Delete</button>
-          <span class="tx-sep"></span>
-          <button data-r="up" title="Move selected up">↑</button>
-          <button data-r="down" title="Move selected down">↓</button>
-          <span class="tx-sep"></span>
-          <button data-r="export">Export</button>
-          <button data-r="import">Import</button>
-          <button data-r="test">Test</button>
-          <span class="sp"></span>
-          <span data-r="counts" class="tx-muted"></span>
-        </div>
-        <div class="tx-panel" data-r="panel" style="display:none"></div>
-        <div class="tx-scroll tx-list" data-r="list"></div>
-        <div class="tx-foot">
-          <span data-r="status" class="tx-status"></span>
-          <span class="sp"></span>
-          <button data-r="resetorder" style="display:none">Reset order</button>
-          <button data-r="saveorder" class="tx-primary" style="display:none">Save order</button>
-          <button data-r="reload">Reload</button>
-        </div>
-      </div>
-      <div class="tx-view" data-r="editview" style="display:none"></div>`;
+  const RULE_LABEL = { Name: 'Name', Prefix: 'Prefix', NumberLengthRanges: 'Number length', DNRanges: 'Extensions', GroupIds: 'Departments', Routes: 'Routes' };
+  const RULE_KEYS = Object.keys(RULE_LABEL);
+  // The same value of a rule? 3CX may write ranges, department lists and empty routes in another way than they were sent
+  const sameRule = (a, b, k) => {
+    if (k === 'DNRanges' || k === 'NumberLengthRanges') return rangesToText(a) === rangesToText(b);
+    if (k === 'GroupIds') return [...(a || [])].sort().join() === [...(b || [])].sort().join();
+    const sent = (list) => JSON.stringify((list || []).filter(routeSet).map((x) => [x.TrunkId, Number(x.StripDigits) || 0, x.Prepend || '', x.Append || '', x.CallerID || '']));
+    return k === 'Routes' ? sent(a) === sent(b) : (a ?? '') === (b ?? '');
+  };
+  const ruleFields = (id) => entityFields(`/OutboundRules(${id})`, id, `?$select=Id,${RULE_KEYS.join(',')}`);
 
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+  const rulePriorities = async () => (await getAll('/OutboundRules?$select=Id,Priority&$orderby=Priority')).sort(byPrio);
+  // Create a rule at the bottom of the list; resolves its Id
+  async function createRule(rule, priority) {
+    const { Id, GroupNames, ...rest } = rule;
+    const made = await api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...rest, Priority: priority }) });
+    return made?.Id ?? (await rulePriorities()).pop()?.Id;
+  }
+  // Put the rules in this order, one move at a time; progress(i, count, id, up) before each move
+  async function applyOrder(want, progress = () => {}) {
+    const now = (await rulePriorities()).map((r) => r.Id);
+    if (now.length !== want.length || now.some((id) => !want.includes(id))) throw new Error('rules were added or deleted in 3CX in the meantime, so nothing was moved');
+    const steps = moveSteps(now, want);
+    for (let i = 0; i < steps.length; i++) {
+      progress(i, steps.length, steps[i].id, steps[i].up);
+      await api('/OutboundRules/Pbx.MoveUpDown', { method: 'POST', body: JSON.stringify({ up: steps[i].up, id: steps[i].id }) });
+    }
+    if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('3CX did not keep the new order');
+  }
+  // Undo of creating a rule: delete it, unless it was changed after that
+  const undoCreate = (id, rule) => async () => {
+    const now = await ruleFields(id).read();
+    if (RULE_KEYS.some((k) => !sameRule(rule[k], now[k], k))) throw new Error('changed in 3CX after this run, so it is left as it is');
+    await api(`/OutboundRules(${id})`, { method: 'DELETE' });
+  };
+  // Undo of deleting a rule: create it again, right below the nearest rule that was above it. above: ids, from the top
+  const undoDelete = (rule, above) => async () => {
+    const list = await rulePriorities();
+    const id = await createRule(rule, Math.max(0, ...list.map((r) => Number(r.Priority) || 0)) + 1);
+    const ids = list.map((r) => r.Id), under = above.filter((x) => ids.includes(x)).pop();
+    ids.splice(under == null ? 0 : ids.indexOf(under) + 1, 0, id);
+    await applyOrder(ids);
+  };
+
+  function mountOutbound(root, ctx) {
+    root.innerHTML = '<div class="tx-view" data-r="listview"></div><div class="tx-view" data-r="editview" style="display:none"></div>';
+    const listView = refs(root)('listview'), editView = refs(root)('editview');
+    const kit = toolKit(listView, ctx, {
+      ticks: true, filters: ['search', 'filter'],
+      top: `${SEARCH_FILTER('name, prefix, trunk, department')}${SHOW_FILTER()}`,
+      tools: `<button data-r="new">New</button><button data-r="multi">Edit</button><button data-r="dup">Duplicate</button><button data-r="del" class="tx-danger">Delete</button>
+        <span class="tx-sep"></span>
+        <button data-r="up" title="Move selected up" aria-label="Move selected up">↑</button><button data-r="down" title="Move selected down" aria-label="Move selected down">↓</button>
+        <span class="tx-sep"></span>
+        <button data-r="export" title="To a file that you can import here or in another 3CX">Export</button><button data-r="import">Import</button><button data-r="test">Test</button>`,
+      foot: '<button data-r="resetorder" style="display:none">Reset order</button><button data-r="saveorder" class="tx-primary" style="display:none">Save order</button>',
+      render: () => render(), load, dirty: () => orderDirty() || (editing && editDirty),
+      buttons: () => {
+        const n = selected.size;
+        $('multi').textContent = n > 1 ? `Edit ${n} rules` : 'Edit';
+        $('export').textContent = n ? 'Export selected' : 'Export all';
+        for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n;
+        for (const r of ['up', 'down']) $(r).disabled = !n || !canMove();
+        for (const r of ['resetorder', 'saveorder']) $(r).style.display = orderDirty() ? '' : 'none';
+      },
+    });
+    const { $, status } = kit;
     let rules = [], depts = [], trunks = [];
     let order = [];            // rule ids in displayed order
     let savedOrder = [];       // rule ids in the order stored in 3CX
-    let selected = new Set();
-    let shown = [];
-    let lastIdx = null;
-    let busy = false;
+    let selected = new Set();  // rule ids as text
     let editing = false;
     let editDirty = false;
     let dragId = null;
 
     const byId = (id) => rules.find((r) => r.Id === id);
-    const selRules = () => order.filter((id) => selected.has(id)).map(byId);
+    const isSel = (id) => selected.has(String(id));
+    const selRules = () => order.filter(isSel).map(byId);
     const orderDirty = () => order.join() !== savedOrder.join();
-    const nameList = (l) => l.map((r) => r.Name).join('\n');
+    // Only the whole list can be put in order
+    const canMove = () => !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
+    const routesOf = (r) => (r.Routes || []).map((x, i) => (routeSet(x) ? `${i + 1}. ${routeText(x, trunks)}` : '')).filter(Boolean);
+    const fieldText = (r, k) => (k === 'GroupIds' ? ruleDepts({ GroupIds: r.GroupIds }, depts).join(', ') : k === 'Routes' ? routesOf(r).join('; ')
+      : k === 'DNRanges' || k === 'NumberLengthRanges' ? rangesToText(r[k]) : String(r[k] ?? ''));
+    // [field, before, after] of a change
+    const patchRows = (r, patch) => Object.keys(patch).filter((k) => k !== 'Id').map((k) => [RULE_LABEL[k], fieldText(r, k) || '–', fieldText({ ...r, ...patch }, k) || '–']);
 
-    async function load(message) {
+    const L = kit.list({
+      selected: () => selected, key: (r) => r.Id, csv: 'outbound-rules', onTick: kit.hidePanel, // an open form belongs to the previous selection
+      empty: () => (rules.length ? 'No rules match the filters.' : 'No outbound rules found.'),
+      rowAttr: () => (canMove() ? 'draggable="true"' : ''),
+      // Not sorted by column: the order of the rules is what counts
+      cols: [
+        { id: 'pos', label: '#', w: '48px', val: (r) => order.indexOf(r.Id), text: (r) => order.indexOf(r.Id) + 1,
+          cls: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? 'tx-moved' : 'tx-faint'),
+          title: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? `Was ${savedOrder.indexOf(r.Id) + 1}` : '') },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1.3fr)', val: (r) => r.Name, html: (r) => `<b>${esc(r.Name)}</b>` },
+        { id: 'Prefix', label: 'Prefix', w: '100px', val: (r) => r.Prefix },
+        { id: 'Length', label: 'Length', w: '70px', val: (r) => rangesToText(r.NumberLengthRanges) },
+        { id: 'Ext', label: 'Extensions', w: 'minmax(90px,.7fr)', val: (r) => rangesToText(r.DNRanges) },
+        { id: 'Depts', label: 'Departments', w: 'minmax(110px,.9fr)', wrap: true, val: (r) => ruleDepts(r, depts).join(', ') },
+        { id: 'Routes', label: 'Routes', w: 'minmax(210px,1.7fr)', wrap: true, val: (r) => routesOf(r).join('; '),
+          html: (r) => routesOf(r).map(esc).join('<br>') || '<span class="tx-faint">No trunk</span>' },
+        { id: 'edit', label: '', w: '48px', csv: false, val: () => '', html: () => `<button class="tx-iconbtn" data-edit title="Edit rule" aria-label="Edit rule">${icon('pencil', 15)}</button>` },
+      ].map((c) => ({ ...c, sort: false })),
+      onClick: (e, r) => {
+        const pencil = e.target.closest('[data-edit]');
+        if (pencil) openEditor(r);
+        return !!pencil || e.detail > 1; // the second click of a double-click
+      },
+    });
+
+    async function load() {
       try {
         status('Loading outbound rules...');
         ({ rules, depts, trunks } = await loadOutbound());
         savedOrder = rules.map((r) => r.Id);
         order = [...savedOrder];
-        selected = new Set([...selected].filter((id) => byId(id)));
-        lastIdx = null;
+        selected = new Set([...selected].filter((id) => rules.some((r) => String(r.Id) === id)));
         render();
-        status(message || `${plural(rules.length, 'rule')}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
-        return true;
+        status(`${plural(rules.length, 'rule')}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
-        return false;
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
-    // Run a write for each item, collect errors, reload and report
-    async function runAll(items, verb, fn) {
-      busy = true;
-      render();
-      const errors = [];
-      for (let i = 0; i < items.length; i++) {
-        status(`${verb} ${i + 1}/${items.length}: ${items[i].Name}`);
-        try { await fn(items[i], i); } catch (e) { errors.push(`${items[i].Name}: ${e.message}`); }
-      }
-      busy = false;
-      const done = `${verb}: ${items.length - errors.length} of ${items.length} done.`;
-      await load(errors.length ? `${done} Errors:\n${errors.join('\n')}` : done);
-    }
-
-    // Writes reload the list, which would silently drop an unsaved order
+    // Writes read the list again, which would drop an order that is not saved
     const orderOk = () => {
       if (!orderDirty()) return true;
-      alert('Save or reset the changed order first.');
+      tell('The order is not saved', 'Save or reset the changed order first.');
       return false;
     };
 
-    // --- List ---
     function render() {
-      const q = $('search').value.trim().toLowerCase();
-      shown = order.map(byId).filter((r) => {
-        if (!q) return true;
-        const hay = [r.Name, r.Prefix, rangesToText(r.DNRanges), ruleDepts(r, depts).join(' '),
-          (r.Routes || []).filter(routeSet).map((x) => routeText(x, trunks)).join(' ')].join(' ').toLowerCase();
-        return q.split(/\s+/).every((w) => hay.includes(w));
-      });
-      const canMove = !q && !busy;
-      const rows = shown.map((r) => {
-        const s = selected.has(r.Id);
-        const pos = order.indexOf(r.Id);
-        const was = savedOrder.indexOf(r.Id);
-        const d = ruleDepts(r, depts).join(', ');
-        const routes = (r.Routes || []).map((x, i) => (routeSet(x) ? `${i + 1}. ${esc(routeText(x, trunks))}` : '')).filter(Boolean);
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-id="${r.Id}" ${canMove ? 'draggable="true"' : ''}>
-          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div class="${pos !== was ? 'tx-moved' : 'tx-faint'}" title="${pos !== was ? `Was ${was + 1}` : ''}">${pos + 1}</div>
-          <div title="${esc(r.Name)}"><b>${esc(r.Name)}</b></div>
-          <div title="${esc(r.Prefix)}">${esc(r.Prefix)}</div>
-          <div>${esc(rangesToText(r.NumberLengthRanges))}</div>
-          <div title="${esc(rangesToText(r.DNRanges))}">${esc(rangesToText(r.DNRanges))}</div>
-          <div class="tx-wrap">${esc(d)}</div>
-          <div class="tx-wrap">${routes.join('<br>') || '<span class="tx-faint">No trunk</span>'}</div>
-          <div><button class="tx-iconbtn" data-edit="${r.Id}" title="Edit rule" aria-label="Edit rule">${icon('pencil', 15)}</button></div>
-        </div>`;
-      }).join('');
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 42px minmax(150px,1.3fr) 100px 70px minmax(90px,.7fr) minmax(110px,.9fr) minmax(210px,1.7fr) 48px');
-      list.innerHTML = `
-        <div class="tx-r tx-h"><div></div><div>#</div><div>Name</div><div>Prefix</div><div>Length</div>
-          <div>Extensions</div><div>Departments</div><div>Routes</div><div></div></div>
-        ${rows || '<div class="tx-empty">No outbound rules found.</div>'}`;
-      const n = selected.size;
-      $('counts').textContent = `${shown.length} visible · ${n} selected`;
-      $('multi').textContent = n > 1 ? `Edit ${n} rules` : 'Edit';
-      $('export').textContent = n ? 'Export selected' : 'Export all';
-      for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n || busy;
-      for (const r of ['up', 'down']) $(r).disabled = !n || !canMove;
-      for (const r of ['new', 'import', 'reload', 'export']) $(r).disabled = busy;
-      for (const r of ['resetorder', 'saveorder']) { $(r).style.display = orderDirty() ? '' : 'none'; $(r).disabled = busy; }
+      const match = kit.matcher($('search').value), f = $('filter').value;
+      L.draw(order.map(byId).filter((r) => (f !== 'sel' || isSel(r.Id)) && match('', () => RULE_KEYS.map((k) => fieldText(r, k)).join(' '))), rules.length);
     }
 
     // --- Order ---
     function shift(dir) {
       const o = order;
       const swap = (i, j) => { [o[i], o[j]] = [o[j], o[i]]; };
-      if (dir < 0) { for (let i = 1; i < o.length; i++) if (selected.has(o[i]) && !selected.has(o[i - 1])) swap(i, i - 1); }
-      else for (let i = o.length - 2; i >= 0; i--) if (selected.has(o[i]) && !selected.has(o[i + 1])) swap(i, i + 1);
-      lastIdx = null;
+      if (dir < 0) { for (let i = 1; i < o.length; i++) if (isSel(o[i]) && !isSel(o[i - 1])) swap(i, i - 1); }
+      else for (let i = o.length - 2; i >= 0; i--) if (isSel(o[i]) && !isSel(o[i + 1])) swap(i, i + 1);
       render();
     }
     $('up').onclick = () => shift(-1);
     $('down').onclick = () => shift(1);
     $('resetorder').onclick = () => { order = [...savedOrder]; render(); };
     $('saveorder').onclick = async () => {
-      const want = [...order];
-      busy = true;
-      render();
-      let error = '';
-      try {
-        // Start from the order 3CX has now, not the one loaded earlier
-        status('Reading the order in 3CX...');
-        const now = (await getAll('/OutboundRules?$select=Id,Priority&$orderby=Priority')).sort(byPrio).map((r) => r.Id);
-        if (now.length !== want.length || now.some((id) => !want.includes(id))) {
-          busy = false;
-          await load('Rules were added or deleted in 3CX in the meantime. The list now shows what 3CX has; change the order again.');
-          return;
-        }
-        const steps = moveSteps(now, want);
-        const moved = new Set(steps.map((x) => x.id)).size;
-        if (steps.length && !confirm(`Save the new order? 3CX moves rules one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${plural(moved, 'rule')}.`)) {
-          busy = false;
-          render();
-          status('Order not saved.');
-          return;
-        }
-        for (let i = 0; i < steps.length; i++) {
-          const { id, up } = steps[i];
-          status(`Saving order, move ${i + 1}/${steps.length}: ${byId(id)?.Name} ${up ? 'up' : 'down'}`);
-          try { await api('/OutboundRules/Pbx.MoveUpDown', { method: 'POST', body: JSON.stringify({ up, id }) }); }
-          catch (e) { error = `${byId(id)?.Name}: ${e.message}`; break; }
-        }
-      } catch (e) { error = e.message; }
-      busy = false;
-      if (!(await load())) return;
-      // Check against what 3CX actually stored
-      if (error) status(`Saving the order stopped at an error. The list shows the order now in 3CX.\n${error}`);
-      else if (want.join() !== savedOrder.join()) status('3CX did not keep the new order. The list shows the order now in 3CX.');
-      else status('Order saved.');
+      const want = [...order], old = [...savedOrder], names = new Map(rules.map((r) => [r.Id, r.Name]));
+      const steps = moveSteps(old, want);
+      if (!(await preview({
+        title: 'Save the new order', note: `3CX moves rules one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${plural(new Set(steps.map((x) => x.id)).size, 'rule')}.`,
+        head: ['Rule', 'Now', 'New'], rows: want.filter((id, i) => old[i] !== id).map((id) => [names.get(id), `${old.indexOf(id) + 1}`, `${want.indexOf(id) + 1}`]), action: 'Save order', file: 'rule-order',
+      }))) return;
+      const progress = (i, n, id, up) => status(`Saving order, move ${i + 1}/${n}: ${names.get(id)} ${up ? 'up' : 'down'}`);
+      await kit.batch({
+        title: 'Order of the rules', items: [want], noun: 'order', label: () => 'Order of the outbound rules',
+        fn: async (_, undo) => {
+          undo.add({ label: 'Order of the rules', rows: old.filter((id, i) => want[i] !== id).map((id) => [names.get(id), `${want.indexOf(id) + 1}`, `${old.indexOf(id) + 1}`]), fn: async () => {
+            if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('the order was changed in 3CX after this run, so it is left as it is');
+            await applyOrder(old);
+          } });
+          await applyOrder(want, progress);
+        },
+      });
     };
 
     const dropMark = () => $('list').querySelectorAll('.dropb,.dropa').forEach((x) => x.classList.remove('dropb', 'dropa'));
@@ -1139,9 +1611,9 @@
     $('list').addEventListener('dragstart', (e) => {
       const row = e.target.closest?.('.tx-row');
       if (!row) return;
-      dragId = Number(row.dataset.id);
+      dragId = Number(row.dataset.k);
       e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', row.dataset.id);
+      e.dataTransfer.setData('text/plain', row.dataset.k);
     });
     $('list').addEventListener('dragover', (e) => {
       const row = e.target.closest('.tx-row');
@@ -1155,27 +1627,18 @@
       const row = e.target.closest('.tx-row');
       if (dragId === null || !row) return;
       e.preventDefault();
-      const target = Number(row.dataset.id);
+      const target = Number(row.dataset.k);
       // Dragging a selected row moves the whole selection
-      const moving = selected.has(dragId) ? order.filter((id) => selected.has(id)) : [dragId];
+      const moving = isSel(dragId) ? order.filter(isSel) : [dragId];
       dragId = null;
       if (moving.includes(target)) return dropMark();
       const rest = order.filter((id) => !moving.includes(id));
       rest.splice(rest.indexOf(target) + (dropAfter(e, row) ? 1 : 0), 0, ...moving);
       order = rest;
-      lastIdx = null;
       render();
     });
 
-    // --- Panel ---
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      p.scrollTop = 0;
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+    // --- Form parts ---
     const deptChips = (ids = []) => depts.map((d) =>
       `<label><input type="checkbox" value="${esc(d.id)}" ${ids.includes(d.id) ? 'checked' : ''}> ${esc(d.name)}</label>`).join('');
     const checkedDepts = (el) => [...el.querySelectorAll('input:checked')].map((i) => depts.find((d) => String(d.id) === i.value));
@@ -1185,21 +1648,37 @@
         (cur > 0 && !known ? `<option value="${cur}" selected>#${cur}</option>` : '') +
         trunks.filter((t) => !t.ruleOnly || t.id === cur).map((t) => `<option value="${t.id}" ${t.id === cur ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     };
+    const newRuleRows = (list) => list.map((r) => [r.Name, ...['Prefix', 'NumberLengthRanges', 'DNRanges', 'GroupIds', 'Routes'].map((k) => fieldText(r, k))]);
+    const NEW_RULE_HEAD = ['Rule', 'Prefix', 'Length', 'Extensions', 'Departments', 'Routes'];
 
     const nextPrio = () => Math.max(0, ...rules.map((r) => Number(r.Priority) || 0)) + 1;
-    function createRules(list) {
-      const start = nextPrio();
-      return runAll(list, 'Creating', (c, i) => api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...c, Priority: start + i }) }));
+    async function makeRule(rule, priority, undo) {
+      const id = await createRule(rule, priority);
+      undo.add({ key: id, label: rule.Name, rows: [['Rule', 'created', 'deleted']], fn: undoCreate(id, rule) });
+      return id;
     }
+    function createRules(list, title) {
+      const start = nextPrio();
+      return kit.batch({
+        title, items: list, noun: 'rule', verb: 'Creating', done: 'created, at the bottom of the list', label: (r) => r.Name,
+        fn: async (r, undo, i) => ({ key: String(await makeRule(r, start + i, undo)) }),
+      });
+    }
+    const saveRule = (r, patch, undo) => {
+      const { Id, ...sent } = patch;
+      return writeFields({
+        undo, key: r.Id, label: r.Name, rows: patchRows(r, sent).map(([what, was, now]) => [what, now, was]), target: ruleFields(r.Id), sent, name: (k) => RULE_LABEL[k], same: sameRule,
+      });
+    };
 
     // --- Single rule editor (new + edit) ---
     function openEditor(rule) {
-      if (!orderOk()) return;
-      hidePanel();
+      if (kit.busy || !orderOk()) return;
+      kit.hidePanel();
       const base = rule ? clone(rule) : { Name: '', Prefix: '', NumberLengthRanges: '', DNRanges: [], GroupIds: [], Routes: [] };
       const routes = clone(base.Routes || []);
       while (routes.length < ROUTE_SLOTS) routes.push(emptyRoute());
-      const v = $('editview');
+      const v = editView;
       v.innerHTML = `
         <div class="tx-scroll tx-edit">
           <div class="tx-form">
@@ -1230,18 +1709,18 @@
         editing = editDirty = false;
         v.style.display = 'none';
         v.innerHTML = '';
-        $('listview').style.display = '';
+        listView.style.display = '';
         ctx.setTitle('Outbound rules');
       };
       editing = true;
       editDirty = false;
-      $('listview').style.display = 'none';
+      listView.style.display = 'none';
       v.style.display = '';
       ctx.setTitle(rule ? `Edit rule: ${rule.Name}` : 'New outbound rule');
       v.querySelector('.tx-edit').oninput = () => { editDirty = true; };
       E('name').focus();
 
-      E('cancel').onclick = () => { if (!editDirty || confirm('Discard your changes to this rule?')) close(); };
+      E('cancel').onclick = async () => { if (!editDirty || await ask('Discard your changes?', 'The changes to this rule are not saved.', 'Discard')) close(); };
       E('save').onclick = async () => {
         const msg = (m) => { E('msg').textContent = m; };
         if (!E('name').value.trim()) return msg('Enter a name.');
@@ -1269,27 +1748,26 @@
         });
         if (touched || !rule) r.Routes = newRoutes;
 
-        const dirty = editDirty;
+        const undo = kit.record(rule ? `Edit ${rule.Name}` : `New rule ${r.Name}`);
+        let result = {};
         E('save').disabled = true;
         msg('Saving...');
         try {
           if (rule) {
             const patch = { Id: rule.Id };
-            for (const k of ['Name', 'Prefix', 'NumberLengthRanges', 'DNRanges', 'GroupIds', 'Routes']) {
-              if (JSON.stringify(r[k] ?? '') !== JSON.stringify(rule[k] ?? '')) patch[k] = r[k];
-            }
+            for (const k of RULE_KEYS) if (JSON.stringify(r[k] ?? '') !== JSON.stringify(rule[k] ?? '')) patch[k] = r[k];
             if (Object.keys(patch).length === 1) { close(); return status('Nothing changed.'); }
-            await api(`/OutboundRules(${rule.Id})`, { method: 'PATCH', body: JSON.stringify(patch) });
-          } else {
-            await api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...r, Priority: nextPrio() }) });
-          }
+            result = await saveRule(rule, patch, undo);
+          } else await makeRule(r, nextPrio(), undo);
         } catch (e) {
-          editDirty = dirty;
+          kit.keep(undo);
           E('save').disabled = false;
-          return msg('Error: ' + e.message);
+          return msg('Error: ' + errorText(e));
         }
+        kit.keep(undo);
         close();
-        await load(rule ? `Saved ${r.Name}.` : `Created ${r.Name} at the bottom of the list.`);
+        const problem = await load();
+        status((rule ? `Saved ${r.Name}.` : `Created ${r.Name} at the bottom of the list.`) + (result.state ? ` ${result.text}.` : '') + (problem ? ` The list could not be read again (${problem}).` : ''));
       };
     }
 
@@ -1297,7 +1775,7 @@
     function openMulti(src) {
       if (!orderOk()) return;
       const cb = (k, label) => `<label class="tx-inline"><input type="checkbox" data-p="c-${k}"> ${label}</label>`;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Edit ${src.length} rules</div>
         <div class="tx-muted" style="margin-bottom:8px">Only ticked fields change. A ticked empty field is cleared.</div>
         <div class="tx-mecols"><div class="tx-me">
@@ -1319,15 +1797,15 @@
       $('panel').querySelectorAll('[data-for]').forEach((el) => {
         el.addEventListener('input', () => { P('c-' + el.dataset.for).checked = true; });
       });
-      P('cancel').onclick = hidePanel;
-      P('go').onclick = () => {
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
         const on = (k) => P('c-' + k).checked;
         const val = (k) => P(k).value.trim();
-        if (on('dn') && !rangesValid(val('dn'))) return alert('Extensions must look like 100-199, 205.');
-        if (on('len') && !rangesValid(val('len'))) return alert('Number length must look like 10 or 9-11.');
+        if (on('dn') && !rangesValid(val('dn'))) return tell('Check the extensions', 'They must look like 100-199, 205.');
+        if (on('len') && !rangesValid(val('len'))) return tell('Check the number length', 'It must look like 10 or 9-11.');
         const picked = checkedDepts(P('depts')).map((d) => d.id);
         const mode = P('dmode').value;
-        if (on('depts') && !picked.length && mode !== 'set') return alert('Tick at least one department.');
+        if (on('depts') && !picked.length && mode !== 'set') return tell('Tick at least one department');
         const slot = Number(P('slot').value);
         const items = [];
         const opened = []; // rules that lose their department limit
@@ -1357,13 +1835,17 @@
             if (on('cid')) x.CallerID = val('cid');
             if (JSON.stringify(x) !== before) patch.Routes = rt;
           }
-          if (Object.keys(patch).length > 1) items.push({ Name: r.Name, patch });
+          if (Object.keys(patch).length > 1) items.push({ r, patch });
         }
-        if (!items.length) return alert('These settings do not change any of the selected rules.');
-        if (!confirm(`Change ${plural(items.length, 'rule')}?\n\n${nameList(items)}` +
-          (opened.length ? `\n\nNote: these rules will have no department or extension left, so they apply to everyone:\n${opened.join('\n')}` : ''))) return;
-        hidePanel();
-        runAll(items, 'Editing', (it) => api(`/OutboundRules(${it.patch.Id})`, { method: 'PATCH', body: JSON.stringify(it.patch) }));
+        if (!items.length) return tell('Nothing to change', 'These settings do not change any of the selected rules.');
+        if (!(await preview({
+          title: `Change ${plural(items.length, 'rule')}`, warn: [opened.length && `These rules will have no department or extension left, so they apply to everyone: ${opened.join(', ')}`],
+          head: ['Rule', 'Field', 'Now', 'New'], rows: items.flatMap(({ r, patch }) => patchRows(r, patch).map((x) => [r.Name, ...x])), action: 'Save', file: 'outbound-rules',
+        }))) return;
+        await kit.batch({
+          title: 'Edit rules', items, noun: 'rule', label: ({ r }) => r.Name, key: ({ r }) => r.Id, fn: ({ r, patch }, undo) => saveRule(r, patch, undo),
+          rest: 'The others stay as they were.',
+        });
       };
     }
 
@@ -1381,7 +1863,7 @@
       const src = selRules();
       if (!src.length || !orderOk()) return;
       const one = src.length === 1;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Duplicate ${one ? esc(src[0].Name) : `${src.length} rules`}</div>
         <div class="tx-prow">
           ${one ? `<label>New name<input data-p="name" value="${esc(src[0].Name)}"></label>` : '<label>Add to names (optional)<input data-p="suffix"></label>'}
@@ -1396,27 +1878,26 @@
         <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Duplicate</button><button data-p="cancel">Cancel</button></div>`);
       const mode = () => $('panel').querySelector('input[name="tx-dm"]:checked').value;
       $('panel').querySelectorAll('input[name="tx-dm"]').forEach((i) => { i.onchange = () => { P('depts').style.display = mode() === 'keep' ? 'none' : ''; }; });
-      P('cancel').onclick = hidePanel;
-      P('go').onclick = () => {
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
         const chosen = checkedDepts(P('depts'));
         const prefix = P('prefix').value.trim();
-        if (mode() !== 'keep' && !chosen.length) return alert('Tick at least one department.');
+        if (mode() !== 'keep' && !chosen.length) return tell('Tick at least one department');
         const plan = src.flatMap((r) => {
           const name = one ? P('name').value.trim() || r.Name : r.Name + P('suffix').value;
           return mode() === 'each'
             ? chosen.map((d) => makeCopy(r, { name: `${name} - ${d.name}`, prefix, groupIds: [d.id] }))
             : [makeCopy(r, { name, prefix, groupIds: mode() === 'set' ? chosen.map((d) => d.id) : null })];
         });
-        if (!confirm(`Create ${plural(plan.length, 'rule')} at the bottom of the list?\n\n${nameList(plan)}`)) return;
-        hidePanel();
-        createRules(plan);
+        if (!(await preview({ title: `Create ${plural(plan.length, 'rule')} at the bottom of the list`, head: NEW_RULE_HEAD, rows: newRuleRows(plan), action: 'Create', file: 'new-rules' }))) return;
+        await createRules(plan, 'Duplicate rules');
       };
     };
 
     // --- Export / import (departments and trunks are matched by name) ---
-    $('export').onclick = async () => {
+    $('export').onclick = () => {
       const src = selected.size ? selRules() : rules;
-      const json = JSON.stringify({
+      saveJson(`outbound-rules-${location.hostname}-${today()}.json`, {
         format: '3cx-tools/outbound-rules', version: 1, source: location.host, exported: new Date().toISOString(),
         rules: src.map((r) => {
           const c = clone(r);
@@ -1425,8 +1906,7 @@
           c.Routes = (c.Routes || []).map((x) => (routeSet(x) ? { ...x, _trunk: trunkName(x, trunks) } : x));
           return c;
         }),
-      }, null, 2);
-      download(`outbound-rules-${location.hostname}-${new Date().toISOString().slice(0, 10)}.json`, json);
+      });
       status(`Exported ${plural(src.length, 'rule')}.`);
     };
 
@@ -1434,14 +1914,14 @@
       if (!orderOk()) return;
       let plan = [];
       let opened = 0;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Import outbound rules</div>
         <div class="tx-prow tx-muted">Choose an export file or paste its contents. Departments and trunks are matched by name.</div>
         <div class="tx-prow"><input type="file" accept=".json,application/json" data-p="file"></div>
         <textarea data-p="json" rows="4"></textarea>
         <div class="tx-prow" style="margin-top:8px"><button data-p="check">Check</button><button data-p="go" class="tx-primary" disabled>Import</button><button data-p="cancel">Cancel</button></div>
         <pre data-p="report" class="tx-report"></pre>`);
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('file').onchange = async () => {
         const f = P('file').files[0];
         if (f) { P('json').value = await f.text(); P('check').click(); }
@@ -1486,51 +1966,42 @@
         P('report').textContent = lines.join('\n');
         P('go').disabled = false;
       };
-      P('go').onclick = () => {
-        if (!confirm(`Import ${plural(plan.length, 'rule')} at the bottom of the list?` +
-          (opened ? `\n\nNote: ${plural(opened, 'rule')} will apply to everyone, because no department matched.` : ''))) return;
-        hidePanel();
-        createRules(plan);
+      P('go').onclick = async () => {
+        if (!(await preview({
+          title: `Import ${plural(plan.length, 'rule')} at the bottom of the list`, warn: [opened && `${plural(opened, 'rule')} will apply to everyone, because no department matched.`],
+          head: NEW_RULE_HEAD, rows: newRuleRows(plan), action: 'Import', file: 'new-rules',
+        }))) return;
+        await createRules(plan, 'Import rules');
       };
     };
 
     // --- Delete ---
-    $('del').onclick = () => {
+    $('del').onclick = async () => {
       const src = selRules();
       if (!src.length || !orderOk()) return;
-      if (!confirm(`Delete ${plural(src.length, 'rule')}? This cannot be undone.\n\n${nameList(src)}`)) return;
-      hidePanel();
-      runAll(src, 'Deleting', (r) => api(`/OutboundRules(${r.Id})`, { method: 'DELETE' }));
+      if (!(await preview({
+        title: `Delete ${plural(src.length, 'rule')}`, note: 'Undo last change can create them again, until you reload the page.', head: NEW_RULE_HEAD, rows: newRuleRows(src), action: 'Delete', danger: true, file: 'deleted-rules',
+      }))) return;
+      const ids = [...savedOrder];
+      await kit.batch({
+        title: 'Delete rules', items: src, noun: 'rule', verb: 'Deleting', done: 'deleted', rest: 'The others stay selected.', label: (r) => r.Name,
+        fn: async (r, undo) => {
+          await api(`/OutboundRules(${r.Id})`, { method: 'DELETE' });
+          undo.add({ label: r.Name, rows: [['Rule', 'deleted', 'created again, in its old place']], fn: undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
+        },
+      });
     };
 
-    // --- Interaction ---
-    $('list').addEventListener('click', (e) => {
-      if (busy) return;
-      const ed = e.target.closest('[data-edit]');
-      if (ed) return openEditor(byId(Number(ed.dataset.edit)));
-      const row = e.target.closest('.tx-row');
-      if (!row || e.detail > 1) return; // second click of a double-click
-      const id = Number(row.dataset.id);
-      const idx = shown.findIndex((r) => r.Id === id);
-      const on = !selected.has(id);
-      const [a, b] = e.shiftKey && lastIdx !== null ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shown[i].Id) : selected.delete(shown[i].Id);
-      lastIdx = idx;
-      hidePanel(); // an open form belongs to the previous selection
-      render();
-    });
     $('list').addEventListener('dblclick', (e) => {
       const row = e.target.closest('.tx-row');
-      if (row && !busy && !e.target.closest('[data-edit]')) openEditor(byId(Number(row.dataset.id)));
+      if (row && !e.target.closest('[data-edit]')) openEditor(byId(Number(row.dataset.k)));
     });
     $('new').onclick = () => openEditor(null);
     $('multi').onclick = () => { const s = selRules(); s.length > 1 ? openMulti(s) : openEditor(s[0]); };
     $('test').onclick = () => ctx.openTool('tester');
-    $('search').oninput = () => { lastIdx = null; render(); };
-    $('reload').onclick = () => { if (!orderDirty() || confirm('Discard the changed order?')) load(); };
 
     load();
-    return { isDirty: () => busy || orderDirty() || (editing && editDirty) };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -1595,27 +2066,26 @@
     return { sources, used };
   }
 
-  function mountTester(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Dialed number<input data-r="num" placeholder="0612345678, 0031201234567" style="width:320px"></label>
+  function mountTester(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['num', 'ext', 'dept'],
+      top: `<label>Dialed number<input data-r="num" placeholder="0612345678, 0031201234567" style="width:320px"></label>
         <label>From extension<input data-r="ext" list="tx-ext-list" placeholder="e.g. 101" style="width:190px" autocomplete="off"><datalist id="tx-ext-list" data-r="extlist"></datalist></label>
         <label>Department<select data-r="dept"><option value="">From extension</option></select></label>
-        <button data-r="move" class="tx-b" style="display:none"></button>
-      </div>
-      <div class="tx-scroll tx-out" data-r="out"></div>
-      <div class="tx-foot"><span data-r="status" class="tx-status"></span><span class="sp"></span><button data-r="reload">Reload</button></div>`;
-    const $ = refs(root);
+        <button data-r="move" class="tx-b" style="display:none"></button>`,
+      render: () => run(), load, buttons: () => { $('csv').disabled = !tested.length; $('csv').title = tested.length ? '' : 'Enter a number first'; },
+    });
+    const { $, status } = kit;
     let data = { rules: [], depts: [], trunks: [] };
     let users = [];     // everything that can call out: users and system extensions
     let emergency = [];
     let emergencyLoaded = false;
     let ready = false;
-    let moving = false;
+    let tested = [];    // the rows of the CSV: one per number and route
 
     async function load() {
       ready = false;
-      $('status').textContent = 'Loading rules and users...';
+      status('Loading rules and users...');
       try {
         data = await loadOutbound(TRUNKS_TESTER);
         const notes = [];
@@ -1632,16 +2102,16 @@
         emergency = sosRules.filter((r, k) => sosRules.findIndex((x) => x.Id === r.Id) === k).sort(byPrio);
         data.rules = data.rules.filter((r) => !emergency.some((e) => e.Id === r.Id));
         emergencyLoaded = !!sos || emergency.length > 0;
-        const note = notes.map((n) => ' ' + n).join('');
         $('extlist').innerHTML = users.map((u) => `<option value="${esc(u.Number)}">${esc(u.name)}${u.kind ? ` (${u.kind})` : ''}</option>`).join('');
-        const keep = $('dept').value;
-        $('dept').innerHTML = '<option value="">From extension</option>' + data.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
-        $('dept').value = keep;
-        if ($('dept').selectedIndex < 0) $('dept').value = '';
+        kit.fill('dept', options(data.depts.map((d) => [d.id, d.name]), 'From extension'));
         ready = true;
-        $('status').textContent = 'Simulation, no call is placed. The trunk template or provider can still change the caller ID.' + note;
+        status('Simulation, no call is placed. The trunk template or provider can still change the caller ID.' + notes.map((n) => ' ' + n).join(''));
         run();
-      } catch (e) { $('status').textContent = 'Error: ' + e.message; }
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     // What one route does with a number: digits sent, caller ID and where that comes from
@@ -1652,7 +2122,7 @@
         : used.value === null ? `<span class="tx-muted">depends on ${used.from}</span>`
         : `<b>${esc(used.value)}</b> <span class="tx-muted">from ${used.from}</span>`;
       return { trunk, sources, used, callerId, name: esc(trunkName(x, data.trunks)),
-        dials: esc((x.Prepend || '') + num.slice(Number(x.StripDigits) || 0) + (x.Append || '')) };
+        dials: (x.Prepend || '') + num.slice(Number(x.StripDigits) || 0) + (x.Append || '') };
     }
 
     // All rules in the order 3CX checks them: emergency rules are forced, so they are always on top.
@@ -1686,7 +2156,7 @@
         if (trunk?.reformats) notes.push(`${trunk.name} has caller ID reformatting rules, so the number it sends can look different.`);
         if (user?.kind && used?.from !== 'outbound rule') notes.push(`If this ${user.kind} forwards an incoming call, the original caller's number may be sent instead, depending on the trunk settings.`);
         return `<div class="tx-r"><div class="tx-faint">${i ? 'then' : 'first'}</div><div class="tx-wrap"><b>${name}</b></div>
-          <div class="tx-wrap"><code>${dials}</code></div><div class="tx-wrap">${callerId}</div>
+          <div class="tx-wrap"><code>${esc(dials)}</code></div><div class="tx-wrap">${callerId}</div>
           ${sources.map((c) => `<div class="tx-wrap ${c === used && c.value ? 'tx-ok' : 'tx-faint'}">${esc(c.value === null ? c.why : c.value || '–')}</div>`).join('')}</div>`;
       }).join('');
       return `<div class="tx-list tx-cid" style="--cols:50px minmax(110px,1fr) minmax(120px,1fr) minmax(170px,1.5fr) repeat(4,minmax(95px,.9fr))">
@@ -1709,7 +2179,6 @@
       const canMove = picked && user && !user.kind && !currentIds.includes(picked);
       $('move').style.display = canMove ? '' : 'none';
       $('move').textContent = `Move user to ${pickedName}`;
-      $('move').disabled = moving;
       const who = ext && (user ? `${ext} ${user.name}${user.kind ? ` (${user.kind})` : ''}` : `${ext} (unknown extension, tested without department)`);
       const from = [who, picked ? `tested in ${pickedName}` : user && currentNames].filter(Boolean).join(', ');
       const ruleLabel = (t) => (!t ? 'no matching rule' : t.emergency ? `emergency rule: ${t.r.Name || t.r.Prefix}` : `rule ${data.rules.indexOf(t.r) + 1}: ${t.r.Name}`);
@@ -1718,14 +2187,20 @@
         ...emergency.map((r) => testRule(r, num, ext, ids, data.depts, true)),
         ...data.rules.map((r) => testRule(r, num, ext, ids, data.depts))];
 
+      tested = [];
       if (!nums.length) {
-        $('out').innerHTML = `<section class="tx-res"><h3>Enter a number to see which rule 3CX would use.</h3>${ruleList(testAll('', deptIds), null, '', ext, user)}</section>`;
+        kit.sync();
+        $('list').innerHTML = `<section class="tx-res"><h3>Enter a number to see which rule 3CX would use.</h3>${ruleList(testAll('', deptIds), null, '', ext, user)}</section>`;
         return;
       }
-      $('out').innerHTML = nums.map((num) => {
+      $('list').innerHTML = nums.map((num) => {
         const all = testAll(num, deptIds);
         const hit = all.find((t) => t.match);
         const routes = (hit?.r.Routes || []).filter(routeSet);
+        for (const x of routes.length ? routes : [null]) {
+          const { used, dials } = x ? routeInfo(x, num, ext, user) : {};
+          tested.push([num, ext, picked ? pickedName : user ? currentNames : '', hit ? hit.r.Name : 'no matching rule', x ? trunkName(x, data.trunks) : '', dials ?? '', used?.value ?? '', used?.from ?? '']);
+        }
         let compare = '';
         if (picked && user) {
           const now = testAll(num, currentIds).find((t) => t.match);
@@ -1740,125 +2215,130 @@
         return `<section class="tx-res"><h3>${esc(num)} <span class="tx-muted">${from ? 'from ' + esc(from) : 'no extension given'}</span></h3>${compare}${head}
           ${ruleList(all, hit, num, ext, user)}</section>`;
       }).join('');
+      kit.sync();
     }
 
-    // Move the user to the picked department, keeping the role. Reads the user again before and after,
-    // because the API does not document what happens to the other entries in Groups.
-    async function readUser(ext) {
-      const [u] = (await firstWorking(['Id,PrimaryGroupId', 'Id'].map((f) =>
-        `/Users?$filter=Number eq '${ext}'&$select=${f}&$expand=Groups($select=GroupId,Name;$expand=Rights($select=RoleName))`))).map(stripOdata);
-      if (!u) throw new Error('user not found');
-      return { ...u, shown: u.Groups.filter((g) => !isHiddenDept(g.Name)), hidden: u.Groups.filter((g) => isHiddenDept(g.Name)) };
-    }
-    async function moveUser() {
-      const user = users.find((u) => u.Number === $('ext').value.trim());
-      const target = data.depts.find((d) => d.id === Number($('dept').value));
-      if (!user || user.kind || !target || moving) return;
-      const say = (m) => { $('status').textContent = m; };
+    // --- Move the user to the picked department, keeping the role ---
+    $('move').onclick = async () => {
+      const user = users.find((u) => u.Number === $('ext').value.trim()), target = data.depts.find((d) => d.id === Number($('dept').value));
+      if (!user || user.kind || !target || kit.busy) return;
       const who = `${user.Number} ${user.name}`;
-      const names = (u) => u.shown.map((g) => g.Name).join(', ') || 'none';
-      moving = true;
-      run();
-      let sent = false;
-      let done = '';
-      try {
-        say('Reading the user...');
-        const u = await readUser(user.Number);
-        const role = u.shown[0]?.Rights?.RoleName;
-        if (u.shown.length > 1) return say(`${who} has a role in several departments. Change this in 3CX itself. Nothing was changed.`);
-        if (!role) return say(`The role of ${who} could not be read. Nothing was changed.`);
-        if (!confirm(`Move ${who} to ${target.name}?\n\nFrom: ${names(u)}\nTo: ${target.name}\nRole: ${role} (stays the same)\n\n` +
-          'This changes the user in 3CX. Office hours, holidays and what the user can see may change with it.')) return say('Not moved.');
-        say(`Moving ${who}...`);
-        const entry = (g) => (g.Rights?.RoleName ? { GroupId: g.GroupId, Rights: { RoleName: g.Rights.RoleName } } : { GroupId: g.GroupId });
-        sent = true;
-        await api(`/Users(${u.Id})`, { method: 'PATCH', body: JSON.stringify({
-          Id: u.Id, ...(u.PrimaryGroupId == null ? {} : { PrimaryGroupId: target.id }), Groups: [{ GroupId: target.id, Rights: { RoleName: role } }, ...u.hidden.map(entry)],
-        }) });
-        const after = await readUser(user.Number);
-        const ok = (after.PrimaryGroupId == null || after.PrimaryGroupId === target.id) && after.shown.length === 1 && after.shown[0].GroupId === target.id && after.shown[0].Rights?.RoleName === role;
-        done = ok ? `${who} is now in ${target.name}, role ${role}.`
-          : `Check ${who} in 3CX: the result is not as expected. Main department now: ${data.depts.find((d) => d.id === after.PrimaryGroupId)?.name || 'unknown'}. Role in: ${names(after)}. Role: ${after.shown[0]?.Rights?.RoleName || 'unknown'}.`;
-        $('dept').value = '';
-      } catch (e) {
-        done = `Error: ${e.message}` + (sent ? `\nCheck the department of ${who} in 3CX.` : '\nNothing was changed.');
-      } finally {
-        moving = false;
-        if (sent) await load();
-        else run();
-        if (done) say(done);
-      }
-    }
+      let now;
+      try { now = await readUserDept(user.Number); } catch (e) { return status(`Error: ${errorText(e)}\nNothing was changed.`); }
+      if (now.shown.length > 1) return status(`${who} has a role in several departments. Change this in 3CX itself. Nothing was changed.`);
+      if (!now.role) return status(`The role of ${who} could not be read. Nothing was changed.`);
+      if (!(await preview({
+        title: `Move ${who} to ${target.name}`, note: 'This changes the user in 3CX. Office hours, holidays and what the user can see may change with it.',
+        head: ['User', 'What', 'Now', 'New'], rows: [[who, 'Department', now.shown[0].Name, target.name], [who, 'Role', now.role, `${now.role} (stays the same)`]], action: 'Move', file: 'move-user',
+      }))) return;
+      const typed = { num: $('num').value, ext: $('ext').value };
+      await kit.batch({
+        title: `Move ${who}`, items: [user], noun: 'user', verb: 'Moving', done: `now in ${target.name}`, label: () => who,
+        fn: async (u, undo) => {
+          const { from, role, problem } = await moveUserDept(u.Number, target.id);
+          undo.add({ label: who, rows: [['Department', target.name, from.name]], fn: undoMoveDept(u.Number, from.id, target.id) });
+          return problem ? { state: 'warn', text: problem } : { text: `role ${role}` };
+        },
+        after: ([r]) => { if (r.state === 'ok') kit.setFilters(typed); },
+      });
+    };
+    $('csv').onclick = () => downloadCsv(`3cx-rule-test-${today()}.csv`, [['Number', 'From', 'Department', 'Rule', 'Trunk', 'Dials', 'Caller ID', 'Caller ID from'], ...tested]);
 
-    for (const r of ['num', 'ext']) $(r).oninput = run;
-    $('dept').onchange = run;
-    $('move').onclick = moveUser;
-    $('reload').onclick = load;
     load();
-    return { isDirty: () => moving };
+    return kit.handle();
   }
 
   // =====================================================================
   // Tool: User memberships (which queues / ring groups is a user in) + queue login/logout
   // =====================================================================
-  function mountMemberships(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, group" style="width:220px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
-        <label>Member of<select data-r="group" style="max-width:260px"></select></label>
+  let queueFeed = null; // the connection of the open tool (see openQueueFeed); Undo uses it too
+
+  // Log a user in to or out of one queue, and wait until the live status shows it
+  async function switchQueue(queueId, userId, on) {
+    if (!queueFeed || queueFeed.closed) throw new Error('no live connection to the queue: click Reload first');
+    const done = () => queueFeed?.state.get(queueId)?.get(userId) === on;
+    await queueFeed.send(pbRequest(132, [8, ...pbVarint(queueId), 16, ...pbVarint(userId), 24, on ? 1 : 0]));
+    if (!(await queueFeed.waitFor(done, 5000))) throw new Error('3CX did not confirm the change');
+  }
+  const queueStatusOf = (id) => entityFields(`/Users(${id})`, id, '?$select=Id,QueueStatus');
+
+  function mountMemberships(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'group', 'qs', 'filter'],
+      top: `${SEARCH_FILTER('number, name, group')}${DEPT_FILTER}
+        <label>Member of<select data-r="group" style="max-width:260px"><option value="">Anything</option></select></label>
         <label>Queue status<select data-r="qs"><option value="">Any</option><option value="LoggedIn">Logged in</option><option value="LoggedOut">Logged out</option></select></label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-sep"></span>
-        <button data-r="login">Log in to all queues</button>
-        <button data-r="logout">Log out of all queues</button>
-        <span class="tx-sep"></span>
-        <button data-r="qin">Log in to queue</button>
-        <button data-r="qout">Log out of queue</button>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot"><span data-r="status" class="tx-status"></span><span class="sp"></span><button data-r="reload">Reload</button></div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
-    let users = [], queueList = [], shown = [], selected = new Set(), hasStatus = false, busy = false, lastIdx = null;
-    // Login status per queue, from the web client connection (see openQueueFeed)
-    let feed = null, feedPromise = null, feedError = '', destroyed = false, renderTimer = null;
+        ${SHOW_FILTER()}`,
+      tools: `<button data-r="login">Log in to all queues</button><button data-r="logout">Log out of all queues</button>
+        <span class="tx-sep"></span><button data-r="qin">Log in to queue</button><button data-r="qout">Log out of queue</button>`,
+      render: () => render(), load, buttons: () => buttons(),
+    });
+    const { $, status } = kit;
+    let users = [], queueList = [], hasStatus = false;
+    const selected = new Set();
+    // Login status per queue, from the web client connection
+    let connecting = null, feedError = '', renderTimer = null;
+    const live = () => (queueFeed && !queueFeed.closed ? queueFeed : null);
 
     // One connection at a time; kept open while the tool is open, so the status stays live
     function connectFeed() {
-      if (feed && !feed.closed) return Promise.resolve();
-      feedPromise ||= openQueueFeed({
+      if (live()) return Promise.resolve();
+      connecting ||= openQueueFeed({
         onChange: () => { if (!renderTimer) renderTimer = setTimeout(() => { renderTimer = null; render(); }, 150); },
-        onClose: () => { feedError = 'The live status per queue stopped. Click Reload to reconnect.'; render(); status(feedError); },
+        onClose: () => { feedError = 'The live status per queue stopped. Click Reload to reconnect.'; render(); if (!kit.busy) status(feedError); },
       }).then((f) => {
-        if (destroyed) return f.close();
-        feed = f;
+        if (kit.closed) return f.close();
+        queueFeed = f;
         feedError = '';
-      }, (e) => { feed = null; feedError = 'Status per queue not available: ' + e.message; })
-        .finally(() => { feedPromise = null; });
-      return feedPromise;
+      }, (e) => { queueFeed = null; feedError = 'Status per queue not available: ' + e.message; })
+        .finally(() => { connecting = null; });
+      return connecting;
     }
 
     // true = logged in to this queue, false = logged out, null = unknown. A user who is logged out of all queues
     // (QueueStatus) takes no calls from any queue, whatever the queue itself says.
-    function inQueue(u, g) {
-      const on = feed?.state.get(g.id)?.get(u.id);
-      if (on === undefined) return null;
-      return on && u.queueStatus !== 'LoggedOut';
+    function inQueue(u, id) {
+      const on = queueFeed?.state.get(id)?.get(u.id);
+      return on === undefined ? null : on && u.queueStatus !== 'LoggedOut';
     }
 
     function feedSummary() {
-      if (!feed) return feedError || 'Loading the status per queue...';
-      const known = queueList.filter((g) => feed.state.has(g.Id)).length;
+      if (!queueFeed) return feedError || 'Loading the status per queue...';
+      const known = queueList.filter((g) => queueFeed.state.has(g.Id)).length;
       return `Status per queue (live) for ${known} of ${plural(queueList.length, 'queue')}` +
         (known < queueList.length ? '. You only see the status of queues you are an agent or manager of.' : '.');
     }
 
-    async function load(message) {
+    // A queue with a live status can be clicked: it logs the user in to or out of that queue only
+    const queueTag = (u, g) => {
+      const on = inQueue(u, g.id), name = `${esc(g.num)} ${esc(g.name)}`;
+      if (on === null) return `<span class="tx-tag" title="No live status: you are not an agent or manager of this queue">${name}</span>`;
+      const set = queueFeed.state.get(g.id).get(u.id); // the queue's own setting, without the overall status
+      const why = on ? 'Logged in to this queue' : !set ? 'Logged out of this queue' : 'Logged out of all queues (this queue itself is on)';
+      const click = !live() || kit.busy ? '' : set ? ' Click to log out of this queue.' : ' Click to log in to this queue.';
+      return `<span class="tx-tag" ${click ? `data-q="${esc(g.id)}"` : ''} title="${why}.${click}"><span class="tx-dot ${on ? 'on' : ''}"></span>${name}</span>`;
+    };
+    const names = (list) => list.map((g) => `${g.num} ${g.name}`).join(', ');
+    const none = '<span class="tx-faint">–</span>';
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.Number, empty: 'No users match the filters.',
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(140px,1fr)', val: (u) => u.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
+        { id: 'Queues', label: 'Queues', w: 'minmax(200px,1.8fr)', wrap: true, val: (u) => names(u.queues), title: () => '', html: (u) => u.queues.map((g) => queueTag(u, g)).join('') || none },
+        { id: 'Rings', label: 'Ring groups', w: 'minmax(180px,1.4fr)', wrap: true, val: (u) => names(u.rings), html: (u) => u.rings.map((g) => `<span class="tx-tag">${esc(g.num)} ${esc(g.name)}</span>`).join('') || none },
+        { id: 'Status', label: 'Queue status', w: '115px', val: (u) => ({ LoggedIn: 'logged in', LoggedOut: 'logged out' }[u.queueStatus] || ''),
+          html: (u) => ({ LoggedIn: '<span class="tx-badge new">logged in</span>', LoggedOut: '<span class="tx-badge off">logged out</span>' }[u.queueStatus] || '') },
+      ],
+      onClick: (e, u) => {
+        const tag = e.target.closest('[data-q]'), g = tag && queueList.find((x) => String(x.Id) === tag.dataset.q);
+        if (g) setQueueLogin(g, [u], !queueFeed?.state.get(g.Id)?.get(u.id));
+        return !!g;
+      },
+    });
+
+    async function load() {
       status('Loading users, queues and ring groups...');
       const feedReady = connectFeed(); // never rejects; the list does not wait for it
       try {
@@ -1867,7 +2347,7 @@
           firstWorking(groupQueries('Queues', 'Agents', 'Number')),
           firstWorking(groupQueries('RingGroups', 'Members', 'Number')),
         ]);
-        if (destroyed) return;
+        if (kit.closed) return '';
         const index = (groups, field) => {
           const m = new Map();
           groups.forEach((g) => (g[field] || []).forEach((x) => {
@@ -1881,169 +2361,114 @@
         queueList = queues;
         users = list.users.map((u) => ({ ...u, queues: q.get(u.Number) || [], rings: r.get(u.Number) || [] }));
         hasStatus = users.some((u) => u.queueStatus);
-        const fill = (el, html) => { const v = $(el).value; $(el).innerHTML = html; $(el).value = v; if ($(el).selectedIndex < 0) $(el).selectedIndex = 0; };
-        const opts = (gs) => gs.map((g) => `<option value="${esc(g.Number)}">${esc(g.Number)} ${esc(g.Name)}</option>`).join('');
-        fill('dept', '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join(''));
-        fill('group', `<option value="">Anything</option><option value="none">No queue or ring group</option>
+        const opts = (gs) => options(gs.map((g) => [g.Number, `${g.Number} ${g.Name}`]));
+        kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
+        kit.fill('group', `<option value="">Anything</option><option value="none">No queue or ring group</option>
           <optgroup label="Queues">${opts(queues)}</optgroup><optgroup label="Ring groups">${opts(rings)}</optgroup>`);
-        selected = new Set([...selected].filter((n) => users.some((u) => u.Number === n)));
-        lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
+        for (const n of selected) if (!users.some((u) => u.Number === n)) selected.delete(n);
         const summary = () => `${plural(users.length, 'user')}, ${plural(queues.length, 'queue')}, ${plural(rings.length, 'ring group')}.` +
           (hasStatus ? '' : ' This 3CX version does not return a queue status, so login and logout are off.') + '\n' + feedSummary();
-        $('qs').disabled = !hasStatus && !feed;
+        const first = summary();
         render();
-        status(message || summary());
-        await feedReady;
-        if (destroyed) return;
-        $('qs').disabled = !hasStatus && !feed;
-        render();
-        if (!message) status(summary());
-      } catch (e) { status('Error: ' + e.message); }
+        status(first);
+        feedReady.then(() => {
+          if (kit.closed) return;
+          render();
+          if ($('status').textContent === first) status(summary());
+        });
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase(), dept = $('dept').value, group = $('group').value, qs = $('qs').value;
+      if (kit.closed) return;
+      const match = kit.matcher($('search').value), dept = $('dept').value, group = $('group').value, qs = $('qs').value, f = $('filter').value;
+      kit.able('qs', hasStatus || !!queueFeed);
       // With a queue picked under "Member of", the queue status filter looks at that queue only
-      const fq = feed && queueList.find((g) => String(g.Number) === group);
-      const byQueue = fq && feed.state.has(fq.Id) ? { id: fq.Id } : null;
-      shown = users.filter((u) => {
+      const q = queueFeed && queueList.find((g) => String(g.Number) === group), byQueue = q && queueFeed.state.has(q.Id) ? q.Id : null;
+      L.draw(users.filter((u) => {
         const all = [...u.queues, ...u.rings];
-        if (q && !q.split(/\s+/).every((w) => `${u.Number} ${u.name} ${all.map((g) => `${g.num} ${g.name}`).join(' ')}`.toLowerCase().includes(w))) return false;
+        if (!match(u.Number, () => `${u.Number} ${u.name} ${names(all)}`)) return false;
         if (dept && !u.depts.some((d) => d.id === dept)) return false;
         if (group === 'none' ? all.length : group && !all.some((g) => g.num === group)) return false;
+        if (f === 'sel' && !selected.has(u.Number)) return false;
         if (!qs) return true;
-        if (byQueue) { const on = inQueue(u, byQueue); return on !== null && on === (qs === 'LoggedIn'); }
-        return u.queueStatus === qs;
-      });
-      const tags = (gs) => gs.map((g) => `<span class="tx-tag">${esc(g.num)} ${esc(g.name)}</span>`).join('') || '<span class="tx-faint">–</span>';
-      // A queue with a live status can be clicked: it logs the user in to or out of that queue only
-      const queueTags = (u) => u.queues.map((g) => {
-        const on = inQueue(u, g);
-        if (on === null) return `<span class="tx-tag" title="No live status: you are not an agent or manager of this queue">${esc(g.num)} ${esc(g.name)}</span>`;
-        const set = feed.state.get(g.id).get(u.id); // the queue's own setting, without the overall status
-        const why = on ? 'Logged in to this queue' : !set ? 'Logged out of this queue' : 'Logged out of all queues (this queue itself is on)';
-        const click = feed.closed || busy ? '' : set ? ' Click to log out of this queue.' : ' Click to log in to this queue.';
-        return `<span class="tx-tag" ${click ? `data-q="${esc(g.id)}"` : ''} title="${why}.${click}"><span class="tx-dot ${on ? 'on' : ''}"></span>${esc(g.num)} ${esc(g.name)}</span>`;
-      }).join('') || '<span class="tx-faint">–</span>';
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 70px minmax(140px,1fr) minmax(110px,.8fr) minmax(200px,1.8fr) minmax(180px,1.4fr) 110px');
-      list.innerHTML = `<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Queues</div><div>Ring groups</div><div>Queue status</div></div>` +
-        (shown.map((u) => {
-          const s = selected.has(u.Number), d = u.depts.map((x) => x.name).join(', ');
-          const st = u.queueStatus === 'LoggedIn' ? '<span class="tx-badge new">logged in</span>' : u.queueStatus === 'LoggedOut' ? '<span class="tx-badge off">logged out</span>' : '';
-          return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-n="${esc(u.Number)}">
-            <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
-            <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
-            <div class="tx-wrap">${queueTags(u)}</div><div class="tx-wrap">${tags(u.rings)}</div><div>${st}</div></div>`;
-        }).join('') || '<div class="tx-empty">No users match the filters.</div>');
-      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
-      for (const r of ['login', 'logout']) $(r).disabled = !selected.size || !hasStatus || busy;
-      // Log in to / out of one queue: the queue picked under "Member of", only with its live status
-      const pq = queueList.find((g) => String(g.Number) === group);
-      const why = !pq ? 'Pick a queue under Member of first, or click a queue in the list.'
-        : !feed || feed.closed ? feedError || 'Waiting for the live status per queue...'
-        : !byQueue ? `There is no live status for queue ${pq.Number}: you are not an agent or manager of it.` : '';
-      $('qin').textContent = pq ? `Log in to ${pq.Number}` : 'Log in to queue';
-      $('qout').textContent = pq ? `Log out of ${pq.Number}` : 'Log out of queue';
-      $('qin').title = why || `Log the selected users in to queue ${pq.Number} ${pq.Name || ''}; their other queues stay as they are`;
-      $('qout').title = why || `Log the selected users out of queue ${pq.Number} ${pq.Name || ''}; their other queues stay as they are`;
-      for (const r of ['qin', 'qout']) $(r).disabled = !!why || !selected.size || busy;
-      $('reload').disabled = busy;
+        return byQueue === null ? u.queueStatus === qs : inQueue(u, byQueue) === (qs === 'LoggedIn');
+      }), users.length);
     }
 
-    // Log users in to or out of one queue, over the web client connection. Each change counts as done once the
-    // live status shows it. picked: the users to change (the selection, or the user whose queue was clicked).
-    async function setQueueLogin(g, picked, on) {
-      if (!g || !feed || feed.closed || !feed.state.has(g.Id) || busy) return;
-      const word = on ? 'in to' : 'out of';
-      const name = `${g.Number} ${g.Name || ''}`.trim();
-      const agents = () => feed?.state.get(g.Id);
-      const members = picked.filter((u) => u.queues.some((x) => x.id === g.Id));
-      const todo = members.filter((u) => agents()?.get(u.id) !== on);
-      const skipped = picked.length - members.length;
-      if (!todo.length) return alert(`Nothing to do: the selected users are already logged ${word} queue ${name}` + (skipped ? ' or are not in it.' : '.'));
-      const ask = picked.length === 1
-        ? `Log ${todo[0].Number} ${todo[0].name} ${word} queue ${name}? Their other queues stay as they are.`
-        : `Log ${plural(todo.length, 'user')} ${word} queue ${name}? Their other queues stay as they are.` +
-          (skipped ? `\n${plural(skipped, 'selected user')} not in this queue will be skipped.` : '') +
-          `\n\n${todo.map((u) => `${u.Number} ${u.name}`).join('\n')}`;
-      if (!confirm(ask)) return;
-      busy = true;
-      render();
-      const errors = [];
-      for (let i = 0; i < todo.length; i++) {
-        const u = todo[i];
-        status(`Logging ${word} ${g.Number} ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
-        try {
-          await feed.send(pbRequest(132, [8, ...pbVarint(g.Id), 16, ...pbVarint(u.id), 24, on ? 1 : 0]));
-          if (!(await feed.waitFor(() => agents()?.get(u.id) === on, 5000))) errors.push(`${u.Number}: 3CX did not confirm the change.`);
-        } catch (e) { errors.push(`${u.Number}: ${e.message}`); }
+    const pickedQueue = () => queueList.find((g) => String(g.Number) === $('group').value);
+    function buttons() {
+      for (const r of ['login', 'logout']) $(r).disabled = !selected.size || !hasStatus;
+      // Log in to / out of one queue: the queue picked under "Member of", only with its live status
+      const g = pickedQueue(), name = g ? `${g.Number} ${g.Name || ''}`.trim() : '';
+      const why = !g ? 'Pick a queue under Member of first, or click a queue in the list.'
+        : !live() ? feedError || 'Waiting for the live status per queue...'
+        : !queueFeed.state.has(g.Id) ? `There is no live status for queue ${g.Number}: you are not an agent or manager of it.` : '';
+      for (const [r, word] of [['qin', 'in to'], ['qout', 'out of']]) {
+        $(r).textContent = g ? `Log ${word} ${g.Number}` : `Log ${word} queue`;
+        $(r).title = why || `Log the selected users ${word} queue ${name}; their other queues stay as they are`;
+        $(r).disabled = !!why || !selected.size;
       }
-      busy = false;
-      await load('Checking...'); // the overall queue status (XAPI) can change with it
-      if ($('status').textContent.startsWith('Error')) return;
-      // Report what 3CX now shows, not what was sent
-      const done = todo.filter((t) => agents()?.get(t.id) === on);
-      const allOut = done.filter((t) => users.find((u) => u.Number === t.Number)?.queueStatus === 'LoggedOut').length;
-      status(`${done.length} of ${plural(todo.length, 'user')} now logged ${word} queue ${name}.` +
-        (on && allOut ? ` ${allOut} of them still ${allOut === 1 ? 'shows' : 'show'} as logged out of all queues in the Queue status column.` : '') +
-        (errors.length ? `\n${errors.join('\n')}` : ''));
+    }
+
+    const person = (u) => `${u.Number} ${u.name}`.trim();
+    // Log users in to or out of one queue, over the web client connection. picked: the users to change (the selection,
+    // or the user whose queue was clicked).
+    async function setQueueLogin(g, picked, on) {
+      if (!g || !live() || !queueFeed.state.has(g.Id) || kit.busy) return;
+      const word = on ? 'in to' : 'out of', name = `${g.Number} ${g.Name || ''}`.trim();
+      const members = picked.filter((u) => u.queues.some((x) => x.id === g.Id));
+      const todo = members.filter((u) => queueFeed.state.get(g.Id).get(u.id) !== on), skipped = picked.length - members.length;
+      if (!todo.length) return tell('Nothing to do', `The selected users are already logged ${word} queue ${name}${skipped ? ' or are not in it.' : '.'}`);
+      const stay = 'Their other queues stay as they are.';
+      if (picked.length === 1) { if (!(await ask(`Log ${word} queue ${name}`, `Log ${person(todo[0])} ${word} queue ${name}? ${stay}`, `Log ${on ? 'in' : 'out'}`))) return; }
+      else if (!(await preview({
+        title: `Log ${plural(todo.length, 'user')} ${word} queue ${name}`, note: stay, warn: [skipped && `${plural(skipped, 'selected user')} not in this queue will be skipped.`],
+        head: ['Number', 'Name', 'Now', 'New'], rows: todo.map((u) => [u.Number, u.name, `logged ${on ? 'out' : 'in'}`, `logged ${on ? 'in' : 'out'}`]), action: `Log ${on ? 'in' : 'out'}`, file: 'queue-login',
+      }))) return;
+      await kit.batch({
+        title: `Log ${word} queue ${name}`, items: todo, noun: 'user', verb: `Logging ${word} ${g.Number}`, done: `now logged ${word} queue ${name}`, label: person, key: (u) => u.Number,
+        fn: async (u, undo) => {
+          await switchQueue(g.Id, u.id, on);
+          undo.add({ key: u.Number, label: person(u), rows: [[`Queue ${name}`, `logged ${on ? 'in' : 'out'}`, `logged ${on ? 'out' : 'in'}`]], fn: async () => {
+            if (queueFeed?.state.get(g.Id)?.get(u.id) === !on) throw new Error('changed after this run, so it is left as it is');
+            await switchQueue(g.Id, u.id, !on);
+          } });
+          // The overall queue status can change with it
+          return on && u.queueStatus === 'LoggedOut' && (await queueStatusOf(u.id).read()).QueueStatus === 'LoggedOut'
+            ? { state: 'warn', text: 'logged in to this queue, but still logged out of all queues in the Queue status column, so without calls' } : {};
+        },
+      });
     }
 
     async function setStatus(value) {
-      const word = value === 'LoggedIn' ? 'in' : 'out';
+      const word = value === 'LoggedIn' ? 'in' : 'out', other = value === 'LoggedIn' ? 'out' : 'in';
       const todo = users.filter((u) => selected.has(u.Number) && u.queues.length && u.queueStatus !== value);
-      if (!todo.length) return alert(`Nothing to do: the selected users are already logged ${word} or are not in a queue.`);
-      if (!confirm(`Log ${word} ${plural(todo.length, 'user')}? This applies to all queues of each user.\n\n${todo.map((u) => `${u.Number} ${u.name}`).join('\n')}`)) return;
-      busy = true;
-      render();
-      const errors = [];
-      for (let i = 0; i < todo.length; i++) {
-        const u = todo[i];
-        status(`Logging ${word} ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
-        try { await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, QueueStatus: value }) }); }
-        catch (e) { errors.push(`${u.Number}: ${e.message}`); }
-      }
-      busy = false;
-      await load('Checking...');
-      // Report what 3CX now returns, not what was sent
-      const ok = todo.filter((t) => users.find((u) => u.Number === t.Number)?.queueStatus === value).length;
-      if ($('status').textContent.startsWith('Error')) return;
-      status(`${ok} of ${plural(todo.length, 'user')} now logged ${word}.` + (errors.length ? `\n${errors.join('\n')}` : ''));
+      if (!todo.length) return tell('Nothing to do', `The selected users are already logged ${word} or are not in a queue.`);
+      if (!(await preview({
+        title: `Log ${word} ${plural(todo.length, 'user')}`, note: 'This applies to all queues of each user.',
+        head: ['Number', 'Name', 'Queues', 'Now', 'New'], rows: todo.map((u) => [u.Number, u.name, names(u.queues), `logged ${other}`, `logged ${word}`]), action: `Log ${word}`, file: 'queue-login',
+      }))) return;
+      await kit.batch({
+        title: `Log ${word}, all queues`, items: todo, noun: 'user', verb: `Logging ${word}`, done: `now logged ${word}`, label: person, key: (u) => u.Number,
+        fn: (u, undo) => writeFields({
+          undo, key: u.Number, label: person(u), rows: [['All queues', `logged ${word}`, `logged ${other}`]],
+          target: queueStatusOf(u.id), sent: { QueueStatus: value }, name: () => 'the queue status',
+        }),
+      });
     }
 
-    $('list').addEventListener('click', (e) => {
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const tag = e.target.closest('[data-q]');
-      if (tag) { // a queue of this user: log in to or out of that queue only
-        const u = users.find((x) => x.Number === row.dataset.n), g = queueList.find((x) => String(x.Id) === tag.dataset.q);
-        if (u && g) setQueueLogin(g, [u], !feed?.state.get(g.Id)?.get(u.id));
-        return;
-      }
-      const idx = shown.findIndex((u) => u.Number === row.dataset.n);
-      const on = !selected.has(row.dataset.n);
-      const [a, b] = e.shiftKey && lastIdx !== null ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shown[i].Number) : selected.delete(shown[i].Number);
-      lastIdx = idx;
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'group', 'qs']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.Number)); render(); };
-    $('selnone').onclick = () => { selected.clear(); render(); };
     $('login').onclick = () => setStatus('LoggedIn');
     $('logout').onclick = () => setStatus('LoggedOut');
-    const pickedQueue = () => queueList.find((x) => String(x.Number) === $('group').value);
     const selectedUsers = () => users.filter((u) => selected.has(u.Number));
     $('qin').onclick = () => setQueueLogin(pickedQueue(), selectedUsers(), true);
     $('qout').onclick = () => setQueueLogin(pickedQueue(), selectedUsers(), false);
-    $('reload').onclick = () => load();
     load();
-    return {
-      isDirty: () => busy,
-      destroy: () => { destroyed = true; clearTimeout(renderTimer); feed?.close(); },
-    };
+    return kit.handle({ destroy: () => { clearTimeout(renderTimer); queueFeed?.close(); queueFeed = null; } });
   }
 
   // =====================================================================
@@ -2064,110 +2489,102 @@
   // Identity of a holiday across departments: name + dates (department copies may have their own Id)
   const holidayKey = (h) => `${String(h.Name || '').trim().toLowerCase()}|${holidayDate(h)}`;
 
-  function mountHolidays(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search holidays
-          <input data-r="hsearch" placeholder="name or date" style="min-width:200px">
-        </label>
-        <label>Filter departments
-          <input data-r="dsearch" placeholder="department name" style="min-width:200px">
-        </label>
-      </div>
-      <div class="tx-tools">
-        <span class="tx-muted">Copy holidays from</span>
-        <select data-r="src" style="min-width:180px"></select>
+  // Change the holidays of one department. add: holidays to have, del: keys of those to remove; the others stay as they are.
+  // Resolves { added, removed, wrong }: what was really changed, and what 3CX did not take over.
+  async function changeHolidays(id, add, del) {
+    const read = async () => stripOdata(await api(`/Groups(${id})?$select=Id&$expand=OfficeHolidays`)).OfficeHolidays || [];
+    const cur = await read(), have = new Set(cur.map(holidayKey)), out = new Set(del);
+    const added = add.filter((h) => !have.has(holidayKey(h))), removed = cur.filter((h) => out.has(holidayKey(h)));
+    const fresh = (h) => { const { Id, Group, ...rest } = h; return rest; }; // a new entry for this department
+    if (added.length || removed.length) await api(`/Groups(${id})`, patchOf(id, { OfficeHolidays: [...cur.filter((h) => !out.has(holidayKey(h))), ...added.map(fresh)] }));
+    const now = new Set((await read()).map(holidayKey));
+    return { added, removed, wrong: [...added.filter((h) => !now.has(holidayKey(h))), ...removed.filter((h) => now.has(holidayKey(h)))].map((h) => h.Name || holidayDate(h)) };
+  }
+
+  function mountHolidays(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['hsearch', 'dsearch', 'filter'],
+      top: `<label>Search holidays<input data-r="hsearch" placeholder="name or date" style="min-width:200px"></label>
+        <label>Search departments<input data-r="dsearch" placeholder="department name" style="min-width:200px"></label>
+        <label>Departments<select data-r="filter"><option value="all">All</option><option value="changed">Changes only</option><option value="sel">Ticked only</option></select></label>`,
+      tools: `<span class="tx-muted">Copy holidays from</span><select data-r="src" style="min-width:180px"></select>
         <span class="tx-muted">to ticked departments:</span>
         <select data-r="mode"><option value="merge">Merge (add missing)</option><option value="replace">Replace</option></select>
-        <button data-r="copy">Apply</button>
-        <span style="width:12px"></span>
-        <button data-r="tickall">Tick visible departments</button>
-        <button data-r="ticknone">Untick all</button>
-        <button data-r="revert">Undo changes</button>
-        <span class="sp"></span>
-        <span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-scroll" data-r="matrix"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span>
-        <span class="sp"></span>
-        <span class="tx-muted">Click a cell to toggle · <b>+</b>/<b>−</b> on a row applies to ticked departments</span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        <button data-r="copy">Apply</button><span class="tx-sep"></span>
+        <button data-r="tickall">Tick visible departments</button><button data-r="ticknone">Untick all</button><button data-r="revert">Discard changes</button>`,
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load, dirty: () => changes().length > 0,
+      buttons: () => {
+        const ch = changes();
+        $('counts').textContent = `${vRows.length} holidays · ${vDepts.length} departments · ${targets.size} ticked · ${plural(ch.length, 'department')} changed`;
+        $('copy').disabled = !targets.size;
+        $('copy').title = targets.size ? '' : 'Tick the target departments in the header first';
+        $('revert').disabled = $('save').disabled = !ch.length;
+      },
+    });
+    const { $, status } = kit;
     let depts = []; // { id, name, items: [], byKey: Map }
     let rowsMap = new Map(); // key -> { key, item, global }
     let rows = [];
-    let orig = {};
-    let sel = {};
+    let orig = {}, sel = {}; // department id -> Set of holiday keys: what 3CX has, and what it should be
     let targets = new Set();
-    let vDepts = [];
+    let vDepts = [], vRows = [];
 
     const changes = () => depts
       .map((d) => ({ d, add: [...sel[d.id]].filter((k) => !orig[d.id].has(k)), del: [...orig[d.id]].filter((k) => !sel[d.id].has(k)) }))
       .filter((c) => c.add.length || c.del.length);
 
-    async function load() {
+    // The changes that are not saved stay; fresh: drop them
+    async function load(fresh = false) {
       try {
         status('Loading departments and holidays...');
+        const keep = fresh ? [] : changes();
         // All holiday fields are needed: saving replaces a department's complete list
         const data = await getAll(`/Groups?$select=Id,Name&$expand=OfficeHolidays&$filter=${NO_FAVORITES}&$orderby=Name`);
         let globals = [];
         try {
           globals = await getAll('/Holidays?$select=Name,IsRecurrent,HolidayPrompt,Day,Month,Year,DayEnd,MonthEnd,YearEnd,TimeOfStartDate,TimeOfEndDate');
         } catch { /* global list optional */ }
-
         depts = data.map((g) => {
           const items = stripOdata(g.OfficeHolidays || []);
           return { id: g.Id, name: g.Name || '#' + g.Id, items, byKey: new Map(items.map((h) => [holidayKey(h), h])) };
         }).sort((a, b) => cmp(a.name, b.name));
-
+        const before = rowsMap;
         rowsMap = new Map();
         stripOdata(globals).forEach((h) => { const k = holidayKey(h); if (!rowsMap.has(k)) rowsMap.set(k, { key: k, item: h, global: true }); });
         depts.forEach((d) => d.items.forEach((h) => { const k = holidayKey(h); if (!rowsMap.has(k)) rowsMap.set(k, { key: k, item: h, global: false }); }));
-        rows = [...rowsMap.values()].sort((a, b) => cmp(holidaySort(a.item), holidaySort(b.item)) || cmp(a.item.Name, b.item.Name));
-
         orig = {}; sel = {};
         depts.forEach((d) => { orig[d.id] = new Set(d.byKey.keys()); sel[d.id] = new Set(orig[d.id]); });
+        for (const c of keep) {
+          if (!sel[c.d.id]) continue;
+          c.add.forEach((k) => { if (!rowsMap.has(k)) rowsMap.set(k, before.get(k)); sel[c.d.id].add(k); });
+          c.del.forEach((k) => sel[c.d.id].delete(k));
+        }
+        rows = [...rowsMap.values()].sort((a, b) => cmp(holidaySort(a.item), holidaySort(b.item)) || cmp(a.item.Name, b.item.Name));
         targets = new Set([...targets].filter((id) => depts.some((d) => String(d.id) === id)));
-
-        const keepSrc = $('src').value;
-        $('src').innerHTML = depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)} (${d.items.length})</option>`).join('');
-        if (keepSrc && depts.some((d) => String(d.id) === keepSrc)) $('src').value = keepSrc;
-
-        const note = $('note');
-        if (!globals.length) {
-          note.style.display = 'block';
-          note.textContent = 'No global holiday list could be read; only holidays already used by a department are shown.';
-        } else note.style.display = 'none';
-
+        kit.fill('src', options(depts.map((d) => [d.id, `${d.name} (${d.items.length})`])));
+        kit.note(globals.length ? '' : 'No global holiday list could be read; only holidays already used by a department are shown.');
         render();
-        status(`Loaded ${depts.length} departments, ${rows.length} holidays.`);
+        status(`${plural(depts.length, 'department')}, ${plural(rows.length, 'holiday')}. Click a cell to add or remove a holiday; + and − on a row do that for the ticked departments.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
     function render() {
-      const hq = $('hsearch').value.trim().toLowerCase();
-      const dq = $('dsearch').value.trim().toLowerCase();
-      const vRows = rows.filter((r) => !hq || `${r.item.Name} ${holidayDate(r.item)}`.toLowerCase().includes(hq));
-      vDepts = depts.filter((d) => !dq || d.name.toLowerCase().includes(dq));
-
-      const m = $('matrix');
-      const html = [];
-      html.push('<div class="mh corner">Holiday \\ Department</div>');
+      const hq = $('hsearch').value.trim().toLowerCase(), dq = $('dsearch').value.trim().toLowerCase(), f = $('filter').value;
+      const changed = new Set(changes().map((c) => c.d));
+      vRows = rows.filter((r) => !hq || `${r.item.Name} ${holidayDate(r.item)}`.toLowerCase().includes(hq));
+      vDepts = depts.filter((d) => (!dq || d.name.toLowerCase().includes(dq)) && (f === 'sel' ? targets.has(String(d.id)) : f === 'changed' ? changed.has(d) : true));
+      const html = ['<div class="mh corner">Holiday \\ Department</div>'];
       for (const d of vDepts) {
-        const id = String(d.id);
-        const a = [...sel[d.id]].filter((k) => !orig[d.id].has(k)).length;
-        const r = [...orig[d.id]].filter((k) => !sel[d.id].has(k)).length;
+        const id = String(d.id), n = sel[d.id].size;
+        const a = [...sel[d.id]].filter((k) => !orig[d.id].has(k)).length, r = [...orig[d.id]].filter((k) => !sel[d.id].has(k)).length;
         html.push(`<div class="mh ${targets.has(id) ? 'tgt' : ''}" title="${esc(d.name)}">
           <label><input type="checkbox" data-tgt="${esc(id)}" ${targets.has(id) ? 'checked' : ''}><span class="n">${esc(d.name)}</span></label>
-          <small>${sel[d.id].size} holiday${sel[d.id].size === 1 ? '' : 's'}${a || r ? ` · +${a}/−${r}` : ''}</small></div>`);
+          <small>${plural(n, 'holiday')}${a || r ? ` · +${a}/−${r}` : ''}</small></div>`);
       }
       for (const row of vRows) {
         const h = row.item;
@@ -2182,90 +2599,75 @@
           html.push(`<div class="mc ${cls} ${targets.has(String(d.id)) ? 'tgtcol' : ''}" data-d="${esc(d.id)}" data-k="${esc(row.key)}">${s ? '✓' : o ? '✕' : ''}</div>`);
         }
       }
-      if (!vRows.length) html.push(`<div class="tx-empty" style="grid-column:1/-1">No holidays found.</div>`);
-      m.innerHTML = `<div class="tx-matrix">${html.join('')}</div>`;
-      m.firstChild.style.setProperty('--cols', `minmax(240px,300px) repeat(${vDepts.length}, minmax(110px,140px))`);
-
-      const ch = changes();
-      $('counts').textContent = `${vRows.length} holidays · ${vDepts.length} departments · ${targets.size} ticked · ${ch.length} department(s) changed`;
-      $('save').disabled = !ch.length;
+      if (!vRows.length) html.push('<div class="tx-empty" style="grid-column:1/-1">No holidays found.</div>');
+      $('list').innerHTML = `<div class="tx-matrix">${html.join('')}</div>`;
+      $('list').firstChild.style.setProperty('--cols', `minmax(240px,300px) repeat(${vDepts.length}, minmax(110px,140px))`);
+      kit.sync();
     }
 
     const findDept = (id) => depts.find((d) => String(d.id) === String(id));
     const targetDepts = () => depts.filter((d) => targets.has(String(d.id)));
 
-    $('matrix').addEventListener('click', (e) => {
+    $('list').addEventListener('click', (e) => {
+      if (kit.busy) return;
       const tgt = e.target.closest('[data-tgt]');
       if (tgt) { const id = tgt.dataset.tgt; tgt.checked ? targets.add(id) : targets.delete(id); return render(); }
-      const add = e.target.closest('[data-radd]');
-      const del = e.target.closest('[data-rdel]');
+      const add = e.target.closest('[data-radd]'), del = e.target.closest('[data-rdel]');
       if (add || del) {
         const list = targetDepts();
-        if (!list.length) return alert('Tick one or more departments in the header first.');
+        if (!list.length) return tell('No departments ticked', 'Tick one or more departments in the header first.');
         const k = (add || del).dataset[add ? 'radd' : 'rdel'];
         list.forEach((d) => (add ? sel[d.id].add(k) : sel[d.id].delete(k)));
         return render();
       }
       const cell = e.target.closest('.mc');
       if (cell) {
-        const d = findDept(cell.dataset.d);
-        const k = cell.dataset.k;
-        sel[d.id].has(k) ? sel[d.id].delete(k) : sel[d.id].add(k);
+        const set = sel[cell.dataset.d], k = cell.dataset.k;
+        if (!set.delete(k)) set.add(k);
         render();
       }
     });
 
     $('copy').onclick = () => {
-      const src = findDept($('src').value);
-      const list = targetDepts().filter((d) => d !== src);
-      if (!src) return;
-      if (!list.length) return alert('Tick the target departments in the header first.');
+      const src = findDept($('src').value), list = targetDepts().filter((d) => d !== src);
+      if (!src || !list.length) return tell('No departments ticked', 'Tick the target departments in the header first.');
       const replace = $('mode').value === 'replace';
       list.forEach((d) => {
         if (replace) sel[d.id] = new Set(sel[src.id]);
         else sel[src.id].forEach((k) => sel[d.id].add(k));
       });
       render();
-      status(`${replace ? 'Replaced' : 'Merged'} holidays of ${src.name} into ${list.length} department(s). Review and click Save.`);
+      status(`${replace ? 'Replaced' : 'Merged'} holidays of ${src.name} into ${plural(list.length, 'department')}. Check them and click Save.`);
     };
     $('tickall').onclick = () => { vDepts.forEach((d) => targets.add(String(d.id))); render(); };
     $('ticknone').onclick = () => { targets.clear(); render(); };
     $('revert').onclick = () => { depts.forEach((d) => { sel[d.id] = new Set(orig[d.id]); }); render(); };
-    $('hsearch').oninput = render;
-    $('dsearch').oninput = render;
-    $('reload').onclick = () => {
-      if (changes().length && !confirm('Unsaved changes will be lost. Reload?')) return;
-      load();
-    };
+    $('csv').onclick = () => downloadCsv(`3cx-holidays-${today()}.csv`, [['Holiday', 'Date', ...vDepts.map((d) => d.name)],
+      ...vRows.map((r) => [r.item.Name, holidayDate(r.item), ...vDepts.map((d) => (sel[d.id].has(r.key) ? 'yes' : ''))])]);
 
     $('save').onclick = async () => {
-      const ch = changes();
-      if (!ch.length) return;
-      const name = (k) => rowsMap.get(k)?.item.Name || k;
-      const msg = ch.map((c) => `${c.d.name}: ${c.add.length ? '+' + c.add.map(name).join(', +') : ''}${c.add.length && c.del.length ? '  ' : ''}${c.del.length ? '−' + c.del.map(name).join(', −') : ''}`).join('\n');
-      if (!confirm(`Save holiday changes for ${ch.length} department(s)?\n\n${msg}`)) return;
-      $('save').disabled = true;
-      const errors = [];
-      for (let i = 0; i < ch.length; i++) {
-        const d = ch[i].d;
-        status(`Saving ${i + 1}/${ch.length}: ${d.name}`);
-        const items = [...sel[d.id]].map((k) => {
-          if (d.byKey.has(k)) return d.byKey.get(k); // keep this department's own entry as-is
-          const row = rowsMap.get(k);
-          const c = stripOdata(JSON.parse(JSON.stringify(row.item)));
-          delete c.Id; // new entry for this department
-          delete c.Group;
-          return c;
-        });
-        try { await api(`/Groups(${d.id})`, { method: 'PATCH', body: JSON.stringify({ Id: d.id, OfficeHolidays: items }) }); }
-        catch (e) { errors.push(`${d.name}: ${e.message}`); }
-      }
-      await load();
-      status(errors.length ? `Saved ${ch.length - errors.length}/${ch.length}. Errors:\n${errors.join('\n')}` : `Saved holidays for ${ch.length} department(s).`);
+      const todo = changes();
+      if (!todo.length || kit.busy) return;
+      const line = (h) => `${h.Name || '(no name)'} (${holidayDate(h)})`, of = (k) => rowsMap.get(k).item;
+      if (!(await preview({
+        title: `Change the holidays of ${plural(todo.length, 'department')}`, head: ['Department', 'Holiday', 'Date', 'Now', 'New'], action: 'Save', file: 'holidays',
+        rows: todo.flatMap((c) => [...c.add.map((k) => [c.d.name, of(k).Name, holidayDate(of(k)), '', 'added']), ...c.del.map((k) => [c.d.name, of(k).Name, holidayDate(of(k)), 'has it', 'removed'])]),
+      }))) return;
+      await kit.batch({
+        title: 'Department holidays', items: todo, noun: 'department', done: 'saved', rest: 'What was not saved is still marked.', label: (c) => c.d.name,
+        fn: async (c, undo) => {
+          const r = await changeHolidays(c.d.id, c.add.map(of), c.del);
+          undo.add({
+            label: c.d.name, rows: [...r.added.map((h) => [line(h), 'added', 'removed']), ...r.removed.map((h) => [line(h), 'removed', 'added'])],
+            fn: async () => { const b = await changeHolidays(c.d.id, r.removed, r.added.map(holidayKey)); if (b.wrong.length) throw new Error(`3CX did not put back: ${b.wrong.join(', ')}`); },
+          });
+          return r.wrong.length ? { state: 'warn', text: `3CX did not take over: ${r.wrong.join(', ')}` } : { text: [r.added.length && `+${r.added.length}`, r.removed.length && `−${r.removed.length}`].filter(Boolean).join(' / ') };
+        },
+      });
     };
 
     load();
-    return { isDirty: () => changes().length > 0 };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -2291,50 +2693,82 @@
   const tplKey = (name) => String(name || '').toLowerCase().replace(/(\.ph)?\.xml$/, '');
   const TEMPLATE_QUERY = '/PhoneTemplates?$select=Id,XferTypeEnabled,' + PHONE_SETTINGS.filter((s) => s.list).map((s) => s.list).join(',');
 
-  function mountPhones(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, model, MAC, value" style="width:250px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+  const macKey = (m) => String(m || '').replace(/[^0-9a-f]/gi, '').toUpperCase();
+  // The settings of one phone of a user, for writeFields. raw: the phone as it was loaded, or only its MacAddress. The
+  // user's whole phone list goes back: a phone left out could be removed from the user.
+  function phoneSettings(userId, raw) {
+    let list = [];
+    const find = () => list.find((x) => (raw.Id != null ? x.Id === raw.Id : !!raw.MacAddress) && (!raw.MacAddress || macKey(x.MacAddress) === macKey(raw.MacAddress)));
+    return {
+      async read() {
+        list = stripOdata(await api(`/Users(${userId})?$select=Id&$expand=Phones`))?.Phones;
+        if (!Array.isArray(list)) throw new Error('the phones of this user could not be read');
+        if (!find()) throw new Error('this phone is no longer in the phone list of the user in 3CX: reload and try again');
+        return find().Settings || {};
+      },
+      mac: () => find()?.MacAddress,
+      write: (fields) => {
+        const p = find();
+        p.Settings = { ...p.Settings, ...fields };
+        return api(`/Users(${userId})`, patchOf(userId, { Phones: list }));
+      },
+    };
+  }
+
+  function mountPhones(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'model', 'filter'],
+      top: `${SEARCH_FILTER('number, name, model, MAC, value')}${DEPT_FILTER}
         <label>Model<select data-r="model" style="max-width:240px"><option value="">All models</option></select></label>
-        <label>Show
-          <select data-r="filter"><option value="all">All phones</option><option value="sel">Selected only</option><option value="changed">Changes only</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-sep"></span>
-        <button data-r="edit">Change settings</button>
-        <button data-r="revert">Undo changes</button>
-        <span class="tx-sep"></span>
-        <button data-r="reprov">Reprovision</button>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list tx-hs" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        ${SHOW_FILTER(['changed', 'Changes only'])}`,
+      tools: `<button data-r="edit">Change settings</button><button data-r="revert">Discard changes</button>
+        <span class="tx-sep"></span><button data-r="reprov">Reprovision</button>`,
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load, dirty: () => pending.size > 0,
+      buttons: () => {
+        const n = selected.size;
+        $('edit').textContent = n > 1 ? `Change ${n} phones` : 'Change settings';
+        $('edit').disabled = !n;
+        $('reprov').disabled = !n || pending.size > 0;
+        $('reprov').title = pending.size ? 'Save or discard your changes first' : 'Send the selected phones their configuration again';
+        $('revert').disabled = $('save').disabled = !pending.size;
+      },
+    });
+    const { $, status } = kit;
     let phones = [];          // one row per phone: { key, user, raw, set, model, tpl }
     let seen = new Map();     // template -> setting -> values phones use now (when the template's own list is missing)
     let pending = new Map();  // phone key -> { setting: new value }
     let selected = new Set();
-    let shown = [];
-    let lastIdx = null;
-    let sortKey = 'Number';
-    let busy = false;
 
     const orig = (ph, k) => ph.set[k] ?? null;
     const now = (ph, k) => { const p = pending.get(ph.key); return p && k in p ? p[k] : orig(ph, k); };
-    const deptName = (u) => u.depts.map((d) => d.name).join(', ');
-    const selPhones = () => phones.filter((ph) => selected.has(ph.key));
-    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+    const phoneText = (ph) => `${ph.user.Number} ${ph.user.name}, ${ph.model}`;
+    // [setting, now, new] of each marked change
+    const changesOf = (ph) => Object.entries(pending.get(ph.key) || {}).map(([k, v]) => {
+      const s = settingDef(k);
+      return [s.long || s.label, settingText(s, orig(ph, k)) || 'not set', settingText(s, v)];
+    });
+
+    const L = kit.list({
+      selected: () => selected, key: (ph) => ph.key, minWidth: 1560, csv: 'phone-settings',
+      onTick: kit.hidePanel, // an open form belongs to the previous selection
+      extra: () => ` · ${pending.size} changed`, empty: () => (phones.length ? 'No phones match the filters.' : 'No phones found.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (ph) => ph.user.Number, html: (ph) => `<b>${esc(ph.user.Number)}</b>` },
+        { id: 'Name', label: 'User', w: 'minmax(130px,1fr)', val: (ph) => ph.user.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: (ph) => deptNames(ph.user) },
+        { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (ph) => ph.model, title: (ph) => [ph.raw.TemplateName, ph.raw.MacAddress].filter(Boolean).join(' · ') },
+        ...PHONE_SETTINGS.map((s) => {
+          const changed = (ph) => s.key in (pending.get(ph.key) || {}), was = (ph) => settingText(s, orig(ph, s.key)) || 'not set';
+          return {
+            id: s.key, label: s.label, long: s.long, w: s.w, val: (ph) => settingText(s, now(ph, s.key)),
+            cls: (ph) => (changed(ph) ? 'tx-chg' : now(ph, s.key) == null ? 'tx-faint' : ''),
+            html: (ph) => esc(settingText(s, now(ph, s.key)) || '–'),
+            title: (ph) => (changed(ph) ? `${settingText(s, now(ph, s.key))} (was: ${was(ph)})` : was(ph)),
+          };
+        }),
+      ],
+    });
 
     // The values a phone accepts: the list of its template, or else the values phones with the same template use now
     function allowed(ph, s) {
@@ -2350,8 +2784,8 @@
       if (Object.keys(p).length) pending.set(ph.key, p); else pending.delete(ph.key);
     }
 
-    // keep: changes to mark again after loading, for the phones where 3CX does not have them yet
-    async function load(message, keep) {
+    // The marked changes stay, for the phones where 3CX does not have them yet; fresh: drop them
+    async function load(fresh = false) {
       status('Loading users, phones and phone templates...');
       try {
         const [list, tpls] = await Promise.all([loadUserList(USERS_PHONES), getAll(TEMPLATE_QUERY).catch(() => null)]);
@@ -2371,106 +2805,43 @@
             seen.get(t).get(s.key).add(v);
           }
         }
+        const keep = fresh ? [] : [...pending];
         pending = new Map();
-        for (const [k, ch] of keep || []) {
+        for (const [k, ch] of keep) {
           const ph = phones.find((x) => x.key === k);
           if (ph) Object.entries(ch).forEach(([s, v]) => stage(ph, s, v));
         }
         selected = new Set([...selected].filter((k) => phones.some((ph) => ph.key === k)));
-        lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
-        const fill = (el, html) => { const v = $(el).value; $(el).innerHTML = html; $(el).value = v; if ($(el).selectedIndex < 0) $(el).selectedIndex = 0; };
-        fill('dept', '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join(''));
-        fill('model', '<option value="">All models</option>' + [...new Set(phones.map((ph) => ph.model))].sort(cmp)
-          .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join(''));
+        kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
+        kit.fill('model', options([...new Set(phones.map((ph) => ph.model))].sort(cmp).map((m) => [m, m]), 'All models'));
         const lost = phones.filter((ph) => !ph.tpl).length;
-        const note = !list.feats.phones ? 'This 3CX version did not return the phones of the users.'
+        kit.note(!list.feats.phones ? 'This 3CX version did not return the phones of the users.'
           : !tpls ? 'The phone templates could not be loaded. Only values that phones with the same template use now are offered.'
-          : lost ? `${plural(lost, 'phone')} use a template that was not found. For those, only values that phones with the same template use now are offered.` : '';
-        $('note').textContent = note;
-        $('note').style.display = note ? 'block' : 'none';
-        hidePanel();
+          : lost ? `${plural(lost, 'phone')} use a template that was not found. For those, only values that phones with the same template use now are offered.` : '');
         render();
-        status(message || `${plural(phones.length, 'phone')} of ${plural(new Set(phones.map((ph) => ph.user.id)).size, 'user')}. Tick phones and click Change settings.`);
-        return true;
+        status(`${plural(phones.length, 'phone')} of ${plural(new Set(phones.map((ph) => ph.user.id)).size, 'user')}. Tick phones and click Change settings.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
-        return false;
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
-    function visible() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
-      const dept = $('dept').value, model = $('model').value, f = $('filter').value;
-      const sortVal = (ph) => (sortKey === 'Number' ? ph.user.Number : sortKey === 'Name' ? ph.user.name : sortKey === 'Dept' ? deptName(ph.user)
-        : sortKey === 'Model' ? ph.model : settingText(settingDef(sortKey), now(ph, sortKey)));
-      return phones.filter((ph) => {
-        if (q) {
-          if (prefix !== null) { if (!ph.user.Number.startsWith(prefix)) return false; }
-          else {
-            const hay = [ph.user.Number, ph.user.name, deptName(ph.user), ph.model, ph.raw.TemplateName, ph.raw.MacAddress,
-              ...PHONE_SETTINGS.map((s) => settingText(s, now(ph, s.key)))].join(' ').toLowerCase();
-            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
-          }
-        }
+    function render() {
+      const match = kit.matcher($('search').value), dept = $('dept').value, model = $('model').value, f = $('filter').value;
+      L.draw(phones.filter((ph) => {
+        if (!match(ph.user.Number, () => [ph.user.Number, ph.user.name, deptNames(ph.user), ph.model, ph.raw.TemplateName, ph.raw.MacAddress,
+          ...PHONE_SETTINGS.map((s) => settingText(s, now(ph, s.key)))].join(' '))) return false;
         if (dept && !ph.user.depts.some((d) => d.id === dept)) return false;
         if (model && ph.model !== model) return false;
-        if (f === 'sel' && !selected.has(ph.key)) return false;
-        return f !== 'changed' || pending.has(ph.key);
-      }).sort((a, b) => {
-        const x = sortVal(a), y = sortVal(b);
-        return (!x - !y) || cmp(x, y) || cmp(a.user.Number, b.user.Number); // empty values last
-      });
-    }
-
-    function render() {
-      shown = visible();
-      const arrow = (k) => (sortKey === k ? ' ▲' : '');
-      const head = (k, label, title) => `<div data-sort="${k}"${title ? ` title="${esc(title)}"` : ''}>${esc(label)}${arrow(k)}</div>`;
-      const rows = shown.map((ph) => {
-        const u = ph.user, p = pending.get(ph.key) || {}, s = selected.has(ph.key), d = deptName(u);
-        const cells = PHONE_SETTINGS.map((st) => {
-          const was = settingText(st, orig(ph, st.key));
-          if (st.key in p) {
-            const v = settingText(st, p[st.key]);
-            return `<div class="tx-chg" title="${esc(`${v} (was: ${was || 'not set'})`)}">${esc(v)}</div>`;
-          }
-          return was ? `<div title="${esc(was)}">${esc(was)}</div>` : '<div class="tx-faint" title="Not set in 3CX">–</div>';
-        }).join('');
-        const info = [ph.raw.TemplateName, ph.raw.MacAddress].filter(Boolean).join(' · ');
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${esc(ph.key)}">
-          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
-          <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
-          <div title="${esc(info)}">${esc(ph.model)}</div>${cells}</div>`;
-      }).join('');
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(130px,1fr) ' + PHONE_SETTINGS.map((s) => s.w).join(' '));
-      list.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'User')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
-        PHONE_SETTINGS.map((s) => head(s.key, s.label, s.long)).join('') + '</div>' +
-        (rows || `<div class="tx-empty">${phones.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
-      const n = selected.size;
-      $('counts').textContent = `${shown.length} visible · ${n} selected · ${pending.size} changed`;
-      $('edit').textContent = n > 1 ? `Change ${n} phones` : 'Change settings';
-      $('edit').disabled = !n || busy;
-      $('reprov').disabled = !n || busy || pending.size > 0;
-      $('reprov').title = pending.size ? 'Save or undo your changes first' : 'Send the selected phones their configuration again';
-      for (const r of ['revert', 'save']) $(r).disabled = !pending.size || busy;
-      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+        return f === 'sel' ? selected.has(ph.key) : f === 'changed' ? pending.has(ph.key) : true;
+      }), phones.length);
     }
 
     // --- Change settings (only ticked settings change) ---
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      p.scrollTop = 0;
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
-
-    function openEdit() {
-      const sel = selPhones();
-      if (!sel.length || busy) return;
+    $('edit').onclick = () => {
+      const sel = phones.filter((ph) => selected.has(ph.key));
+      if (!sel.length || kit.busy) return;
       const field = (s) => {
         const lists = sel.map((ph) => allowed(ph, s));
         const values = [...new Set(lists.flat())];
@@ -2488,7 +2859,7 @@
       };
       const half = Math.ceil(PHONE_SETTINGS.length / 2);
       const models = new Set(sel.map((ph) => ph.model)).size;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Change ${plural(sel.length, 'phone')}${models > 1 ? ` (${models} models)` : ''}</div>
         <div class="tx-muted" style="margin-bottom:8px">Only ticked settings change. The lists show the values the templates of these phones allow.</div>
         <div class="tx-mecols"><div class="tx-me">${PHONE_SETTINGS.slice(0, half).map(field).join('')}</div>
@@ -2498,10 +2869,10 @@
       $('panel').querySelectorAll('[data-for]').forEach((el) => {
         el.addEventListener('change', () => { P('c-' + el.dataset.for).checked = true; });
       });
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = () => {
         const on = PHONE_SETTINGS.filter((s) => P('c-' + s.key).checked);
-        if (!on.length) return alert('Tick at least one setting.');
+        if (!on.length) return tell('Tick at least one setting');
         const skipped = new Map();
         for (const ph of sel) {
           for (const s of on) {
@@ -2511,110 +2882,53 @@
             skipped.set(why, (skipped.get(why) || 0) + 1);
           }
         }
-        hidePanel();
+        kit.hidePanel();
         render();
         const marked = sel.filter((ph) => pending.has(ph.key)).length;
         status(`${plural(marked, 'phone')} with changes, shown in green. Check them and click Save.` +
           (skipped.size ? `\nNot available on these phones, left as they are:\n${[...skipped].map(([w, n]) => `${w} (${plural(n, 'phone')})`).join('\n')}` : ''));
       };
-    }
+    };
+    $('revert').onclick = () => { pending = new Map(); render(); };
 
-    // --- Save: per user, read the phones again, change only the marked settings and send the whole list back ---
     $('save').onclick = async () => {
-      if (!pending.size || busy) return;
       const todo = phones.filter((ph) => pending.has(ph.key));
-      const users = [...new Set(todo.map((ph) => ph.user))];
-      const line = (ph) => `${ph.user.Number} ${ph.user.name}, ${ph.model}: ` + Object.entries(pending.get(ph.key))
-        .map(([k, v]) => `${settingDef(k).label} → ${settingText(settingDef(k), v)}`).join(', ');
-      if (!confirm(`Save the settings of ${plural(todo.length, 'phone')} (${plural(users.length, 'user')})?\n\n${lines(todo, line)}`)) return;
-      const want = new Map(pending);
-      busy = true;
-      hidePanel();
-      render();
-      const errors = [];
-      for (let i = 0; i < users.length; i++) {
-        const u = users[i];
-        status(`Saving ${i + 1}/${users.length}: ${u.Number} ${u.name}`);
-        try {
-          // Read again, so changes made elsewhere in the meantime are kept
-          const fresh = stripOdata(await api(`/Users(${u.id})?$select=Id&$expand=Phones`));
-          if (!Array.isArray(fresh?.Phones)) throw new Error('the phones of this user could not be read');
-          let changed = 0;
-          for (const ph of todo.filter((x) => x.user === u)) {
-            const same = (x) => (ph.raw.Id != null ? x.Id === ph.raw.Id : !!ph.raw.MacAddress && x.MacAddress === ph.raw.MacAddress);
-            const p = fresh.Phones.find(same);
-            if (!p || (ph.raw.MacAddress && p.MacAddress !== ph.raw.MacAddress)) {
-              errors.push(`${u.Number} ${ph.model}: this phone has changed in 3CX. Reload and try again.`);
-              continue;
-            }
-            p.Settings = p.Settings || {};
-            for (const [k, v] of Object.entries(want.get(ph.key))) if (p.Settings[k] !== v) { p.Settings[k] = v; changed++; }
-          }
-          // The user's whole phone list goes back: a phone left out could be removed from the user
-          if (changed) await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, Phones: fresh.Phones }) });
-        } catch (e) { errors.push(`${u.Number} ${u.name}: ${e.message}`); }
-      }
-      busy = false;
-      if (!(await load('Checking...', want))) return;
-      // Report what 3CX now returns, not what was sent
-      const ok = [...want].filter(([k, ch]) => {
-        const ph = phones.find((x) => x.key === k);
-        return ph && Object.entries(ch).every(([s, v]) => orig(ph, s) === v);
-      }).length;
-      status(`${ok} of ${plural(want.size, 'phone')} now have the new settings in 3CX.` +
-        (pending.size ? ` ${plural(pending.size, 'phone')} still marked: Save tries again, Undo changes drops them.` : '') +
-        (ok ? ' If a phone does not show the change, reprovision it.' : '') +
-        (errors.length ? `\n${errors.join('\n')}` : ''));
+      if (!todo.length || kit.busy) return;
+      if (!(await preview({
+        title: `Change the settings of ${plural(todo.length, 'phone')}`, head: ['Number', 'Name', 'Phone', 'Setting', 'Now', 'New'], action: 'Save', file: 'phone-settings',
+        rows: todo.flatMap((ph) => changesOf(ph).map((c) => [ph.user.Number, ph.user.name, ph.model, ...c])),
+      }))) return;
+      await kit.batch({
+        title: 'Phone settings', items: todo, noun: 'phone', done: 'saved in 3CX. If a phone does not show the change, reprovision it', rest: 'What was not saved is still marked in green.',
+        label: phoneText, key: (ph) => ph.key,
+        fn: (ph, undo) => writeFields({
+          undo, key: ph.key, label: phoneText(ph), rows: changesOf(ph).map(([what, was, now]) => [what, now, was]),
+          target: phoneSettings(ph.user.id, ph.raw), sent: { ...pending.get(ph.key) }, name: (k) => settingDef(k).label,
+        }),
+      });
     };
 
     // --- Reprovision: 3CX sends the phone its configuration again ---
     $('reprov').onclick = async () => {
-      const sel = selPhones();
-      const todo = sel.filter((ph) => ph.raw.MacAddress);
-      if (!todo.length) return alert('The selected phones have no MAC address in 3CX, so they cannot be reprovisioned from here.');
-      if (!confirm(`Reprovision ${plural(todo.length, 'phone')}?\n\n3CX sends each phone its configuration again. Some phones restart to apply it, which ends calls in progress.\n\n` +
-        lines(todo, (ph) => `${ph.user.Number} ${ph.user.name}, ${ph.model}`))) return;
-      busy = true;
-      hidePanel();
-      render();
-      const errors = [];
-      for (let i = 0; i < todo.length; i++) {
-        const ph = todo[i];
-        status(`Reprovisioning ${i + 1}/${todo.length}: ${ph.user.Number} ${ph.model}`);
-        try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: ph.raw.MacAddress }) }); }
-        catch (e) { errors.push(`${ph.user.Number} ${ph.model}: ${e.message}`); }
-      }
-      busy = false;
-      render();
-      status(`3CX accepted the reprovision of ${todo.length - errors.length} of ${plural(todo.length, 'phone')}.` +
-        (sel.length > todo.length ? ` Skipped ${plural(sel.length - todo.length, 'phone')} without a MAC address.` : '') +
-        (errors.length ? `\n${errors.join('\n')}` : ''));
+      const sel = phones.filter((ph) => selected.has(ph.key)), todo = sel.filter((ph) => ph.raw.MacAddress);
+      if (!todo.length) return tell('Not possible', 'The selected phones have no MAC address in 3CX, so they cannot be reprovisioned from here.');
+      if (!(await preview({
+        title: `Reprovision ${plural(todo.length, 'phone')}`, note: '3CX sends each phone its configuration again.', warn: ['Some phones restart to apply it, which ends calls in progress.',
+          sel.length > todo.length && `${plural(sel.length - todo.length, 'phone')} without a MAC address will be skipped.`],
+        head: ['Number', 'Name', 'Phone', 'MAC address'], rows: todo.map((ph) => [ph.user.Number, ph.user.name, ph.model, ph.raw.MacAddress]), action: 'Reprovision', file: 'reprovision',
+      }))) return;
+      kit.begin();
+      const results = await kit.run(todo, {
+        verb: 'Reprovisioning', label: phoneText, key: (ph) => ph.key,
+        fn: async (ph) => { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: ph.raw.MacAddress }) }); },
+      });
+      kit.end();
+      status(`3CX accepted the reprovision of ${results.filter((r) => r.state === 'ok').length} of ${plural(todo.length, 'phone')}.`);
+      kit.showResults(results);
     };
 
-    // --- Interaction ---
-    $('list').addEventListener('click', (e) => {
-      const th = e.target.closest('[data-sort]');
-      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((ph) => ph.key === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
-      lastIdx = idx;
-      hidePanel(); // an open form belongs to the previous selection
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'model', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((ph) => selected.add(ph.key)); hidePanel(); render(); };
-    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
-    $('edit').onclick = openEdit;
-    $('revert').onclick = () => { pending = new Map(); render(); };
-    $('reload').onclick = () => { if (!pending.size || confirm('Unsaved changes will be lost. Reload?')) load(); };
-
     load();
-    return { isDirty: () => busy || pending.size > 0 };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -2671,11 +2985,34 @@
   }
   const rpsSendable = (d) => d.capable && !!d.mac && d.userId != null;
 
-  function mountRps(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, model, MAC" style="width:220px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+  // The wait between phones of a tool (a select in its foot), kept per PBX. pause(label) counts down; the choice is read
+  // at the start of each wait, so a change during a run counts from the next one.
+  const WAIT_FIELD = (title) => `<label class="tx-wait" title="${title} You can change this while it runs.">Wait between phones
+          <select data-r="wait">${RPS_WAITS.map(([s, t]) => `<option value="${s}">${t}</option>`).join('')}</select>
+        </label>`;
+  function phoneWait(kit, storageKey, standard) {
+    const el = kit.$('wait');
+    el.value = lsGet(storageKey, standard);
+    if (el.selectedIndex < 0) el.value = standard;
+    el.onchange = () => lsSet(storageKey, el.value);
+    const seconds = () => Number(el.value) || 0;
+    const duration = (s) => (s < 90 ? `${s} seconds` : `${Math.round(s / 60)} minutes`);
+    return {
+      note: (phones) => (seconds() && phones > 1 ? ` With ${el.selectedOptions[0].textContent} between phones this takes at least ${duration((phones - 1) * seconds())}. You can stop it at any time.` : ''),
+      async pause(label) {
+        for (let left = seconds(); left > 0 && !kit.stopping; left--) {
+          kit.status(label(left));
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      },
+    };
+  }
+  const isoDay = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+
+  function mountRps(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'model', 'online', 'rps', 'filter'],
+      top: `${SEARCH_FILTER('number, name, model, MAC')}${DEPT_FILTER}
         <label>Model<select data-r="model" style="max-width:220px"><option value="">All models</option></select></label>
         <label>Online
           <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
@@ -2688,55 +3025,20 @@
             <option value="soon">Expired or within ${RPS_SOON} days</option>
             <option value="no">Not RPS capable</option>
           </select>
-        </label>
-        <label>Show
-          <select data-r="filter"><option value="all">All</option><option value="sel">Selected only</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <label class="tx-wait" title="The RPS server refuses requests that come too fast. You can change this while Resend RPS runs.">Wait between phones
-          <select data-r="wait">${RPS_WAITS.map(([s, t]) => `<option value="${s}">${t}</option>`).join('')}</select>
-        </label>
-        <button data-r="reload">Reload</button>
-        <button data-r="stop" style="display:none">Stop</button>
-        <button data-r="send" class="tx-primary" disabled>Resend RPS</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        </label>${SHOW_FILTER()}`,
+      foot: `${WAIT_FIELD('The RPS server refuses requests that come too fast.')}<button data-r="send" class="tx-primary">Resend RPS</button>`,
+      render: () => render(), load, buttons: () => {
+        const n = selPhones().length;
+        $('send').textContent = n ? `Resend RPS for ${plural(n, 'phone')}` : 'Resend RPS';
+        $('send').disabled = !n;
+      },
+    });
+    const { $, status } = kit;
+    const wait = phoneWait(kit, RPS_WAIT_KEY, RPS_WAIT_DEFAULT);
     let devices = [];         // one row per phone and extension, from sipDevice
     let selected = new Set(); // device keys
     let results = new Map();  // MAC -> '' when 3CX accepted the last Resend RPS, else the error
-    let shown = [];
-    let lastIdx = null;
-    let sortKey = 'Number';
-    let busy = false;
-    let stopping = false;     // Stop was clicked: Resend RPS ends after the current request
-    let closed = false;       // the tool was closed: a run stops and shows nothing more
 
-    $('wait').value = lsGet(RPS_WAIT_KEY, RPS_WAIT_DEFAULT);
-    if ($('wait').selectedIndex < 0) $('wait').value = RPS_WAIT_DEFAULT;
-    $('wait').onchange = () => lsSet(RPS_WAIT_KEY, $('wait').value);
-    const waitTime = (s) => RPS_WAITS.find(([x]) => x === s)?.[1] || `${s} s`;
-    const duration = (s) => (s < 90 ? `${s} seconds` : `${Math.round(s / 60)} minutes`);
-    // Wait with a countdown; read the choice at the start of each wait, so a change during a run counts from the next one
-    async function pause(label) {
-      for (let left = Number($('wait').value) || 0; left > 0 && !stopping; left--) {
-        status(label(left));
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
-
-    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
-    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
     const phoneCount = (list) => new Set(list.map((d) => d.mac || d.key)).size;
     // The selected phones, one per MAC. A phone with lines for several extensions has a row for each; ids lists those
     // extensions, so when 3CX refuses the request for one of them, Resend RPS tries the next.
@@ -2747,63 +3049,63 @@
         .map((mac) => ({ ...rows.get(mac)[0], ids: [...new Set(rows.get(mac).map((d) => d.userId))] }));
     };
 
+    const left = (d) => (d.expires - Date.now()) / DAY;
+    const expiry = (d) => (!d.capable ? 'Not RPS capable' : d.expires == null ? 'No date'
+      : `${isoDay(d.expires)} (${left(d) < 0 ? 'expired' : left(d) < 1 ? '< 1 day' : plural(Math.floor(left(d)), 'day')})`);
+    const result = (d) => { const r = rpsSendable(d) ? results.get(d.mac) : undefined; return r === undefined ? '' : r ? 'failed' : 'sent'; };
+    const L = kit.list({
+      selected: () => selected, key: (d) => d.key, can: rpsSendable,
+      why: (d) => (!d.capable ? '3CX cannot use RPS for this phone' : !d.mac ? 'No MAC address in 3CX' : 'No extension'),
+      empty: () => (devices.length ? 'No phones match the filters.' : 'No phones found.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (d) => d.number, html: (d) => `${onlineDot(d.online)}<b>${esc(d.number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(130px,1fr)', val: (d) => d.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
+        { id: 'Model', label: 'Phone', w: 'minmax(120px,.8fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
+        { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
+        { id: 'Prov', label: 'Provisioning', w: 'minmax(90px,.7fr)', val: (d) => d.prov },
+        // No date first, phones without RPS last
+        { id: 'Expiry', label: 'RPS expires', w: '170px', val: (d) => (d.capable ? d.expires ?? -Infinity : null), text: expiry,
+          cls: (d) => (!d.capable ? 'tx-faint' : d.expires == null ? 'tx-warn' : left(d) < 0 ? 'tx-no' : left(d) < RPS_SOON ? 'tx-warn' : ''),
+          title: (d) => (!d.capable ? '' : d.expires == null ? '3CX has no RPS expiry date for this phone' : `${left(d) < 0 ? 'Expired' : 'Expires'} ${new Date(d.expires).toLocaleString()}`) },
+        { id: 'Result', label: 'Result', w: '76px', val: result, title: (d) => (result(d) === 'failed' ? results.get(d.mac) : result(d) ? '3CX accepted the RPS request' : ''),
+          html: (d) => (result(d) ? `<span class="tx-badge ${result(d) === 'sent' ? 'new' : 'rem'}">${result(d)}</span>` : '') },
+      ],
+    });
+
     // Read the phones from 3CX and show them; throws when 3CX can't be read
     async function refresh() {
       const data = await firstWorking(SIP_DEVICES);
       devices = data.map(sipDevice);
-      const feats = {
-        registrar: data.some((x) => x.Registrar),
-        depts: data.some((x) => Array.isArray(x.DN?.MemberOf)),
-        online: data.some((x) => typeof x.Online === 'boolean'),
-      };
+      const feats = { registrar: data.some((x) => x.Registrar), depts: data.some((x) => Array.isArray(x.DN?.MemberOf)), online: data.some((x) => typeof x.Online === 'boolean') };
       selected = new Set([...selected].filter((k) => devices.some((d) => d.key === k && rpsSendable(d))));
-      lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
-      const fill = (el, opts, all) => {
-        const v = $(el).value;
-        $(el).innerHTML = `<option value="">${all}</option>` + opts.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
-        $(el).value = v;
-        if ($(el).selectedIndex < 0) $(el).selectedIndex = 0;
-      };
-      fill('dept', [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))].sort((a, b) => cmp(a[1], b[1])), 'All departments');
-      fill('model', [...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models');
-      for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
-        $(el).disabled = !feats[k];
-        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
-      }
-      const note = data.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so RPS cannot be used from here.' : '';
-      $('note').textContent = note;
-      $('note').style.display = note ? 'block' : 'none';
+      kit.fill('dept', deptOptions(devices));
+      kit.fill('model', options([...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models'));
+      kit.able('dept', feats.depts);
+      kit.able('online', feats.online);
+      kit.note(data.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so RPS cannot be used from here.' : '');
       render();
     }
 
-    async function load() {
+    async function load(fresh = false) {
+      if (fresh) results = new Map();
       status('Loading phones...');
       try {
         await refresh();
-        const ok = devices.filter(rpsSendable);
-        status(`${plural(phoneCount(devices), 'phone')}, ${phoneCount(ok)} with RPS. Tick phones and click Resend RPS.`);
+        status(`${plural(phoneCount(devices), 'phone')}, ${phoneCount(devices.filter(rpsSendable))} with RPS. Tick phones and click Resend RPS.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
-    function visible() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+    function render() {
+      const match = kit.matcher($('search').value), now = Date.now();
       const dept = $('dept').value, model = $('model').value, online = $('online').value, rps = $('rps').value, f = $('filter').value;
-      const now = Date.now();
       const due = (d, days) => d.capable && (d.expires == null || d.expires < now + days * DAY);
-      const val = (d) => (sortKey === 'Name' ? d.name : sortKey === 'Dept' ? deptName(d) : sortKey === 'Model' ? d.model
-        : sortKey === 'MAC' ? d.mac : sortKey === 'Prov' ? d.prov : d.number);
-      const exp = (d) => (!d.capable ? Infinity : d.expires ?? -Infinity); // no date first, phones without RPS last
-      return devices.filter((d) => {
-        if (q) {
-          if (prefix !== null) { if (!d.number.startsWith(prefix)) return false; }
-          else {
-            const hay = [d.number, d.name, deptName(d), d.model, d.agent, d.mac, d.prov].join(' ').toLowerCase();
-            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
-          }
-        }
+      L.draw(devices.filter((d) => {
+        if (!match(d.number, () => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, d.prov].join(' '))) return false;
         if (dept && !d.depts.some((g) => g.id === dept)) return false;
         if (model && d.model !== model) return false;
         if (online && d.online !== (online === 'on')) return false;
@@ -2812,130 +3114,68 @@
         if (rps === 'expired' && !due(d, 0)) return false;
         if (rps === 'soon' && !due(d, RPS_SOON)) return false;
         return f !== 'sel' || selected.has(d.key);
-      }).sort((a, b) => {
-        if (sortKey === 'Expiry') return (exp(a) - exp(b)) || cmp(a.number, b.number); // NaN (both the same end) -> by number
-        const x = val(a), y = val(b);
-        return (!x - !y) || cmp(x, y) || cmp(a.number, b.number); // empty values last
-      });
-    }
-
-    function expiryCell(d) {
-      if (!d.capable) return '<div class="tx-faint">Not RPS capable</div>';
-      if (d.expires == null) return '<div class="tx-warn" title="3CX has no RPS expiry date for this phone">No date</div>';
-      const left = (d.expires - Date.now()) / DAY, t = new Date(d.expires);
-      const date = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
-      const rel = left < 0 ? 'expired' : left < 1 ? '< 1 day' : plural(Math.floor(left), 'day');
-      return `<div class="${left < 0 ? 'tx-no' : left < RPS_SOON ? 'tx-warn' : ''}" title="${esc(`${left < 0 ? 'Expired' : 'Expires'} ${t.toLocaleString()}`)}">${date} (${rel})</div>`;
-    }
-
-    function render() {
-      shown = visible();
-      const arrow = (k) => (sortKey === k ? ' ▲' : '');
-      const head = (k, label) => `<div data-sort="${k}">${label}${arrow(k)}</div>`;
-      const rows = shown.map((d) => {
-        const ok = rpsSendable(d), s = selected.has(d.key), dept = deptName(d), res = results.get(d.mac);
-        const why = ok ? '' : ` title="${!d.capable ? '3CX cannot use RPS for this phone' : !d.mac ? 'No MAC address in 3CX' : 'No extension'}"`;
-        const dot = typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '';
-        const badge = !ok || res === undefined ? '' : res === '' ? '<span class="tx-badge new" title="3CX accepted the RPS request">sent</span>'
-          : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
-        return `<div class="tx-r ${ok ? 'tx-row' : 'tx-off'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"${why}>
-          <div>${ok ? `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>` : ''}</div><div>${dot}<b>${esc(d.number)}</b></div>
-          <div title="${esc(d.name)}">${esc(d.name)}</div><div title="${esc(dept)}">${esc(dept)}</div>
-          <div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div>
-          <div title="${esc(d.prov)}">${esc(d.prov)}</div>${expiryCell(d)}<div>${badge}</div></div>`;
-      }).join('');
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(120px,.8fr) 125px minmax(90px,.7fr) 170px 76px');
-      list.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'Name')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
-        `${head('MAC', 'MAC address')}${head('Prov', 'Provisioning')}${head('Expiry', 'RPS expires')}<div>Result</div></div>` +
-        (rows || `<div class="tx-empty">${devices.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
-      const n = selPhones().length;
-      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
-      $('send').textContent = n ? `Resend RPS for ${plural(n, 'phone')}` : 'Resend RPS';
-      $('send').disabled = !n || busy;
-      $('stop').style.display = busy ? '' : 'none';
-      $('stop').disabled = stopping;
-      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+      }), devices.length);
     }
 
     // --- Resend RPS: one request per phone with a wait in between, then read the list again and report what 3CX shows ---
     $('send').onclick = async () => {
       const todo = selPhones();
-      if (!todo.length || busy) return;
-      const wait = Number($('wait').value) || 0;
-      if (!confirm(`Resend RPS for ${plural(todo.length, 'phone')}?\n\n3CX registers each phone again with the RPS server of its maker, so the phone finds this PBX ` +
-        'when it starts without a configuration (new, or after a factory reset).' +
-        (wait && todo.length > 1 ? `\n\nWith ${waitTime(wait)} between phones this takes at least ${duration((todo.length - 1) * wait)}. You can stop it at any time.` : '') +
-        `\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac}`)}`)) return;
+      if (!todo.length || kit.busy) return;
+      if (!(await preview({
+        title: `Resend RPS for ${plural(todo.length, 'phone')}`,
+        note: '3CX registers each phone again with the RPS server of its maker, so the phone finds this PBX when it starts without a configuration (new, or after a factory reset).' + wait.note(todo.length),
+        head: ['Number', 'Name', 'Phone', 'MAC address', 'RPS expires'], rows: todo.map((d) => [d.number, d.name, d.model, d.mac, expiry(d)]), action: 'Resend RPS', file: 'rps',
+      }))) return;
       const before = new Map(todo.map((d) => [d.mac, d.expires ?? -Infinity]));
-      busy = true;
-      stopping = false;
       results = new Map();
-      render();
+      kit.begin();
       let requests = 0, failed = 0, limited = 0;
-      for (let i = 0; i < todo.length && !stopping; i++) {
+      for (let i = 0; i < todo.length && !kit.stopping; i++) {
         const d = todo[i], what = `phone ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`;
         const tally = failed ? ` · ${failed} failed${limited ? `, ${limited} with too many requests` : ''}` : '';
         let error = null; // null: not sent
         for (const id of d.ids) {
           // A wait before every request but the first, also before trying the phone's next extension
-          if (requests++) await pause((s) => `Waiting ${s} s before ${what}${tally}`);
-          if (stopping) break;
+          if (requests++) await wait.pause((s) => `Waiting ${s} s before ${what}${tally}`);
+          if (kit.stopping) break;
           status(`Sending ${what}${tally}`);
           try { await api(`/Users(${id})/Pbx.ResendRps`, { method: 'POST', body: JSON.stringify({ mac: d.mac }) }); error = ''; break; }
           catch (e) { error = e.message; if (tooManyRequests(error)) break; } // another extension won't help against that
         }
         if (error === null) break; // stopped before this phone
-        results.set(d.mac, error);
+        results.set(d.mac, error && errorText(error));
         if (error) { failed++; if (tooManyRequests(error)) limited++; }
         render(); // the Result column follows the run
       }
-      const stopped = stopping;
-      busy = false;
-      stopping = false;
-      if (closed) return;
+      const stopped = kit.stopping;
+      if (kit.closed) return;
       // The phones 3CX did not accept, or that were not sent, stay selected, so Resend RPS goes on with those
       selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac) !== ''));
       status('Checking...');
       let readError = '';
-      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      try { await refresh(); } catch (e) { readError = errorText(e); }
+      kit.end();
       const ok = todo.filter((d) => results.get(d.mac) === '');
       const bad = todo.filter((d) => results.get(d.mac));
       const notSent = todo.length - ok.length - bad.length;
       // Report what 3CX now returns, not what was sent
-      const later = ok.filter((d) => (devices.find((x) => x.mac === d.mac)?.expires ?? -Infinity) > before.get(d.mac)).length;
+      const expires = (d) => devices.find((x) => x.mac === d.mac)?.expires ?? null;
+      const isLater = (d) => (expires(d) ?? -Infinity) > before.get(d.mac);
+      const later = ok.filter(isLater).length;
       status((stopped ? 'Stopped. ' : '') + `3CX accepted the RPS request for ${ok.length} of ${plural(todo.length, 'phone')}.` +
         (readError ? `\nThe list could not be read again (${readError}): Reload to see the new expiry dates.`
           : ok.length ? ` ${later} of them now ${later === 1 ? 'has' : 'have'} a later expiry date in 3CX${later < ok.length ? ', the others show no change' : ''}.` : '') +
         (bad.length || notSent ? `\n${[bad.length && `${bad.length} failed`, notSent && `${notSent} not sent`].filter(Boolean).join(' and ')}: ` +
           `${bad.length + notSent === 1 ? 'it stays' : 'they stay'} selected, so Resend RPS tries again.` : '') +
-        (limited ? `\n"Too many requests" for ${plural(limited, 'phone')}: choose a longer wait between phones.` : '') +
-        (bad.length ? '\n' + lines(bad, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
+        (limited ? `\n"Too many requests" for ${plural(limited, 'phone')}: choose a longer wait between phones.` : ''));
+      kit.showResults(todo.map((d) => ({
+        key: d.key, label: `${d.number} ${d.name}, ${d.model} (${d.mac})`, state: results.get(d.mac) === undefined ? 'skip' : results.get(d.mac) ? 'fail' : 'ok',
+        text: results.get(d.mac) === undefined ? 'not sent' : results.get(d.mac) || (readError ? 'accepted' : isLater(d) ? `RPS entry now until ${isoDay(expires(d))}` : 'accepted, the expiry date did not change'),
+      })));
     };
-    $('stop').onclick = () => { stopping = true; render(); status('Stopping...'); };
-
-    // --- Interaction ---
-    $('list').addEventListener('click', (e) => {
-      const th = e.target.closest('[data-sort]');
-      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((d) => d.key === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) if (rpsSendable(shown[i])) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
-      lastIdx = idx;
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'model', 'online', 'rps', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.filter(rpsSendable).forEach((d) => selected.add(d.key)); render(); };
-    $('selnone').onclick = () => { selected.clear(); render(); };
-    $('reload').onclick = () => { results = new Map(); load(); };
 
     load();
-    // Closing the tool stops a run, so no requests go on without a window
-    return { isDirty: () => busy, destroy: () => { closed = true; stopping = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -2952,7 +3192,6 @@
   // Settings.IsSBC is set is a router itself and is left alone. As in Phone settings, the user's whole phone list goes
   // back; then the tool reads it again to check that 3CX kept the change.
   const SBC_QUERY = '/Sbcs?$select=Name,DisplayName';
-  const macKey = (m) => String(m || '').replace(/[^0-9a-f]/gi, '').toUpperCase();
   const isSbcProv = (v) => String(v ?? '').toUpperCase() === 'SBC';
   // Only phones that 3CX provisions (they have a MAC address) can get a router; a router phone can't go behind another
   const canMove = (d) => !d.router && !!macKey(d.mac) && d.userId != null;
@@ -2980,164 +3219,115 @@
     return { groups: [...groups.values()].sort((a, b) => cmp(a.label, b.label)), rest: devices.filter((d) => !inGroup.has(d)) };
   }
 
-  function mountRouters(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="router, number, name, model, MAC" style="width:250px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+  function mountRouters(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['search', 'dept', 'online', 'show', 'filter'],
+      top: `${SEARCH_FILTER('router, number, name, model, MAC')}${DEPT_FILTER}
         <label>Online
           <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
         </label>
-        <label>Show
+        <label>Phones
           <select data-r="show"><option value="routers">Routers and their phones</option><option value="all">Also phones not behind a router</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="expand">Expand all</button>
-        <button data-r="collapse">Collapse all</button>
-        <span class="tx-sep"></span>
-        <button data-r="move">Move to router</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-muted" style="margin-left:6px">Click a router to fold it, tick phones to move them</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        </label>${SHOW_FILTER()}`,
+      tools: `<button data-r="expand">Expand all</button><button data-r="collapse">Collapse all</button><span class="tx-sep"></span>
+        <button data-r="none">Uncheck all</button><button data-r="move">Move to router</button>
+        <span class="tx-muted">Click a router to fold it, tick phones to move them</span>`,
+      render: () => render(), load,
+      buttons: () => {
+        const n = selPhones().length;
+        $('move').textContent = n ? `Move ${plural(n, 'phone')} to router` : 'Move to router';
+        $('move').disabled = !n;
+      },
+    });
+    const { $, status } = kit;
     let devices = [];
     let data = { groups: [], rest: [] };
     let feats = {};
-    let collapsed = new Set();  // group keys; '' is the group of phones not behind a router
     let selected = new Set();   // device keys of phones to move (canMove)
-    let shownPhones = [];       // phones with a checkbox, in screen order (for shift-click)
-    let shownByGroup = new Map();
-    let lastIdx = null;
-    let busy = false;
-    let closed = false;
+    let shownRouters = 0;
 
-    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
-    const text = (d) => [d.number, d.name, deptName(d), d.model, d.agent, d.mac, provLabel(d.provType)].join(' ').toLowerCase();
-    const dot = (d) => (typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '');
-    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+    const text = (d) => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, provLabel(d.provType)].join(' ');
     // Phones not behind a router can be moved too, but only while they are shown
     const movable = () => [...data.groups.flatMap((g) => g.phones), ...($('show').value === 'all' ? data.rest : [])].filter(canMove);
     const selPhones = () => movable().filter((d) => selected.has(d.key));
     const behindRouter = (d) => isSbcProv(d.provType) && !d.router;
     const whereNow = (d) => (behindRouter(d) ? d.sbcLabel || d.sbcName || 'unknown router' : `not behind a router${d.provType ? ', ' + provLabel(d.provType) : ''}`);
+    const phoneText = (d) => `${d.number} ${d.name}, ${d.model} (${d.mac})`;
 
-    // Read the phones from 3CX and show them; throws when 3CX can't be read
-    async function refresh() {
-      const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), getAll(SBC_QUERY).catch(() => [])]);
-      devices = rows.map(sipDevice);
-      data = routerGroups(devices, sbcs);
-      feats = {
-        registrar: rows.some((x) => x.Registrar),
-        depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)),
-        online: rows.some((x) => typeof x.Online === 'boolean'),
-      };
-      selected = new Set([...selected].filter((k) => movable().some((d) => d.key === k)));
-      lastIdx = null;
-      const keep = $('dept').value;
-      $('dept').innerHTML = '<option value="">All departments</option>' + [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))]
-        .sort((a, b) => cmp(a[1], b[1])).map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
-      $('dept').value = keep;
-      if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
-      for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
-        $(el).disabled = !feats[k];
-        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
-      }
-      const note = rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '';
-      $('note').textContent = note;
-      $('note').style.display = note ? 'block' : 'none';
-      render();
-    }
+    const L = kit.list({
+      selected: () => selected, key: (d) => d.key, can: canMove, onTick: kit.hidePanel, // an open form belongs to the previous selection
+      why: (d) => (d.router ? 'A router phone' : 'No MAC address: 3CX does not provision this phone, so it cannot get a router'),
+      empty: () => (data.groups.length ? 'No routers match the filters.' : 'No router phones, and no phones behind a router or SBC.'),
+      counts: () => `${plural(shownRouters, 'router')} · ${plural(L.shown.length, 'phone')} shown · ${selPhones().length} selected`,
+      csvCols: [{ label: 'Router', text: (d) => (behindRouter(d) ? d.sbcLabel || d.sbcName : d.router ? 'is a router' : '') }],
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (d) => d.number, html: (d) => `${onlineDot(d.online)}<b>${esc(d.number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (d) => d.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
+        { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
+        { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
+        { id: 'Prov', label: 'Provisioning', w: '110px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
+      ],
+    });
 
     async function load() {
       status('Loading phones...');
       try {
-        await refresh();
+        const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), getAll(SBC_QUERY).catch(() => [])]);
+        devices = rows.map(sipDevice);
+        data = routerGroups(devices, sbcs);
+        feats = { registrar: rows.some((x) => x.Registrar), depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)), online: rows.some((x) => typeof x.Online === 'boolean') };
+        selected = new Set([...selected].filter((k) => movable().some((d) => d.key === k)));
+        kit.fill('dept', deptOptions(devices));
+        kit.able('dept', feats.depts);
+        kit.able('online', feats.online);
+        kit.note(rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '');
+        render();
         const behind = data.groups.reduce((n, g) => n + g.phones.length, 0);
         status(`${plural(data.groups.length, 'router')} with ${plural(behind, 'phone')} behind them. ${plural(data.rest.length, 'phone')} not behind a router.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
-      const dept = $('dept').value, online = $('online').value;
-      const hit = (d) => (prefix !== null ? d.number.startsWith(prefix) : q.split(/\s+/).every((w) => text(d).includes(w)));
-      const keep = (d) => (!dept || d.depts.some((g) => g.id === dept)) && (!online || d.online === (online === 'on'));
+      const match = kit.matcher($('search').value), q = $('search').value.trim();
+      const dept = $('dept').value, online = $('online').value, onlySel = $('filter').value === 'sel';
+      // Hidden phones can't stay ticked: phones not behind a router are only shown with "Also phones not behind a router"
+      if ($('show').value !== 'all') data.rest.forEach((d) => selected.delete(d.key));
+      const hit = (d) => match(d.number, () => text(d));
+      const keep = (d) => (!dept || d.depts.some((g) => g.id === dept)) && (!online || d.online === (online === 'on')) && (!onlySel || selected.has(d.key));
       const list = [...data.groups];
       if ($('show').value === 'all' && data.rest.length) list.push({ key: '', label: 'Not behind a router', routers: [], phones: data.rest, rest: true });
-      let html = '', groupsShown = 0, phonesShown = 0;
-      shownPhones = [];
-      shownByGroup = new Map();
+      const groups = [];
+      shownRouters = 0;
       for (const g of list) {
         // Searching for a router shows all its phones; otherwise only the phones that match
-        const groupHit = !q || (!g.rest && (g.routers.some(hit) || (prefix === null && q.split(/\s+/).every((w) => g.label.toLowerCase().includes(w)))));
-        const phones = g.phones.filter((d) => keep(d) && (groupHit || hit(d))).sort((a, b) => cmp(a.number, b.number));
-        if (!phones.length && !(groupHit && !dept && !online)) continue;
-        groupsShown += g.rest ? 0 : 1;
-        phonesShown += phones.length;
-        const ticks = phones.filter(canMove);
-        shownByGroup.set(g.key, ticks);
-        const open = !collapsed.has(g.key);
-        const on = g.phones.filter((d) => d.online === true).length;
-        const nsel = ticks.filter((d) => selected.has(d.key)).length;
-        const box = ticks.length ? `<input type="checkbox" data-gsel="${esc(g.key)}" title="Tick all shown phones ${g.rest ? 'that are not behind a router' : 'of this router'}" ${nsel === ticks.length ? 'checked' : ''}${nsel && nsel < ticks.length ? ' data-some' : ''}>` : '';
-        const router = g.routers.map((r) => `${dot(r)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
+        const groupHit = !q || (!g.rest && (g.routers.some(hit) || match('', () => g.label)));
+        const rows = g.phones.filter((d) => keep(d) && (groupHit || hit(d)));
+        if (!rows.length && !(groupHit && !dept && !online && !onlySel)) continue;
+        if (!g.rest) shownRouters++;
+        const router = g.routers.map((r) => `${onlineDot(r.online)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
         const about = g.rest ? '' : router ? `Router phone: ${router}`
           : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
-        html += `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div>
-            <span class="tx-tw">${open ? '▾' : '▸'}</span>${box}<b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
-            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${phones.length < g.phones.length ? ` · ${phones.length} shown` : ''}</span></div></div>`;
-        if (!open) continue;
-        shownPhones.push(...ticks);
-        html += phones.map((d) => {
-          const ok = canMove(d), s = ok && selected.has(d.key);
-          const why = ok ? '' : ` title="${d.router ? 'A router phone' : 'No MAC address: 3CX does not provision this phone, so it cannot get a router'}"`;
-          return `<div class="tx-r ${ok ? 'tx-row' : 'tx-off'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"${why}><div>${ok ? `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>` : ''}</div>
-            <div>${dot(d)}<b>${esc(d.number)}</b></div><div title="${esc(d.name)}">${esc(d.name)}</div>
-            <div title="${esc(deptName(d))}">${esc(deptName(d))}</div><div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div>
-            <div title="${esc(d.provType)}">${esc(provLabel(d.provType))}</div></div>`;
-        }).join('') || `<div class="tx-empty" style="padding:6px 10px 6px 38px">${g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.'}</div>`;
+        const on = g.phones.filter((d) => d.online === true).length;
+        groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
+          html: `<b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
+            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>` });
       }
-      const el = $('list');
-      el.style.setProperty('--cols', '38px 80px minmax(150px,1.2fr) minmax(110px,.8fr) minmax(130px,1fr) 125px 110px');
-      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Phone</div><div>MAC address</div><div>Provisioning</div></div>' +
-        (html || `<div class="tx-empty">${data.groups.length ? 'No routers match the filters.' : 'No router phones, and no phones behind a router or SBC.'}</div>`);
-      el.querySelectorAll('[data-some]').forEach((x) => { x.indeterminate = true; });
-      const n = selPhones().length;
-      $('counts').textContent = `${plural(groupsShown, 'router')} · ${plural(phonesShown, 'phone')} shown · ${n} selected`;
-      $('move').textContent = n ? `Move ${plural(n, 'phone')} to router` : 'Move to router';
-      $('move').disabled = !n || busy;
-      for (const r of ['selnone', 'reload', 'expand', 'collapse']) $(r).disabled = busy;
+      L.draw(groups.flatMap((g) => g.rows), devices.length, groups);
     }
 
     // --- Move phones to another router ---
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
-
-    function openMove() {
+    $('move').onclick = () => {
       const sel = selPhones();
-      if (!sel.length || busy) return;
+      if (!sel.length || kit.busy) return;
       const targets = data.groups.filter((g) => g.sbc); // routers whose SbcName is known
       const behind = (g) => sel.filter((d) => behindRouter(d) && d.sbcName === g.sbc).length;
       const none = sel.filter((d) => !behindRouter(d)).length;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Move ${plural(sel.length, 'phone')} to ${none === sel.length ? 'a' : 'another'} router</div>
         <div class="tx-prow"><label>New router
           <select data-p="target" class="tx-wide">${targets.map((g) => `<option value="${esc(g.sbc)}">${esc(g.label)}${g.routers[0] ? ` – ${esc(g.routers[0].name)}` : ''}${!behind(g) ? '' : behind(g) === sel.length ? (sel.length === 1 ? ' (its router now)' : ' (their router now)') : ' (router of some of them now)'}</option>`).join('')
@@ -3148,9 +3338,9 @@
         <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary" ${targets.length ? '' : 'disabled'}>Move</button><button data-p="cancel">Cancel</button></div>`);
       const other = targets.find((g) => !behind(g));
       if (other) P('target').value = other.sbc;
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = () => move(sel, targets.find((g) => g.sbc === P('target').value), P('reprov').checked);
-    }
+    };
 
     async function move(sel, tg, reprov) {
       if (!tg) return;
@@ -3158,128 +3348,65 @@
       const todo = [...new Map(sel.map((d) => [macKey(d.mac) || d.key, d])).values()].map((d) => ({
         ...d, ids: [...new Set([d.userId, ...devices.filter((x) => macKey(x.mac) && macKey(x.mac) === macKey(d.mac)).map((x) => x.userId)])].filter((x) => x != null),
       }));
-      const already = todo.filter((d) => behindRouter(d) && d.sbcName === tg.sbc);
-      const go = todo.filter((d) => !already.includes(d));
+      const already = todo.filter((d) => behindRouter(d) && d.sbcName === tg.sbc), go = todo.filter((d) => !already.includes(d));
       const unrouted = go.filter((d) => !behindRouter(d)).length; // not behind a router yet
-      if (!go.length) return alert(`${already.length === 1 ? 'This phone is' : 'These phones are'} already behind ${tg.label}.`);
-      if (!confirm(`Move ${plural(go.length, 'phone')} to ${tg.label}?\n\n` + lines(go, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac} (now: ${whereNow(d)})`) +
-        (unrouted ? `\n\n${unrouted === go.length ? (unrouted === 1 ? 'This phone is' : 'These phones are') : `${plural(unrouted, 'phone')} ${unrouted === 1 ? 'is' : 'are'}`} not behind a router now: the provisioning method changes to 3CX SBC. ${unrouted === 1 ? 'It' : 'They'} must be on the network of ${tg.label}.` : '') +
-        (already.length ? `\n\n${plural(already.length, 'phone')} already behind it ${already.length === 1 ? 'is' : 'are'} left as ${already.length === 1 ? 'it is' : 'they are'}.` : '') +
-        (reprov ? '\n\nAfterwards the phones are reprovisioned. Some restart, which ends calls in progress.' : ''))) return;
-      busy = true;
-      hidePanel();
-      render();
-      const moved = [], errors = [];
-      for (let i = 0; i < go.length && !closed; i++) {
-        const d = go[i];
-        status(`Moving ${i + 1}/${go.length}: ${d.number} ${d.model} (${d.mac})`);
-        let error = `not found among the phones of ${d.ids.length > 1 ? 'its extensions' : 'extension ' + d.number} in 3CX`;
-        for (const id of d.ids) {
-          try {
-            // Read again, so changes made elsewhere in the meantime are kept
-            const fresh = stripOdata(await api(`/Users(${id})?$select=Id&$expand=Phones`));
-            const p = (fresh?.Phones || []).find((x) => macKey(x.MacAddress) === macKey(d.mac));
-            if (!p) continue;
-            const s = p.Settings;
-            if (!s) error = '3CX did not return the settings of this phone, so it was left alone';
-            else if (s.IsSBC === true) error = 'this phone is a router phone itself (Settings.IsSBC), so it was left alone';
-            else {
-              // A phone that was not behind a router (LocalLan, for example) is provisioned through the router from now on.
-              // 3CX may leave out an empty SbcName or ProvisionType: then the Registrar of SipDevices tells what the phone is.
-              const was = 'ProvisionType' in s ? s.ProvisionType : d.provType;
-              if (!isSbcProv(was)) s.ProvisionType = 'SBC';
-              s.SbcName = tg.sbc;
-              // The user's whole phone list goes back: a phone left out could be removed from the user
-              await api(`/Users(${id})`, { method: 'PATCH', body: JSON.stringify({ Id: id, Phones: fresh.Phones }) });
-              moved.push({ d, id, mac: p.MacAddress || d.mac, was: isSbcProv(was) ? '' : String(was || '') });
-              error = '';
-            }
-          } catch (e) { error = e.message; }
-          break;
+      if (!go.length) return tell('Nothing to do', `${already.length === 1 ? 'This phone is' : 'These phones are'} already behind ${tg.label}.`);
+      if (!(await preview({
+        title: `Move ${plural(go.length, 'phone')} to ${tg.label}`,
+        note: already.length ? `${plural(already.length, 'phone')} already behind it ${already.length === 1 ? 'is' : 'are'} left as ${already.length === 1 ? 'it is' : 'they are'}.` : '',
+        warn: [
+          unrouted && `${unrouted === go.length ? (unrouted === 1 ? 'This phone is' : 'These phones are') : `${plural(unrouted, 'phone')} ${unrouted === 1 ? 'is' : 'are'}`} not behind a router now: the provisioning method changes to 3CX SBC. ${unrouted === 1 ? 'It' : 'They'} must be on the network of ${tg.label}.`,
+          reprov && 'Afterwards the phones are reprovisioned. Some restart, which ends calls in progress.',
+        ],
+        head: ['Number', 'Name', 'Phone', 'MAC address', 'Now', 'New'], rows: go.map((d) => [d.number, d.name, d.model, d.mac, whereNow(d), tg.label]), action: 'Move', file: 'router-phones',
+      }))) return;
+      // Writes the new router into the phone settings of the user it belongs to
+      const moveOne = async (d, undo) => {
+        let target, set;
+        for (const id of d.ids) { // a phone with lines for several extensions is in the phone list of one of them
+          target = phoneSettings(id, { MacAddress: d.mac });
+          try { set = await target.read(); break; } catch (e) { if (/ -> /.test(e.message)) throw e; }
         }
-        if (error) errors.push(`${d.number} ${d.model} (${d.mac}): ${error}`);
-      }
-      // Check what 3CX has now, not what was sent
-      const kept = [];
-      for (const m of moved) {
-        if (closed) break;
-        status(`Checking ${m.d.number} ${m.d.model}...`);
-        try {
-          const fresh = stripOdata(await api(`/Users(${m.id})?$select=Id&$expand=Phones`));
-          const s = (fresh?.Phones || []).find((x) => macKey(x.MacAddress) === macKey(m.d.mac))?.Settings || {};
-          if (s.SbcName !== tg.sbc) errors.push(`${m.d.number} ${m.d.model} (${m.d.mac}): 3CX did not keep the new router`);
-          else if (m.was && !isSbcProv(s.ProvisionType)) errors.push(`${m.d.number} ${m.d.model} (${m.d.mac}): 3CX kept the new router, but the provisioning method is still "${s.ProvisionType ?? m.was}", so the phone does not use the router`);
-          else kept.push(m);
-        } catch (e) { errors.push(`${m.d.number} ${m.d.model} (${m.d.mac}): ${e.message}`); }
-      }
-      let reprovOk = 0;
-      if (reprov) {
-        for (const m of kept) {
-          if (closed) break;
-          status(`Reprovisioning ${m.d.number} ${m.d.model}...`);
-          try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: m.mac }) }); reprovOk++; }
-          catch (e) { errors.push(`${m.d.number} ${m.d.model}: reprovision failed: ${e.message}`); }
-        }
-      }
-      busy = false;
-      if (closed) return;
-      // The phones that moved are done; the others stay selected
-      const done = new Set(kept.map((m) => macKey(m.d.mac)));
-      selected = new Set([...selected].filter((k) => !done.has(macKey(devices.find((d) => d.key === k)?.mac))));
-      status('Loading phones...');
-      let readError = '';
-      try { await refresh(); } catch (e) { readError = e.message; render(); }
-      const listed = kept.filter((m) => devices.some((d) => macKey(d.mac) === macKey(m.d.mac) && d.sbcName === tg.sbc)).length;
-      const switched = kept.filter((m) => m.was).length;
-      status(`${kept.length} of ${plural(go.length, 'phone')} now have ${tg.label} as their router in 3CX.` +
-        (switched ? ` For ${plural(switched, 'phone')} that ${switched === 1 ? 'was' : 'were'} not behind a router, the provisioning method is now 3CX SBC.` : '') +
-        (already.length ? ` ${plural(already.length, 'phone')} already had it.` : '') +
-        (!kept.length ? '' : reprov ? ` Reprovisioned ${reprovOk} of them.` : ' The phones use it after they are provisioned again: use Reprovision in Phone settings to do that now.') +
-        (readError ? `\nThe list could not be read again (${readError}): Reload to see the phones under their new router.`
-          : listed < kept.length ? `\n${plural(kept.length - listed, 'phone')} still ${kept.length - listed === 1 ? 'shows' : 'show'} in ${kept.length - listed === 1 ? 'its' : 'their'} old place in the list. Reload later.` : '') +
-        (errors.length ? '\n' + errors.join('\n') : ''));
+        if (!set) throw new Error(`not found among the phones of ${d.ids.length > 1 ? 'its extensions' : 'extension ' + d.number} in 3CX`);
+        if (!Object.keys(set).length) throw new Error('3CX did not return the settings of this phone, so it was left alone');
+        if (set.IsSBC === true) throw new Error('this phone is a router phone itself (Settings.IsSBC), so it was left alone');
+        // A phone that was not behind a router (LocalLan, for example) is provisioned through the router from now on.
+        // 3CX may leave out an empty SbcName or ProvisionType: then the Registrar of SipDevices tells what the phone is.
+        const prov = 'ProvisionType' in set ? set.ProvisionType : d.provType || null;
+        const sent = { SbcName: tg.sbc, ...(isSbcProv(prov) ? {} : { ProvisionType: 'SBC' }) };
+        const r = await writeFields({
+          undo, key: d.key, label: phoneText(d), rows: [['Router', tg.label, whereNow(d)]], target, sent, was: { ...set, SbcName: set.SbcName ?? '', ProvisionType: prov },
+          name: (k) => (k === 'SbcName' ? 'the new router' : `the provisioning method (still "${provLabel(prov) || 'empty'}", so the phone does not use the router)`),
+        });
+        if (r.state) return r;
+        if (!reprov) return { text: 'the phone uses it after it is provisioned again' };
+        try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: target.mac() || d.mac }) }); } catch (e) { return { state: 'warn', text: `moved, but the reprovision failed: ${errorText(e)}` }; }
+        return { text: 'moved and reprovisioned' };
+      };
+      await kit.batch({
+        title: `Move to ${tg.label}`, undoNote: 'The phones use their old router after they are provisioned again: use Reprovision in Phone settings.',
+        items: go, noun: 'phone', verb: 'Moving', done: `now ${go.length === 1 ? 'has' : 'have'} ${tg.label} as ${go.length === 1 ? 'its' : 'their'} router in 3CX`, rest: 'The others stay selected.',
+        label: phoneText, key: (d) => d.key, fn: moveOne,
+        // The phones that moved are done, on every row they have; the others stay selected
+        after: (results) => {
+          const done = new Set(results.filter((r) => r.state === 'ok').map((r) => macKey(r.item.mac)));
+          selected = new Set([...selected].filter((k) => !done.has(macKey(devices.find((d) => d.key === k)?.mac))));
+        },
+        more: (results) => {
+          const ok = results.filter((r) => r.state === 'ok'), late = ok.filter((r) => !devices.some((d) => macKey(d.mac) === macKey(r.item.mac) && d.sbcName === tg.sbc)).length;
+          const switched = ok.filter((r) => !behindRouter(r.item)).length;
+          return [switched && `For ${plural(switched, 'phone')} that ${switched === 1 ? 'was' : 'were'} not behind a router, the provisioning method is now 3CX SBC.`,
+            ok.length && !reprov && 'The phones use it after they are provisioned again: use Reprovision in Phone settings to do that now.',
+            late && `${plural(late, 'phone')} still ${late === 1 ? 'shows' : 'show'} in the old place in the list. Reload later.`].filter(Boolean).join('\n');
+        },
+      });
     }
 
-    // --- Interaction ---
-    $('list').addEventListener('click', (e) => {
-      if (busy) return;
-      const gs = e.target.closest('[data-gsel]');
-      if (gs) {
-        const list = shownByGroup.get(gs.dataset.gsel) || [];
-        const on = !list.every((d) => selected.has(d.key));
-        list.forEach((d) => (on ? selected.add(d.key) : selected.delete(d.key)));
-        lastIdx = null;
-        hidePanel(); // an open form belongs to the previous selection
-        return render();
-      }
-      const g = e.target.closest('.tx-grp');
-      if (g) {
-        collapsed.has(g.dataset.g) ? collapsed.delete(g.dataset.g) : collapsed.add(g.dataset.g);
-        lastIdx = null;
-        return render();
-      }
-      const row = e.target.closest('.tx-row');
-      if (!row) return;
-      const idx = shownPhones.findIndex((d) => d.key === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shownPhones.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shownPhones[i].key) : selected.delete(shownPhones[i].key);
-      lastIdx = idx;
-      hidePanel();
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'online']) $(r).onchange = () => { lastIdx = null; render(); };
-    // Hidden phones can't stay ticked: phones not behind a router are only shown with "Also phones not behind a router"
-    $('show').onchange = () => { selected = new Set(selPhones().map((d) => d.key)); lastIdx = null; hidePanel(); render(); };
-    $('expand').onclick = () => { collapsed.clear(); lastIdx = null; render(); };
-    $('collapse').onclick = () => { collapsed = new Set(['', ...data.groups.map((g) => g.key)]); lastIdx = null; render(); };
-    $('move').onclick = openMove;
-    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
-    $('reload').onclick = () => { hidePanel(); load(); };
-
+    $('none').onclick = () => { selected.clear(); kit.hidePanel(); render(); };
+    $('expand').onclick = () => L.fold(false);
+    $('collapse').onclick = () => L.fold(true);
     load();
-    return { isDirty: () => busy, destroy: () => { closed = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -3363,151 +3490,109 @@
     return { keys: out, count: own.length };
   }
 
-  function mountBlf(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, key" style="width:230px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
-        <label>Show
-          <select data-r="filter"><option value="all">All users</option><option value="sel">Selected only</option><option value="changed">Changes only</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-sep"></span>
-        <button data-r="copy">Copy keys to selected</button>
-        <button data-r="revert">Undo changes</button>
-        <span class="tx-muted" style="margin-left:6px">The pencil opens one user's keys</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
-    let users = [];           // from loadUserList, plus keys: the layout in 3CX, or null if it could not be read
-    let pending = new Map();  // user id -> keys to save
-    let selected = new Set(); // user ids
+  // What is different between two layouts, per button: [[button, before, after]]
+  function blfChanges(was, now) {
+    const at = (keys, no) => { const k = keys.find((x) => x.no === no); return k ? blfText(k) : ''; };
+    return [...new Set([...was, ...now].map((k) => k.no))].sort((a, b) => a - b).map((no) => [`Button ${no}`, at(was, no) || 'default', at(now, no) || 'default'])
+      .filter(([, x, y]) => x !== y);
+  }
+  // A user's keys, for writeFields. Always in the form renderBlfs gives, because 3CX may write the same keys differently
+  const blfFields = (id) => ({
+    read: async () => {
+      const keys = parseBlfs((await api(`/Users(${id})?$select=Id,Blfs`))?.Blfs);
+      if (!keys) throw new Error('the keys could not be read');
+      return { Blfs: renderBlfs(keys) };
+    },
+    write: (fields) => api(`/Users(${id})`, patchOf(id, fields)),
+  });
+
+  function mountBlf(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'filter'],
+      top: `${SEARCH_FILTER('number, name, key')}${DEPT_FILTER}${SHOW_FILTER(['changed', 'Changes only'])}`,
+      tools: `<button data-r="copy">Copy keys to selected</button><button data-r="revert">Discard changes</button>
+        <span class="tx-muted">The pencil opens one user's keys</span>`,
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load, dirty: () => pending.size > 0 || editorDirty(),
+      buttons: () => { $('copy').disabled = !selected.size; $('revert').disabled = $('save').disabled = !pending.size; },
+    });
+    const { $, status } = kit;
+    let users = [];           // from loadUserList, plus key: its id as text, and keys: the layout in 3CX, or null if it could not be read
+    let pending = new Map();  // user key -> keys to save
+    let selected = new Set(); // user keys
     let parking = new Map();  // shared parking spot -> its ID, from the layouts of all users
-    let shown = [];
-    let lastIdx = null;
-    let busy = false;
     let editor = null;        // { u, draft } while one user's keys are open
 
-    const now = (u) => pending.get(u.id) ?? u.keys;
+    const now = (u) => pending.get(u.key) ?? u.keys;
     const byNumber = (n) => users.find((u) => u.Number === String(n).trim());
-    const deptName = (u) => u.depts.map((d) => d.name).join(', ');
-    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+    const person = (u) => `${u.Number} ${u.name}`.trim();
+    const stage = (u, keys) => (sameKeys(keys, u.keys) ? pending.delete(u.key) : pending.set(u.key, keys));
+    const keyList = (keys) => keys.map((k) => `${k.no} ${blfText(k)}`).join(', ');
 
-    function stage(u, keys) {
-      if (sameKeys(keys, u.keys)) pending.delete(u.id); else pending.set(u.id, keys);
-    }
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.key, csv: 'blf-keys', extra: () => ` · ${pending.size} changed`,
+      empty: () => (users.length ? 'No users match the filters.' : 'No users found.'),
+      rowClass: (u) => (pending.has(u.key) ? 'add' : ''),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(140px,1fr)', val: (u) => u.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
+        { id: 'Keys', label: 'Keys (button and what it does)', long: 'Keys', w: 'minmax(300px,3fr)', wrap: true, val: (u) => now(u)?.length ?? null, text: (u) => (now(u) ? keyList(now(u)) : 'could not be read'),
+          title: (u) => (pending.has(u.key) ? `Not saved yet. In 3CX now: ${keyList(u.keys) || 'no keys'}` : ''),
+          html: (u) => (!now(u) ? '<span class="tx-no">Could not be read. Change these keys in 3CX.</span>'
+            : now(u).map((k) => `<span class="tx-tag"><b>${k.no}</b> ${esc(blfText(k))}</span>`).join('') || '<span class="tx-faint">No keys</span>') },
+        { id: 'edit', label: '', w: '48px', sort: false, csv: false, val: () => '',
+          html: (u) => (u.keys ? `<button class="tx-iconbtn" data-edit title="Edit the keys of ${esc(u.Number)}" aria-label="Edit keys">${icon('pencil', 15)}</button>` : '') },
+      ],
+      onClick: (e, u) => { const pencil = e.target.closest('[data-edit]'); if (pencil) openEditor(u); return !!pencil; },
+    });
 
-    // keep: changes to mark again after loading, for the users where 3CX does not have them yet
-    async function load(message, keep) {
+    // The marked changes stay, for the users where 3CX does not have them yet; fresh: drop them
+    async function load(fresh = false) {
       status('Loading users and their keys...');
       try {
         const list = await loadUserList(USERS_BLF);
-        users = list.users.map((u) => ({ ...u, keys: parseBlfs(u.blfs) }));
+        users = list.users.map((u) => ({ ...u, key: String(u.id), keys: parseBlfs(u.blfs) }));
         parking = new Map();
         users.forEach((u) => (u.keys || []).forEach((k) => { if (k.kind === 'SharedParking' && k.value) parking.set(k.value, k.id); }));
+        const keep = fresh ? [] : [...pending];
         pending = new Map();
-        for (const [id, keys] of keep || []) {
-          const u = users.find((x) => x.id === id);
+        for (const [key, keys] of keep) {
+          const u = users.find((x) => x.key === key);
           if (u?.keys) stage(u, keys);
         }
-        selected = new Set([...selected].filter((id) => users.some((u) => u.id === id)));
-        lastIdx = null;
-        const keepDept = $('dept').value;
-        $('dept').innerHTML = '<option value="">All departments</option>' + list.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
-        $('dept').value = keepDept;
-        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+        selected = new Set([...selected].filter((k) => users.some((u) => u.key === k)));
+        kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
         const unreadable = users.filter((u) => !u.keys).length;
-        const note = !list.feats.blfs ? 'This 3CX version did not return the BLF keys of the users, so there is nothing to show.'
-          : unreadable ? `The keys of ${plural(unreadable, 'user')} could not be read. This tool leaves those users alone; change their keys in 3CX.` : '';
-        $('note').textContent = note;
-        $('note').style.display = note ? 'block' : 'none';
+        kit.note(!list.feats.blfs ? 'This 3CX version did not return the BLF keys of the users, so there is nothing to show.'
+          : unreadable ? `The keys of ${plural(unreadable, 'user')} could not be read. This tool leaves those users alone; change their keys in 3CX.` : '');
         closePanel();
         render();
-        status(message || `${plural(users.length, 'user')}, ${plural(users.filter((u) => u.keys?.length).length, 'user')} with keys. Tick users and use Copy keys, or click the pencil to edit one user.`);
-        return true;
+        status(`${plural(users.length, 'user')}, ${plural(users.filter((u) => u.keys?.length).length, 'user')} with keys. Tick users and use Copy keys, or click the pencil to edit one user.`);
+        return '';
       } catch (e) {
-        status('Error: ' + e.message);
-        return false;
+        status('Error: ' + errorText(e));
+        return errorText(e);
       }
     }
 
-    function visible() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
-      const dept = $('dept').value, f = $('filter').value;
-      return users.filter((u) => {
-        if (q) {
-          if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
-          else {
-            const hay = [u.Number, u.name, deptName(u), ...(now(u) || []).map(blfText)].join(' ').toLowerCase();
-            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
-          }
-        }
-        if (dept && !u.depts.some((d) => d.id === dept)) return false;
-        if (f === 'sel' && !selected.has(u.id)) return false;
-        return f !== 'changed' || pending.has(u.id);
-      }).sort((a, b) => cmp(a.Number, b.Number));
-    }
-
-    function keyTags(u) {
-      const keys = now(u);
-      if (!keys) return '<span class="tx-no">Could not be read. Change these keys in 3CX.</span>';
-      return keys.map((k) => `<span class="tx-tag" title="Button ${k.no}: ${esc(blfText(k))}"><b>${k.no}</b> ${esc(blfText(k))}</span>`).join('') ||
-        '<span class="tx-faint">No keys</span>';
-    }
-
     function render() {
-      shown = visible();
-      const rows = shown.map((u) => {
-        const s = selected.has(u.id), ch = pending.has(u.id), d = deptName(u);
-        const was = ch ? ` title="${esc('Not saved yet. In 3CX now: ' + ((u.keys || []).map((k) => `${k.no} ${blfText(k)}`).join(', ') || 'no keys'))}"` : '';
-        return `<div class="tx-r tx-row ${ch ? 'add' : s ? 'sel' : ''}" data-k="${u.id}">
-          <div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div><div><b>${esc(u.Number)}</b></div>
-          <div title="${esc(u.name)}">${esc(u.name)}</div><div title="${esc(d)}">${esc(d)}</div>
-          <div class="tx-wrap"${was}>${keyTags(u)}</div>
-          <div>${u.keys ? `<button class="tx-iconbtn" data-edit="${u.id}" title="Edit the keys of ${esc(u.Number)}" aria-label="Edit keys">${icon('pencil', 15)}</button>` : ''}</div></div>`;
-      }).join('');
-      const list = $('list');
-      list.style.setProperty('--cols', '38px 70px minmax(140px,1fr) minmax(110px,.8fr) minmax(300px,3fr) 48px');
-      list.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Keys (button and what it does)</div><div></div></div>' +
-        (rows || `<div class="tx-empty">${users.length ? 'No users match the filters.' : 'No users found.'}</div>`);
-      $('counts').textContent = `${shown.length} visible · ${selected.size} selected · ${pending.size} changed`;
-      $('copy').disabled = !selected.size || busy;
-      for (const r of ['revert', 'save']) $(r).disabled = !pending.size || busy;
-      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+      const match = kit.matcher($('search').value), dept = $('dept').value, f = $('filter').value;
+      L.draw(users.filter((u) => {
+        if (!match(u.Number, () => [u.Number, u.name, deptNames(u), ...(now(u) || []).map(blfText)].join(' '))) return false;
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        return f === 'sel' ? selected.has(u.key) : f === 'changed' ? pending.has(u.key) : true;
+      }), users.length);
     }
 
     // --- Panel (editor or copier) ---
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      p.scrollTop = 0;
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    function closePanel() {
-      editor = null;
-      $('panel').style.display = 'none';
-      $('panel').innerHTML = '';
-    }
+    const closePanel = () => { editor = null; kit.hidePanel(); };
     const editorDirty = () => !!editor && !sameKeys(editor.draft, now(editor.u));
-    const panelOk = () => !editorDirty() || confirm('Discard the changes to the keys you are editing?');
+    const panelOk = async () => !editorDirty() || ask('Discard the changes?', `The changes to the keys of ${person(editor.u)} are not marked yet.`, 'Discard');
 
     // --- Editor: one user's keys ---
-    function openEditor(u) {
-      if (!u?.keys || busy || !panelOk()) return;
+    async function openEditor(u) {
+      if (!u?.keys || kit.busy || !(await panelOk())) return;
       editor = { u, draft: now(u).map((k) => ({ ...k })) };
       drawEditor();
     }
@@ -3547,7 +3632,7 @@
       const kinds = (k, i) => `<select data-i="${i}" data-f="kind" aria-label="Type">` +
         (blfKind(k.kind) ? '' : `<option selected>${esc(k.kind)}</option>`) +
         BLF_KINDS.map((x) => `<option value="${x.kind}" ${x.kind === k.kind ? 'selected' : ''}>${x.label}</option>`).join('') + '</select>';
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Keys of ${esc(u.Number)} ${esc(u.name)}</div>
         <div class="tx-blf">
           <span class="tx-muted">Button</span><span class="tx-muted">Type</span><span class="tx-muted">What it does</span><span></span>
@@ -3565,14 +3650,14 @@
         draft.push({ no: Math.max(0, ...draft.map((k) => k.no)) + 1, kind: 'BLF', typeId: 0, id: '-1', value: '' });
         drawEditor();
       };
-      P('cancel').onclick = () => { if (panelOk()) closePanel(); };
+      P('cancel').onclick = async () => { if (await panelOk()) closePanel(); };
       P('done').onclick = () => {
         const errors = finishDraft();
         if (errors.length) { P('msg').textContent = errors.join(' '); return; }
         stage(u, editor.draft);
         closePanel();
         render();
-        status(pending.has(u.id) ? `Keys of ${u.Number} marked, shown in green. Click Save to write them to 3CX.` : `The keys of ${u.Number} are the same as in 3CX.`);
+        status(pending.has(u.key) ? `Keys of ${u.Number} marked, shown in green. Click Save to write them to 3CX.` : `The keys of ${u.Number} are the same as in 3CX.`);
       };
     }
 
@@ -3637,17 +3722,17 @@
     }
 
     // --- Copier ---
-    $('copy').onclick = () => {
-      if (busy || !selected.size || !panelOk()) return;
+    $('copy').onclick = async () => {
+      if (kit.busy || !selected.size || !(await panelOk())) return;
       editor = null;
       const sources = users.filter((u) => now(u)?.length);
-      if (!sources.length) return alert('None of the users has keys to copy.');
-      const P = showPanel(`
+      if (!sources.length) return tell('Nothing to copy', 'None of the users has keys.');
+      const P = kit.panel(`
         <div class="tx-panel-h">Copy keys to ${plural(selected.size, 'selected user')}</div>
         <div class="tx-muted" style="margin-bottom:8px">Each selected user gets these keys on the same buttons. Their own keys are replaced.</div>
         <div class="tx-prow">
           <label>Copy the keys of<select data-p="src" style="min-width:240px"><option value="">Pick a user</option>${sources.map((u) =>
-            `<option value="${u.id}">${esc(u.Number)} ${esc(u.name)} (${plural(now(u).length, 'key')})</option>`).join('')}</select></label>
+            `<option value="${u.key}">${esc(person(u))} (${plural(now(u).length, 'key')})</option>`).join('')}</select></label>
           <label>A key for the user's own extension<select data-p="own">
             <option value="shift">Remove it and move the next keys up</option>
             <option value="gap">Remove it and leave the button empty</option>
@@ -3655,7 +3740,7 @@
         </div>
         <div data-p="preview" style="margin-bottom:10px"></div>
         <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary" disabled>Mark changes</button><button data-p="cancel">Cancel</button></div>`);
-      const src = () => users.find((u) => String(u.id) === P('src').value);
+      const src = () => users.find((u) => u.key === P('src').value);
       P('src').onchange = () => {
         const s = src();
         P('go').disabled = !s;
@@ -3665,7 +3750,7 @@
       P('go').onclick = () => {
         const s = src(), mode = P('own').value;
         if (!s) return;
-        const targets = users.filter((u) => selected.has(u.id) && u !== s);
+        const targets = users.filter((u) => selected.has(u.key) && u !== s);
         const unreadable = targets.filter((u) => !u.keys);
         let own = 0;
         for (const t of targets.filter((u) => u.keys)) {
@@ -3675,72 +3760,42 @@
         }
         closePanel();
         render();
-        const changed = targets.filter((u) => pending.has(u.id)).length;
+        const changed = targets.filter((u) => pending.has(u.key)).length;
         status(`Keys of ${s.Number} copied to ${plural(changed, 'user')}, shown in green. Check them and click Save.` +
           (own ? ` ${plural(own, 'key')} for the user's own extension ${mode === 'shift' ? 'removed, the next keys moved up' : mode === 'gap' ? 'removed, the button left empty' : 'kept'}.` : '') +
-          (selected.has(s.id) ? ` ${s.Number} itself was skipped.` : '') +
+          (selected.has(s.key) ? ` ${s.Number} itself was skipped.` : '') +
           (unreadable.length ? `\nSkipped, because their keys could not be read: ${unreadable.map((u) => u.Number).join(', ')}` : ''));
       };
     };
+    $('revert').onclick = async () => { if (await panelOk()) { closePanel(); pending = new Map(); render(); } };
 
     // --- Save: per user, read the keys again, and write the whole layout only if nobody changed it in the meantime ---
     $('save').onclick = async () => {
-      if (!pending.size || busy || !panelOk()) return;
-      const todo = users.filter((u) => pending.has(u.id));
-      if (!confirm(`Save the keys of ${plural(todo.length, 'user')}?\n\n${lines(todo, (u) => `${u.Number} ${u.name}: ${plural(pending.get(u.id).length, 'key')}`)}`)) return;
-      const want = new Map(pending);
-      busy = true;
+      if (!pending.size || kit.busy || !(await panelOk())) return;
+      const todo = users.filter((u) => pending.has(u.key));
+      if (!(await preview({
+        title: `Change the keys of ${plural(todo.length, 'user')}`, head: ['Number', 'Name', 'Key', 'Now', 'New'], action: 'Save', file: 'blf-keys',
+        rows: todo.flatMap((u) => blfChanges(u.keys, pending.get(u.key)).map((c) => [u.Number, u.name, ...c])),
+      }))) return;
       closePanel();
-      render();
-      const errors = [];
-      for (let i = 0; i < todo.length; i++) {
-        const u = todo[i];
-        status(`Saving ${i + 1}/${todo.length}: ${u.Number} ${u.name}`);
-        try {
-          const fresh = await api(`/Users(${u.id})?$select=Id,Blfs`);
-          const cur = parseBlfs(fresh?.Blfs);
-          if (!cur || !sameKeys(cur, u.keys)) { errors.push(`${u.Number}: the keys were changed in 3CX in the meantime. Reload and try again.`); continue; }
-          await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, Blfs: renderBlfs(want.get(u.id)) }) });
-        } catch (e) { errors.push(`${u.Number} ${u.name}: ${e.message}`); }
-      }
-      busy = false;
-      if (!(await load('Checking...', want))) return;
-      // Report what 3CX now returns, not what was sent
-      const ok = [...want].filter(([id, keys]) => { const u = users.find((x) => x.id === id); return u?.keys && sameKeys(u.keys, keys); }).length;
-      status(`${ok} of ${plural(want.size, 'user')} now have the new keys in 3CX.` +
-        (pending.size ? ` ${plural(pending.size, 'user')} still marked: Save tries again, Undo changes drops them.` : '') +
-        (ok ? ' A phone shows new keys after it is provisioned again: use Reprovision in Phone settings if it does not.' : '') +
-        (errors.length ? `\n${errors.join('\n')}` : ''));
+      await kit.batch({
+        title: 'BLF keys', undoNote: 'A phone shows its keys after it is provisioned again.', items: todo, noun: 'user', done: 'saved in 3CX', rest: 'What was not saved is still marked in green.',
+        label: person, key: (u) => u.key,
+        fn: async (u, undo) => {
+          const target = blfFields(u.id), was = await target.read();
+          if (was.Blfs !== renderBlfs(u.keys)) throw new Error('the keys were changed in 3CX in the meantime: click Reload and try again');
+          return writeFields({ undo, key: u.key, label: person(u), rows: blfChanges(pending.get(u.key), u.keys), target, was, sent: { Blfs: renderBlfs(pending.get(u.key)) }, name: () => 'the keys' });
+        },
+        more: (results) => (results.some((r) => r.state === 'ok') ? 'A phone shows new keys after it is provisioned again: use Reprovision in Phone settings if it does not.' : ''),
+      });
     };
 
-    // --- Interaction ---
-    $('list').addEventListener('click', (e) => {
-      if (busy) return;
-      const ed = e.target.closest('[data-edit]');
-      if (ed) return openEditor(users.find((u) => String(u.id) === ed.dataset.edit));
-      const row = e.target.closest('.tx-row');
-      if (!row) return;
-      const id = Number(row.dataset.k);
-      const idx = shown.findIndex((u) => u.id === id);
-      const on = !selected.has(id);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shown[i].id) : selected.delete(shown[i].id);
-      lastIdx = idx;
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((u) => selected.add(u.id)); render(); };
-    $('selnone').onclick = () => { selected.clear(); render(); };
-    $('revert').onclick = () => { if (panelOk()) { closePanel(); pending = new Map(); render(); } };
-    $('reload').onclick = () => { if ((!pending.size && !editorDirty()) || confirm('Unsaved changes will be lost. Reload?')) load(); };
-
     load();
-    return { isDirty: () => busy || pending.size > 0 || editorDirty() };
+    return kit.handle();
   }
 
   // =====================================================================
-  // Shared by the tools below: fields per 3CX build, destinations, schedules, CSV
+  // Shared by the tools: fields per 3CX build, destinations, schedules
   // =====================================================================
   // Field names and enum values come from the XAPI spec (swagger.yaml of 3CX 20.0.10.1821).
 
@@ -3767,12 +3822,6 @@
     }
     throw new Error('3CX refused the fields: ' + fields.join(', '));
   }
-
-  const csvCell = (v) => (/[",;\r\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ''));
-  // With a byte order mark, so Excel reads the accents right
-  const downloadCsv = (filename, rows) => download(filename, '\ufeff' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n'), 'text/csv');
-  const today = () => { const t = new Date(); return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`; };
-  const linesOf = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
 
   // True when every value in sent is in got too. Names and tags of destinations are left out: 3CX fills them in.
   function covers(sent, got) {
@@ -3896,203 +3945,512 @@
   const periodsOf = (by) => WEEK.flatMap((d) => (by[d] || []).map(([Start, Stop]) => ({ DayOfWeek: d, Start, Stop })));
   const sameRanges = (a, b) => WEEK.every((d) => rangesText(a[d] || []) === rangesText(b[d] || []));
 
+  // --- The department of a user ---
+  // 3CX gives a user a role per department. A user in one department can be moved to another one, with the same role.
+  // The user is read again before and after, because the API does not document what happens to the other entries in Groups.
+  async function readUserDept(number) {
+    const [u] = (await firstWorking(['Id,PrimaryGroupId', 'Id'].map((f) =>
+      `/Users?$filter=Number eq '${number}'&$select=${f}&$expand=Groups($select=GroupId,Name;$expand=Rights($select=RoleName))`))).map(stripOdata);
+    if (!u) throw new Error('user not found');
+    const groups = u.Groups || [], shown = groups.filter((g) => !isHiddenDept(g.Name));
+    return { ...u, shown, hidden: groups.filter((g) => isHiddenDept(g.Name)), role: shown[0]?.Rights?.RoleName };
+  }
+  // Resolves { from: the department before, problem: '' or what is not as expected afterwards }
+  async function moveUserDept(number, deptId) {
+    const u = await readUserDept(number), role = u.role;
+    if (u.shown.length > 1) throw new Error('has a role in several departments: change this in 3CX itself. Nothing was changed');
+    if (!role) throw new Error('the role could not be read. Nothing was changed');
+    const entry = (g) => (g.Rights?.RoleName ? { GroupId: g.GroupId, Rights: { RoleName: g.Rights.RoleName } } : { GroupId: g.GroupId });
+    await api(`/Users(${u.Id})`, patchOf(u.Id, {
+      ...(u.PrimaryGroupId == null ? {} : { PrimaryGroupId: deptId }), Groups: [{ GroupId: deptId, Rights: { RoleName: role } }, ...u.hidden.map(entry)],
+    }));
+    const now = await readUserDept(number);
+    const ok = (now.PrimaryGroupId == null || now.PrimaryGroupId === deptId) && now.shown.length === 1 && now.shown[0].GroupId === deptId && now.role === role;
+    return { from: { id: u.shown[0].GroupId, name: u.shown[0].Name }, role,
+      problem: ok ? '' : `not as expected, check this user in 3CX. Role in: ${now.shown.map((g) => g.Name).join(', ') || 'no department'}. Role: ${now.role || 'unknown'}` };
+  }
+  // Undo of that, unless the user was moved again
+  const undoMoveDept = (number, from, to) => async () => {
+    if ((await readUserDept(number)).shown[0]?.GroupId !== to) throw new Error('moved again after this run, so it is left as it is');
+    const { problem } = await moveUserDept(number, from);
+    if (problem) throw new Error(problem);
+  };
+
+  // =====================================================================
+  // References: every place that points to an extension
+  // =====================================================================
+  // Used by Where is it used, the health check and Renumber extensions. A place is one field that names an extension
+  // number. Its kind says how it is changed:
+  //   list   a member of a list: queue agents and managers, ring group members (users only)
+  //   dest   a destination (Pbx.Destination): forwarding of users, routes of queues, ring groups, digital receptionists,
+  //          departments and inbound rules
+  //   ivr    a key of a digital receptionist, with its ForwardType and PeerType
+  //   dn     a number in a text field, with the fields that say what type of extension it is
+  //   blf    a BLF or speed dial key of a user, in the XML of Blfs (see parseBlfs)
+  //   range  an outbound rule that names the extension on its own; cover: a rule with a range that holds it, which is
+  //          shown but is not a use
+  //   info   shown, but not changed here (FXS lines, the emergency notification, website links)
+  // A place in the extension's own settings (forwarding to its own voicemail) is not a use, so it is left out.
+  const DEST_OF_PEER = { Extension: 'Extension', Queue: 'Queue', RingGroup: 'RingGroup', IVR: 'IVR', Fax: 'Fax', RoutePoint: 'RoutePoint' };
+  const IVR_OF_PEER = { Extension: 'Extension', Queue: 'Queue', RingGroup: 'RingGroup', IVR: 'IVR' };
+  const IVR_NUMBERED = new Set(['Extension', 'RingGroup', 'Queue', 'IVR', 'VoiceMail']); // key types with a number in ForwardDN
+  const kindOf = (p) => (PEER_LABEL[p?.type] || p?.type || 'extension').toLowerCase();
+
+  // A path into an object: field names, and { by, v } for the element of a list whose field by has the value v
+  const getAt = (o, path) => path.reduce((x, s) => (x == null ? x : typeof s === 'object' ? (Array.isArray(x) ? x.find((e) => e?.[s.by] === s.v) : undefined) : x[s]), o);
+  // Every destination in o: [path, destination]. List elements are found again by Name (forwarding profiles) or Id
+  function destsIn(o, path = []) {
+    if (Array.isArray(o)) return o.flatMap((x, i) => destsIn(x, [...path, x?.Name != null ? { by: 'Name', v: x.Name } : x?.Id != null ? { by: 'Id', v: x.Id } : i]));
+    if (!o || typeof o !== 'object') return [];
+    return [...(isDest(o) ? [[path, o]] : []), ...Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' ? destsIn(v, [...path, k]) : []))];
+  }
+  const pathText = (path) => path.filter((s) => typeof s === 'string').join('.');
+
+  // --- Extension ranges of outbound rules ---
+  const isNum = (v) => /^\d+$/.test(String(v ?? ''));
+  const rangeHas = (e, n) => isNum(n) && isNum(e.From) && Number(e.From) <= Number(n) && Number(n) <= Number(isNum(e.To) ? e.To : e.From);
+  const single = (e, n) => String(e.From) === String(n) && (!e.To || String(e.To) === String(n));
+  // Add a number to a list of ranges, and join ranges that touch (only numbers of the same length)
+  function addToRanges(list, n) {
+    if (list.some((e) => rangeHas(e, n))) return list.map((e) => ({ ...e }));
+    const all = [...list.map((e) => ({ ...e })), { From: String(n), To: String(n) }];
+    const nums = all.filter((e) => isNum(e.From) && isNum(e.To || e.From)).sort((a, b) => Number(a.From) - Number(b.From));
+    const out = all.filter((e) => !nums.includes(e)), merged = [];
+    for (const e of nums) {
+      const last = merged[merged.length - 1], to = e.To || e.From;
+      if (last && last.From.length === e.From.length && Number(e.From) <= Number(last.To) + 1) last.To = String(Math.max(Number(last.To), Number(to))).padStart(last.To.length, '0');
+      else merged.push({ From: String(e.From), To: String(to) });
+    }
+    return [...merged, ...out];
+  }
+  const rangesKey = (list) => (list || []).map((e) => `${e.From}-${e.To || e.From}`).sort().join();
+
+  // How each kind is read and changed. now(x, place, change): the number the place has now in x, so the change can tell
+  // whether it is still to do (from), done already (to), or changed by someone else; '' or undefined when it is empty or
+  // gone. set(x, place, change, cx) changes x and returns '' or why it can't. cx: { peers, users } (users: number -> { Id }).
+  // With change.restore, set also fills a place that is empty: Renumber puts back what 3CX cleared when it deleted the
+  // old user. A place is plain data (it goes into the plan file of Renumber); what it needs more is in PLACE_RULES.
+  const typeOf = (cx, n) => cx.peers.get(String(n))?.type;
+  const memberOf = (n) => ({ Number: n.Number });
+  const ivrCheck = (type, peer) => (type === 'VoiceMail' ? (peer.type === 'Extension' ? '' : 'only a user has voicemail') : IVR_OF_PEER[peer.type] ? '' : `calls cannot be sent to a ${kindOf(peer)}`);
+  const PLACE_RULES = {
+    'queues.Agents': { clean: (m) => ({ Number: m.Number, SkillGroup: m.SkillGroup || '1' }) },
+    'queues.Managers': { clean: memberOf },
+    'ringGroups.Members': { clean: memberOf },
+    'ivrs.TimeoutForwardDN': {
+      also: ['TimeoutForwardType', 'TimeoutForwardPeerType'], numbered: (o) => IVR_NUMBERED.has(o.TimeoutForwardType),
+      restore: (o, p) => { if (!IVR_NUMBERED.has(o.TimeoutForwardType)) o.TimeoutForwardType = p.type; },
+      check: (o, peer) => ivrCheck(o.TimeoutForwardType, peer),
+      retype: (o, peer) => { if (o.TimeoutForwardType !== 'VoiceMail') o.TimeoutForwardType = IVR_OF_PEER[peer.type]; o.TimeoutForwardPeerType = peer.type; },
+    },
+    // This field has no type of its own: the new extension must be of the same type as the old one
+    'ivrs.InvalidKeyForwardDN': { check: (o, peer, was) => (!was || was === peer.type ? '' : `the old one is a ${kindOf({ type: was })}, and ${peer.number} is not`) },
+    'parking.AutoPickupForwardDN': {
+      also: ['AutoPickupForwardType'], restore: (o, p) => { o.AutoPickupForwardType = p.type; },
+      check: (o, peer) => (o.AutoPickupForwardType === 'ExtensionVoiceMail' ? (peer.type === 'Extension' ? '' : 'only a user has voicemail')
+        : o.AutoPickupForwardType === 'RoutePoint' ? (peer.type === 'RoutePoint' ? '' : 'it must be a call flow app') : peer.type === 'RoutePoint' ? 'a call flow app is set in another way here' : ''),
+    },
+  };
+  const ruleOf = (p) => PLACE_RULES[`${p.src}.${p.field}`] || {};
+  const REF_KINDS = {
+    list: {
+      now: (x, p, c) => { const ns = (x[p.field] || []).map((m) => String(m.Number)); return ns.includes(c.from) ? c.from : ns.includes(c.to) ? c.to : undefined; },
+      set(x, p, c, cx) {
+        if (typeOf(cx, c.to) !== 'Extension') return `${c.to} is not a user, and only users can be ${p.what.toLowerCase()}s`;
+        const list = x[p.field] || [], has = list.some((m) => String(m.Number) === c.to), was = list.some((m) => String(m.Number) === c.from);
+        x[p.field] = (has ? list.filter((m) => String(m.Number) !== c.from) : was ? list.map((m) => (String(m.Number) === c.from ? { ...m, Number: c.to } : m))
+          : [...list, { Number: c.to, ...(p.skill ? { SkillGroup: p.skill } : {}) }]).map(ruleOf(p).clean || memberOf);
+        return '';
+      },
+    },
+    dest: {
+      now: (x, p) => { const d = getAt(x[p.field], p.path); return d && DEST_NUMBERED.has(d.To) ? String(d.Number ?? '') : d ? '' : undefined; },
+      set(x, p, c, cx) {
+        const d = getAt(x[p.field], p.path), peer = cx.peers.get(c.to);
+        if (!d) return 'this setting is gone';
+        const vm = d.To === 'VoiceMail' || (!DEST_NUMBERED.has(d.To) && p.to === 'VoiceMail'); // a cleared one becomes what it was
+        if (vm && peer.type !== 'Extension') return `${c.to} is not a user, so it has no voicemail`;
+        if (!vm && !DEST_OF_PEER[peer.type]) return `calls cannot be sent to a ${kindOf(peer)}`;
+        Object.assign(d, { To: vm ? 'VoiceMail' : DEST_OF_PEER[peer.type], Number: c.to, Name: peer.name, Type: peer.type });
+        return '';
+      },
+    },
+    ivr: {
+      now: (x, p) => { const f = (x.Forwards || []).find((k) => k.Input === p.input); return f && IVR_NUMBERED.has(f.ForwardType) ? String(f.ForwardDN ?? '') : f?.ForwardType === 'EndCall' ? '' : f ? `(${f.ForwardType})` : undefined; },
+      set(x, p, c, cx) {
+        let f = (x.Forwards || []).find((k) => k.Input === p.input);
+        if (!f) { f = { Input: p.input, ForwardType: p.type, ForwardDN: '' }; x.Forwards = [...(x.Forwards || []), f]; }
+        const type = IVR_NUMBERED.has(f.ForwardType) ? f.ForwardType : p.type, peer = cx.peers.get(c.to), why = ivrCheck(type, peer);
+        if (why) return why;
+        Object.assign(f, { ForwardDN: c.to, ForwardType: type === 'VoiceMail' ? 'VoiceMail' : IVR_OF_PEER[peer.type], PeerType: peer.type });
+        return '';
+      },
+    },
+    dn: {
+      now: (x, p) => (ruleOf(p).numbered && !ruleOf(p).numbered(x) ? '' : String(x[p.field] ?? '')),
+      set(x, p, c, cx) {
+        const r = ruleOf(p), peer = cx.peers.get(c.to);
+        if (c.restore && !REF_KINDS.dn.now(x, p)) r.restore?.(x, p);
+        const why = r.check?.(x, peer, typeOf(cx, c.from));
+        if (why) return why;
+        x[p.field] = c.to;
+        r.retype?.(x, peer);
+        return '';
+      },
+    },
+    blf: {
+      // Another kind of key on that button now is not this key: it is left alone
+      now: (x, p) => { const k = (parseBlfs(x.Blfs) || []).find((b) => b.no === p.no); return !k ? '' : k.kind !== p.blf ? `(${blfText(k)})` : String(k.value || '').split('\n')[0].trim(); },
+      set(x, p, c, cx) {
+        const keys = parseBlfs(x.Blfs);
+        if (!keys) return 'the keys of this user could not be read';
+        let k = keys.find((b) => b.no === p.no);
+        if (!k) { k = { no: p.no, kind: p.blf, typeId: blfKind(p.blf)?.id ?? 0, id: '-1', value: p.blf === 'CustomSpeedDial' ? [c.to, ...(p.rest || [])].join('\n') : '' }; keys.push(k); }
+        if (k.kind === 'CustomSpeedDial') k.value = [c.to, ...String(k.value).split('\n').slice(1)].join('\n');
+        else {
+          const u = cx.users.get(c.to);
+          if (!u) return `${c.to} is not a user, and this key needs one`;
+          Object.assign(k, { value: c.to, id: String(u.Id) });
+        }
+        x.Blfs = renderBlfs(keys);
+        return '';
+      },
+    },
+    range: {
+      now: (x, p, c) => { const l = x.DNRanges || []; return l.some((e) => single(e, c.from)) ? c.from : l.some((e) => rangeHas(e, c.to) || single(e, c.to)) ? c.to : ''; },
+      set(x, p, c) { x.DNRanges = addToRanges((x.DNRanges || []).filter((e) => !single(e, c.from)), c.to); return ''; },
+    },
+    cover: {
+      now: (x, p, c) => { const l = x.DNRanges || []; return l.some((e) => rangeHas(e, c.to)) ? c.to : l.some((e) => rangeHas(e, c.from)) ? c.from : undefined; },
+      set(x, p, c) { x.DNRanges = addToRanges(x.DNRanges || [], c.to); return ''; },
+    },
+    info: { now: () => undefined, set: () => 'this tool does not change it' },
+  };
+
+  // --- Where to look ---
+  // queries: [$select, $expand] per 3CX version, tried in order. A source with single is one settings object.
+  // scan(x, put) calls put(kind, field, number, what, more) for each place; what names the place for people.
+  const ROUTES = ['ForwardNoAnswer', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'];
+  const scanDests = (x, put, fields, label = (path) => ROUTE_LABEL[path] || path) => {
+    for (const f of fields) for (const [path, d] of destsIn(x[f])) if (DEST_NUMBERED.has(d.To) && d.Number) put('dest', f, d.Number, label(pathText([f, ...path]), x, f, path), { path, to: d.To });
+  };
+  const REF_SOURCES = [
+    { key: 'users', label: 'users', entity: 'Users', order: 'Number', name: (x) => `User ${x.Number} ${`${x.FirstName || ''} ${x.LastName || ''}`.trim()}`.trim(),
+      queries: [['Id,Number,FirstName,LastName,Blfs', 'ForwardingProfiles,ForwardingExceptions'], ['Id,Number,FirstName,LastName,Blfs', 'ForwardingProfiles'], ['Id,Number,FirstName,LastName,Blfs', '']],
+      // The keys in the form renderBlfs writes, so what was sent can be compared with what 3CX has
+      fix: (x) => { const keys = parseBlfs(x.Blfs); return keys ? { ...x, Blfs: renderBlfs(keys) } : x; },
+      link: (x) => ({ tool: 'template', params: { filters: { search: x.Number } } }),
+      scan(x, put) {
+        scanDests(x, put, ['ForwardingProfiles'], (_, o, f, path) => fwdLabel(getAt(o[f], path.slice(0, 1)) || {}, pathText(path)));
+        for (const [path, d] of destsIn(x.ForwardingExceptions)) {
+          const e = getAt(x.ForwardingExceptions, path.slice(0, 1)) || {};
+          if (DEST_NUMBERED.has(d.To) && d.Number) put('dest', 'ForwardingExceptions', d.Number, `Forwarding exception${e.Data ? ' for ' + e.Data : ''}`, { path, to: d.To });
+        }
+        for (const k of parseBlfs(x.Blfs) || []) {
+          const n = String(k.value || '').split('\n')[0].trim();
+          if (['BLF', 'SpeedDial', 'CustomSpeedDial'].includes(k.kind) && n) {
+            put('blf', 'Blfs', n, `${k.kind === 'BLF' ? 'BLF' : 'Speed dial'} key ${k.no}`, { no: k.no, blf: k.kind, rest: k.kind === 'CustomSpeedDial' ? String(k.value).split('\n').slice(1) : undefined,
+              link: { tool: 'blf', params: { filters: { search: x.Number } } } });
+          }
+        }
+      } },
+    { key: 'queues', label: 'queues', entity: 'Queues', order: 'Number', name: (x) => `Queue ${x.Number} ${x.Name || ''}`.trim(),
+      queries: [[`Id,Number,Name,${ROUTES}`, 'Agents($select=Number,SkillGroup),Managers($select=Number)'], [`Id,Number,Name,${ROUTES}`, 'Agents,Managers'], ['Id,Number,Name', 'Agents']],
+      link: (x) => ({ tool: 'queuesettings', params: { filters: { search: x.Number } } }),
+      scan(x, put) {
+        const group = { link: { tool: 'members', params: { group: { type: 'queue', number: String(x.Number) } } } };
+        (x.Agents || []).forEach((a) => put('list', 'Agents', a.Number, 'Agent', { skill: a.SkillGroup || '1', ...group }));
+        (x.Managers || []).forEach((a) => put('list', 'Managers', a.Number, 'Manager'));
+        scanDests(x, put, ROUTES);
+      } },
+    { key: 'ringGroups', label: 'ring groups', entity: 'RingGroups', order: 'Number', name: (x) => `Ring group ${x.Number} ${x.Name || ''}`.trim(),
+      queries: [[`Id,Number,Name,${ROUTES}`, 'Members($select=Number)'], [`Id,Number,Name,${ROUTES}`, 'Members'], ['Id,Number,Name', 'Members']],
+      link: (x) => ({ tool: 'queuesettings', params: { filters: { search: x.Number } } }),
+      scan(x, put) {
+        (x.Members || []).forEach((a) => put('list', 'Members', a.Number, 'Member', { link: { tool: 'members', params: { group: { type: 'ringgroup', number: String(x.Number) } } } }));
+        scanDests(x, put, ROUTES);
+      } },
+    { key: 'ivrs', label: 'digital receptionists', entity: 'Receptionists', order: 'Number', name: (x) => `Digital receptionist ${x.Number} ${x.Name || ''}`.trim(),
+      queries: [['Id,Number,Name,TimeoutForwardDN,TimeoutForwardType,TimeoutForwardPeerType,InvalidKeyForwardDN,BreakRoute,HolidaysRoute,OutOfOfficeRoute', 'Forwards'], ['', 'Forwards']],
+      scan(x, put) {
+        for (const f of x.Forwards || []) if (IVR_NUMBERED.has(f.ForwardType) && f.ForwardDN) put('ivr', 'Forwards', f.ForwardDN, `Key ${f.Input}${f.ForwardType === 'VoiceMail' ? ' (voicemail)' : ''}`, { input: f.Input, type: f.ForwardType });
+        if (x.TimeoutForwardDN && IVR_NUMBERED.has(x.TimeoutForwardType)) put('dn', 'TimeoutForwardDN', x.TimeoutForwardDN, 'No input', { type: x.TimeoutForwardType });
+        if (x.InvalidKeyForwardDN) put('dn', 'InvalidKeyForwardDN', x.InvalidKeyForwardDN, 'Invalid key');
+        scanDests(x, put, ['BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute']);
+      } },
+    { key: 'groups', label: 'departments', entity: 'Groups', order: 'Name', filter: NO_FAVORITES, name: (x) => `Department ${x.Name || ''}`.trim(),
+      queries: [['Id,Name,OfficeRoute,OutOfOfficeRoute,BreakRoute,HolidaysRoute,CustomOperator', ''], ['Id,Name,OfficeRoute,OutOfOfficeRoute,BreakRoute,HolidaysRoute', '']],
+      link: (x) => ({ tool: 'officehours', params: { filters: { search: x.Name } } }),
+      scan: (x, put) => scanDests(x, put, ['OfficeRoute', 'OutOfOfficeRoute', 'BreakRoute', 'HolidaysRoute', 'CustomOperator']) },
+    { key: 'rules', label: 'inbound rules', entity: 'InboundRules', name: (x) => `Inbound rule ${x.RuleName || x.Data || x.Id}${x.RuleName && x.Data ? ` (${x.Data})` : ''}`,
+      queries: [['Id,RuleName,Data,OfficeHoursDestination,OutOfOfficeHoursDestination,HolidaysDestination', ''], ['', '']],
+      link: (x) => ({ tool: 'dids', params: { filters: { search: x.Data || x.RuleName } } }),
+      scan: (x, put) => scanDests(x, put, ['OfficeHoursDestination', 'OutOfOfficeHoursDestination', 'HolidaysDestination']) },
+    { key: 'outbound', label: 'outbound rules', entity: 'OutboundRules', order: 'Priority', name: (x) => `Outbound rule ${x.Name || x.Id}`,
+      queries: [['Id,Name,DNRanges', '']], same: (a, b) => rangesKey(a) === rangesKey(b),
+      link: (x) => ({ tool: 'outbound', params: { filters: { search: x.Name } } }),
+      scan(x, put) {
+        for (const e of x.DNRanges || []) {
+          if (single(e, e.From)) put('range', 'DNRanges', e.From, 'From extensions');
+          else put('cover', 'DNRanges', null, `From extensions ${e.From}-${e.To}`, { range: e });
+        }
+      } },
+    { key: 'general', label: 'operator', single: '/GeneralSettingsForPbx', name: () => 'System settings', queries: [['OperatorExtension', '']],
+      scan: (x, put) => { if (x.OperatorExtension) put('dn', 'OperatorExtension', x.OperatorExtension, 'Operator'); } },
+    { key: 'parking', label: 'call parking', single: '/CallParkingSettings', name: () => 'Call parking', queries: [['AutoPickupForwardDN,AutoPickupForwardType', '']],
+      scan(x, put) {
+        if (!x.AutoPickupForwardDN || !['DN', 'ExtensionVoiceMail', 'RoutePoint'].includes(x.AutoPickupForwardType)) return;
+        put('dn', 'AutoPickupForwardDN', x.AutoPickupForwardDN, 'Not picked up', { type: x.AutoPickupForwardType });
+      } },
+    { key: 'hotel', label: 'hotel services', single: '/HotelServices', name: () => 'Hotel services', queries: [['NoAnswerDestination', '']],
+      scan: (x, put) => scanDests(x, put, ['NoAnswerDestination'], () => 'If no answer') },
+    { key: 'fxs', label: 'FXS gateways', entity: 'Fxs', name: (x) => `FXS ${x.Name || x.Model || x.MacAddress}`, queries: [['MacAddress,Name,Model,FxsLines', '']],
+      scan: (x, put) => (x.FxsLines || []).forEach((l) => l.Number && put('info', 'FxsLines', l.Number, `Line ${l.Key ?? ''}`.trim(), { why: 'the line of an FXS gateway: change it in 3CX' })) },
+    { key: 'emergency', label: 'emergency notification', single: '/EmergencyNotificationsSettings', name: () => 'Emergency notification', queries: [['', 'EmergencyDNPrompt'], ['', '']],
+      scan: (x, put) => { const n = x.EmergencyDNPrompt?.Number; if (n) put('info', 'EmergencyDNPrompt', n, 'Is told about emergency calls', { why: 'change it in the 3CX emergency settings' }); } },
+    { key: 'weblinks', label: 'website links', entity: 'WebsiteLinks', name: (x) => `Website link ${x.Name || x.Link}`, queries: [['Id,Link,Name', 'DN($select=Number,Name)'], ['', 'DN']],
+      scan: (x, put) => { const n = x.DN?.Number; if (n) put('info', 'DN', n, 'Calls and chats go to', { why: 'change it in the 3CX website link' }); } },
+  ];
+  const REF_SOURCE = Object.fromEntries(REF_SOURCES.map((s) => [s.key, s]));
+
+  const refQuery = (s, [select, expand], id) => (s.single || `/${s.entity}${id == null ? '' : `(${id})`}`) + '?' +
+    [select && `$select=${select}`, expand && `$expand=${expand}`, id == null && s.filter && `$filter=${s.filter}`, id == null && s.order && `$orderby=${s.order}`].filter(Boolean).join('&');
+  async function readSource(s) {
+    if (s.single) {
+      for (const q of s.queries) {
+        try { return [(s.fix || ((x) => x))(stripOdata(await api(refQuery(s, q))))]; } catch (e) { if (q === s.queries[s.queries.length - 1] || !/-> (400|404|501)/.test(e.message)) throw e; }
+      }
+    }
+    return (await firstWorking(s.queries.map((q) => refQuery(s, q)))).map((x) => (s.fix || ((y) => y))(stripOdata(x)));
+  }
+  // Read and write the fields of one entity of a source, as the list was read (for writeFields)
+  function refTarget(s, id) {
+    const at = workingQuery.get(refQuery(s, s.queries[0])) || 0;
+    return {
+      read: async () => (s.fix || ((x) => x))(stripOdata(await api(refQuery(s, s.queries[at], s.single ? null : id)))),
+      write: (fields) => api(s.single || `/${s.entity}(${id})`, patchOf(s.single ? null : id, fields)),
+    };
+  }
+
+  // The places in one entity
+  function placesOf(s, x) {
+    const out = [], owner = s.name(x), own = String(x.Number ?? '');
+    s.scan(x, (kind, field, number, what, more = {}) => {
+      if (number != null && String(number) === own && kind !== 'cover') return; // its own voicemail and the like
+      out.push({ src: s.key, id: s.single ? null : x.Id ?? x.MacAddress ?? x.Link, owner, kind, field, number: number == null ? null : String(number).trim(), what, link: s.link?.(x), ...more });
+    });
+    return out;
+  }
+
+  // Read every source. Resolves { places, cx, failed, data }: cx is what changes need, failed names what could not be read.
+  async function loadRefs() {
+    const [peers, ...got] = await Promise.allSettled([loadPeers(), ...REF_SOURCES.map(readSource)]);
+    if (peers.status !== 'fulfilled') throw peers.reason;
+    const failed = [], places = [], data = {};
+    got.forEach((r, i) => {
+      const s = REF_SOURCES[i];
+      // Settings that this 3CX version or this user's rights do not have are not worth a note
+      if (r.status !== 'fulfilled') { if (!s.single && !['fxs', 'weblinks'].includes(s.key)) failed.push(`${s.label} (${errorText(r.reason)})`); return; }
+      data[s.key] = r.value;
+      for (const x of r.value) places.push(...placesOf(s, x));
+    });
+    const users = new Map((data.users || []).map((u) => [String(u.Number), u]));
+    return { places, data, failed, cx: { peers: peers.value, users } };
+  }
+  // The places that point to a number; covering ranges only with cover
+  const placesFor = (places, n, cover = false) => places.filter((p) => (p.kind === 'cover' ? cover && rangeHas(p.range, n) : p.number === String(n)));
+
+  // --- Changes: point places to another number ---
+  // changes: [{ place, from, to }]. One item per entity, so all its places are written at once.
+  function refItems(changes) {
+    const by = new Map();
+    for (const c of changes) {
+      const k = `${c.place.src}:${c.place.id}`;
+      if (!by.has(k)) by.set(k, { key: k, label: c.place.owner, src: c.place.src, id: c.place.id, changes: [] });
+      by.get(k).changes.push(c);
+    }
+    return [...by.values()];
+  }
+  // Write one item: read the entity again, change each place that still has the old number, write and check
+  async function refRun(item, undo, cx, key = item.changes[0].from) {
+    const s = REF_SOURCE[item.src], target = refTarget(s, item.id), fresh = await target.read(), work = clone(fresh);
+    const fields = new Set(), notes = [];
+    let already = 0;
+    for (const c of item.changes) {
+      const h = REF_KINDS[c.place.kind], now = h.now(work, c.place, c), empty = now == null || now === '';
+      if (now === c.to) { already++; continue; }
+      if (now !== c.from && !(c.restore && empty)) { notes.push(`${c.place.what}: ${empty ? 'no longer there' : `${/^\(/.test(now) ? 'has another key' : `points to ${now}`} now`}, so it is left as it is`); continue; }
+      if (!cx.peers.get(c.to)) { notes.push(`${c.place.what}: ${c.to} does not exist in 3CX (yet)`); continue; }
+      const why = h.set(work, c.place, c, cx);
+      if (why) { notes.push(`${c.place.what}: ${why}`); continue; }
+      fields.add(c.place.field);
+      (ruleOf(c.place).also || []).forEach((f) => fields.add(f));
+    }
+    if (!fields.size) return notes.length ? { state: already ? 'warn' : 'skip', text: notes.join('; '), key } : { text: 'already done', key };
+    const sent = Object.fromEntries([...fields].map((f) => [f, work[f]]));
+    const r = await writeFields({
+      undo, key, label: item.label, rows: item.changes.map((c) => [c.place.what, c.to, c.from]), target, sent, was: fresh, same: s.same ? (a, b, k) => (k === 'DNRanges' ? s.same(a, b) : covers(a, b)) : covers,
+      name: (f) => item.changes.find((c) => c.place.field === f)?.place.what || f,
+    });
+    const text = [r.text, ...notes].filter(Boolean).join('; ');
+    return { state: r.state || (notes.length ? 'warn' : 'ok'), text, key };
+  }
+
   // =====================================================================
   // Tool: Health check (reads only)
   // =====================================================================
-  // Reads phones, users, queues, ring groups, digital receptionists, inbound rules and DID numbers, and lists what
-  // looks wrong or is worth a look. Each source is optional: what can't be read is named, the other checks still run.
+  // Reads phones, users, DID numbers and every place that points to an extension (see loadRefs), and lists what looks
+  // wrong or is worth a look, each with a link to the tool where it is fixed. Each source is optional: what can't be read
+  // is named, the other checks still run.
   const HEALTH_SOURCES = {
     devices: ['phones', () => firstWorking(SIP_DEVICES)],
     users: ['users', () => firstWorking([
-      '/Users?$select=Id,Number,FirstName,LastName,EmailAddress,Enabled,IsRegistered&$expand=Phones($select=MacAddress),ForwardingProfiles&$orderby=Number',
+      '/Users?$select=Id,Number,FirstName,LastName,EmailAddress,Enabled,IsRegistered&$expand=Phones($select=MacAddress)&$orderby=Number',
       '/Users?$select=Id,Number,FirstName,LastName,EmailAddress,IsRegistered&$expand=Phones($select=MacAddress)&$orderby=Number',
       '/Users?$select=Id,Number,FirstName,LastName,EmailAddress&$orderby=Number',
     ])],
-    queues: ['queues', () => firstWorking([
-      '/Queues?$select=Id,Number,Name,ForwardNoAnswer,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Agents($select=Number)&$orderby=Number',
-      '/Queues?$select=Id,Number,Name&$expand=Agents&$orderby=Number',
-    ])],
-    ringGroups: ['ring groups', () => firstWorking([
-      '/RingGroups?$select=Id,Number,Name,ForwardNoAnswer,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Members($select=Number)&$orderby=Number',
-      '/RingGroups?$select=Id,Number,Name&$expand=Members&$orderby=Number',
-    ])],
-    ivrs: ['digital receptionists', () => firstWorking([
-      '/Receptionists?$select=Id,Number,Name,TimeoutForwardDN,TimeoutForwardType,InvalidKeyForwardDN,BreakRoute,HolidaysRoute,OutOfOfficeRoute&$expand=Forwards&$orderby=Number',
-      '/Receptionists?$orderby=Number',
-    ])],
-    rules: ['inbound rules', () => firstWorking(['/InboundRules?$select=Id,RuleName,Data,OfficeHoursDestination,OutOfOfficeHoursDestination,HolidaysDestination', '/InboundRules'])],
     dids: ['DID numbers', () => firstWorking(['/DidNumbers?$expand=RoutingRule($select=Id)', '/DidNumbers'])],
     trunks: ['trunks', () => firstWorking(TRUNK_DIDS)],
-    peers: ['extensions', () => loadPeers()],
+    refs: ['queues, ring groups, rules and forwarding', () => loadRefs()],
   };
-  // Forwarding of a digital receptionist key: only these types name an extension in ForwardDN
-  const IVR_FORWARD_DN = new Set(['Extension', 'RingGroup', 'Queue', 'IVR', 'VoiceMail']);
 
-  // The checks, from what could be read; a check whose source is missing is left out
+  // The checks, from what could be read; a check whose source is missing is left out. An item: { a, b, c, link }; link opens
+  // the tool to fix it, as { tool, params }. A check's own link opens that tool for all its items.
   function healthChecks(s) {
     const out = [];
-    const add = (id, level, title, hint, items, needs) => { if (needs.every((k) => s[k])) out.push({ id, level, title, hint, items }); };
+    const add = (id, level, title, hint, items, needs, link = null) => { if (needs.every((k) => s[k])) out.push({ id, level, title, hint, items, link }); };
     const now = Date.now();
-    const uname = (u) => `${u.FirstName || ''} ${u.LastName || ''}`.trim();
-    const who = (u) => `${u.Number} ${uname(u)}`.trim();
+    const who = (u) => `${u.Number} ${`${u.FirstName || ''} ${u.LastName || ''}`.trim()}`.trim();
+    const to = (tool, filters, more = {}) => ({ tool, params: { filters, ...more } });
     // One row per phone: a phone with lines for several extensions has a row for each in SipDevices
     const phones = s.devices ? [...new Map(s.devices.map(sipDevice).filter((d) => d.mac).map((d) => [d.mac, d])).values()] : [];
-    const phoneItem = (d, extra) => ({ a: `${d.number} ${d.name}`.trim(), b: `${d.model} · ${d.mac}`, c: extra });
+    const phoneItem = (d, extra, link) => ({ a: `${d.number} ${d.name}`.trim(), b: `${d.model} · ${d.mac}`, c: extra, link });
 
     add('offline', 'warn', 'Phones offline', '3CX has these IP phones, but they are not registered now.',
-      phones.filter((d) => d.online === false).map((d) => phoneItem(d, d.prov)), ['devices']);
-    add('firmware', 'info', 'Phones with a firmware update', 'Use Phone firmware to upgrade them.',
-      phones.filter((d) => d.fwOutdated).map((d) => phoneItem(d, d.fwVersion ? 'now ' + d.fwVersion : '')), ['devices']);
-    add('rps', 'info', 'Phones with an expired RPS entry', 'Only matters for a phone that is reset or replaced. Use Phone RPS to renew.',
-      phones.filter((d) => d.capable && (d.expires == null || d.expires < now)).map((d) => phoneItem(d, d.expires == null ? 'no date' : 'expired ' + new Date(d.expires).toLocaleDateString())), ['devices']);
+      phones.filter((d) => d.online === false).map((d) => phoneItem(d, d.prov, to('routers', { search: d.mac, show: 'all' }))), ['devices'], to('routers', { online: 'off', show: 'all' }));
+    add('firmware', 'info', 'Phones with a firmware update', 'Upgrade them in Phone firmware.',
+      phones.filter((d) => d.fwOutdated).map((d) => phoneItem(d, d.fwVersion ? 'now ' + d.fwVersion : '', to('firmware', { search: d.mac, fw: 'update' }))), ['devices'], to('firmware', { fw: 'update' }));
+    add('rps', 'info', 'Phones with an expired RPS entry', 'Only matters for a phone that is reset or replaced. Renew it in Phone RPS.',
+      phones.filter((d) => d.capable && (d.expires == null || d.expires < now)).map((d) => phoneItem(d, d.expires == null ? 'no date' : 'expired ' + new Date(d.expires).toLocaleDateString(), to('rps', { search: d.mac, rps: 'expired' }))),
+      ['devices'], to('rps', { rps: 'expired' }));
 
     const users = s.users || [];
-    add('email', 'info', 'Users without an email address', 'They get no welcome email, voicemail or missed call emails.',
-      users.filter((u) => !u.EmailAddress).map((u) => ({ a: who(u), b: '', c: '' })), ['users']);
+    add('email', 'info', 'Users without an email address', 'They get no welcome email, voicemail or missed call emails. Fill them in with Edit users.',
+      users.filter((u) => !u.EmailAddress).map((u) => ({ a: who(u), b: '', c: '', link: to('usersheet', { search: String(u.Number), missing: 'email' }) })), ['users'], to('usersheet', { missing: 'email' }));
     if (users.some((u) => 'IsRegistered' in u) && users.some((u) => Array.isArray(u.Phones))) {
-      add('nophone', 'info', 'Users without a phone or app', 'No IP phone in 3CX and not registered with an app now.',
-        users.filter((u) => !(u.Phones || []).length && u.IsRegistered === false).map((u) => ({ a: who(u), b: '', c: '' })), ['users']);
+      add('nophone', 'info', 'Users without a phone or app', 'No IP phone in 3CX and not registered with an app now. The link shows where the extension is used, before you remove it.',
+        users.filter((u) => !(u.Phones || []).length && u.IsRegistered === false).map((u) => ({ a: who(u), b: '', c: '', link: to('usage', { search: String(u.Number) }) })), ['users']);
     }
 
+    const r = s.refs, data = r?.data || {};
     const memberOf = new Map(); // number -> ['Queue 800 Sales', ...]
-    const note = (n, where) => memberOf.set(String(n), [...(memberOf.get(String(n)) || []), where]);
-    for (const q of s.queues || []) for (const a of q.Agents || []) note(a.Number, `Queue ${q.Number} ${q.Name || ''}`.trim());
-    for (const g of s.ringGroups || []) for (const m of g.Members || []) note(m.Number, `Ring group ${g.Number} ${g.Name || ''}`.trim());
-    add('emptyq', 'warn', 'Queues without agents', 'Calls to these queues reach nobody.',
-      (s.queues || []).filter((q) => !(q.Agents || []).length).map((q) => ({ a: `${q.Number} ${q.Name || ''}`.trim(), b: '', c: '' })), ['queues']);
-    add('emptyrg', 'warn', 'Ring groups without members', 'Calls to these ring groups reach nobody.',
-      (s.ringGroups || []).filter((g) => !(g.Members || []).length).map((g) => ({ a: `${g.Number} ${g.Name || ''}`.trim(), b: '', c: '' })), ['ringGroups']);
+    for (const p of r?.places || []) if (p.kind === 'list' && p.field !== 'Managers') memberOf.set(p.number, [...(memberOf.get(p.number) || []), p.owner]);
+    const group = (x, type) => ({ a: `${x.Number} ${x.Name || ''}`.trim(), b: '', c: '', link: { tool: 'members', params: { group: { type, number: String(x.Number) } } } });
+    if (data.queues) add('emptyq', 'warn', 'Queues without agents', 'Calls to these queues reach nobody.', data.queues.filter((q) => !(q.Agents || []).length).map((q) => group(q, 'queue')), ['refs']);
+    if (data.ringGroups) add('emptyrg', 'warn', 'Ring groups without members', 'Calls to these ring groups reach nobody.', data.ringGroups.filter((g) => !(g.Members || []).length).map((g) => group(g, 'ringgroup')), ['refs']);
     if (users.some((u) => 'Enabled' in u)) {
       add('disabled', 'warn', 'Disabled users in queues or ring groups', 'They are still agents or members, but cannot take calls.',
-        users.filter((u) => u.Enabled === false && memberOf.has(String(u.Number))).map((u) => ({ a: who(u), b: memberOf.get(String(u.Number)).join(', '), c: '' })), ['users']);
+        users.filter((u) => u.Enabled === false && memberOf.has(String(u.Number))).map((u) => ({ a: who(u), b: memberOf.get(String(u.Number)).join(', '), c: '', link: to('memberships', { search: String(u.Number) }) })), ['users', 'refs']);
     }
 
     // Forwarding to external numbers: calls that leave the PBX at the company's cost (and a known abuse route)
-    if (users.some((u) => Array.isArray(u.ForwardingProfiles))) {
+    if (data.users?.some((u) => Array.isArray(u.ForwardingProfiles))) {
       const items = [];
-      for (const u of users) for (const p of u.ForwardingProfiles || []) {
+      for (const u of data.users) for (const p of u.ForwardingProfiles || []) {
         eachDest(p, (d, path) => { if (d.To === 'External' && (d.External || d.Number)) items.push({ a: who(u), b: fwdLabel(p, path), c: d.External || d.Number }); });
       }
-      add('external', 'info', 'Forwarding to external numbers', 'Check that each number is meant: these calls go out over your trunks.', items, ['users']);
+      add('external', 'info', 'Forwarding to external numbers', 'Check that each number is meant: these calls go out over your trunks. Change them in the forwarding of the user in 3CX.', items, ['refs']);
     }
 
-    // Destinations that name an extension that does not exist (deleted, or renumbered)
-    if (s.peers) {
-      const items = [];
-      const check = (where, what, d) => {
-        if (d && DEST_NUMBERED.has(d.To) && d.Number && !s.peers.has(String(d.Number))) items.push({ a: where, b: what, c: `${DEST_LABEL[d.To] || d.To} ${d.Number}` });
-      };
-      const walk = (where, o) => eachDest(o, (d, path) => check(where, ROUTE_LABEL[path] || path, d));
-      for (const q of s.queues || []) walk(`Queue ${q.Number} ${q.Name || ''}`.trim(), q);
-      for (const g of s.ringGroups || []) walk(`Ring group ${g.Number} ${g.Name || ''}`.trim(), g);
-      for (const r of s.ivrs || []) {
-        const where = `Digital receptionist ${r.Number} ${r.Name || ''}`.trim();
-        walk(where, { BreakRoute: r.BreakRoute, HolidaysRoute: r.HolidaysRoute, OutOfOfficeRoute: r.OutOfOfficeRoute });
-        for (const f of r.Forwards || []) {
-          if (IVR_FORWARD_DN.has(f.ForwardType) && f.ForwardDN && !s.peers.has(String(f.ForwardDN))) items.push({ a: where, b: `Key ${f.Input}`, c: f.ForwardDN });
-        }
-        if (IVR_FORWARD_DN.has(r.TimeoutForwardType) && r.TimeoutForwardDN && !s.peers.has(String(r.TimeoutForwardDN))) items.push({ a: where, b: 'No input', c: r.TimeoutForwardDN });
-      }
-      for (const r of s.rules || []) walk(`Inbound rule ${r.RuleName || r.Data || r.Id}`, r);
-      for (const u of users) for (const p of u.ForwardingProfiles || []) eachDest(p, (d, path) => check(who(u), fwdLabel(p, path), d));
-      add('broken', 'warn', 'Destinations that do not exist', 'These point to an extension, queue or other number that 3CX does not have.', items, ['peers']);
+    // Places that point to an extension that does not exist (deleted, or renumbered)
+    if (r) {
+      add('broken', 'warn', 'Destinations that do not exist', 'These point to an extension, queue or other number that 3CX does not have. The link lets you point them to another one.',
+        r.places.filter((p) => p.number && p.kind !== 'info' && !r.cx.peers.has(p.number)).map((p) => ({ a: p.owner, b: p.what, c: p.number, link: to('usage', { search: p.number, type: 'missing' }) })),
+        ['refs'], to('usage', { type: 'missing' }));
     }
 
     if (s.dids) {
-      const ruled = new Set((s.rules || []).map((r) => String(r.Data || '')));
+      const ruled = new Set((data.rules || []).map((x) => String(x.Data || '')));
       const bridge = new Set((s.trunks || []).filter(isWebMeetingTrunk).map((t) => t.Id)); // dial-in numbers of web meetings
-      add('dids', 'info', 'DID numbers without a route', 'Calls to these numbers have no destination. Use DID numbers to assign them.',
-        s.dids.filter((x) => !x.RoutingRule && !ruled.has(String(x.Number)) && !bridge.has(x.TrunkId)).map((x) => ({ a: x.Number, b: '', c: '' })), ['dids']);
+      add('dids', 'info', 'DID numbers without a route', 'Calls to these numbers have no destination. Route them in DID numbers.',
+        s.dids.filter((x) => !x.RoutingRule && !ruled.has(String(x.Number)) && !bridge.has(x.TrunkId)).map((x) => ({ a: x.Number, b: '', c: '', link: to('dids', { search: String(x.Number) }) })),
+        ['dids'], to('dids', { filter: 'free' }));
     }
     return out;
   }
 
-  function mountHealth(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, text" style="width:240px"></label>
-        <label>Show
-          <select data-r="show"><option value="found">Checks that found something</option><option value="">All checks</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="expand">Expand all</button>
-        <button data-r="collapse">Collapse all</button>
-        <span class="tx-muted" style="margin-left:6px">Reads only: nothing is changed</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="csv" disabled>Export CSV</button>
-        <button data-r="reload">Reload</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
-    let checks = [];
-    let open = new Set(); // ids of expanded checks
-    let closed = false;
+  function mountHealth(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['search', 'show'],
+      top: `${SEARCH_FILTER('number, name, text')}
+        <label>Show<select data-r="show"><option value="found">Checks that found something</option><option value="">All checks</option></select></label>`,
+      tools: '<button data-r="expand">Expand all</button><button data-r="collapse">Collapse all</button><span class="tx-muted">Reads only: nothing is changed. Click an item to fix it.</span>',
+      render: () => render(), load,
+    });
+    const { $, status } = kit;
+    let checks = [], first = true;
+    const tools = new Map(TOOLS.map((t) => [t.id, t.title]));
+    const open = (link) => ctx.openTool(link.tool, link.params);
+
+    const L = kit.list({
+      key: (it) => it.key, csv: 'health', counts: () => `${plural(L.shown.length, 'item')} shown`,
+      empty: () => (checks.length ? 'Nothing found.' : ''),
+      csvCols: [{ label: 'Check', text: (it) => it.check.title }],
+      cols: [
+        { id: 'a', label: 'Item', w: 'minmax(180px,1fr)', val: (it) => it.a },
+        { id: 'b', label: 'Detail', w: 'minmax(200px,1.3fr)', val: (it) => it.b },
+        { id: 'c', label: 'More', w: 'minmax(140px,1fr)', val: (it) => it.c },
+        { id: 'fix', label: '', w: '150px', sort: false, csv: false, val: () => '', html: (it) => (it.link ? `<button class="tx-b" data-open>${esc(tools.get(it.link.tool) ? 'Open in ' + tools.get(it.link.tool) : 'Open')}</button>` : '') },
+      ],
+      rowClass: (it) => (it.link ? 'tx-row tx-go' : ''),
+      onClick: (e, it) => { if (it.link) open(it.link); return true; },
+    });
 
     async function load() {
       status('Checking...');
-      $('reload').disabled = true;
       const keys = Object.keys(HEALTH_SOURCES);
       const got = await Promise.allSettled(keys.map((k) => HEALTH_SOURCES[k][1]()));
-      if (closed) return;
+      if (kit.closed) return '';
       const s = {}, failed = [];
-      got.forEach((r, i) => { if (r.status === 'fulfilled') s[keys[i]] = r.value; else failed.push(`${HEALTH_SOURCES[keys[i]][0]} (${r.reason?.message || r.reason})`); });
-      checks = healthChecks(s);
-      open = new Set(checks.filter((c) => c.items.length && c.items.length <= 20).map((c) => c.id));
-      $('note').textContent = failed.length ? `Could not read: ${failed.join('; ')}. The checks that need them are left out.` : '';
-      $('note').style.display = failed.length ? 'block' : 'none';
+      got.forEach((r, i) => { if (r.status === 'fulfilled') s[keys[i]] = r.value; else failed.push(`${HEALTH_SOURCES[keys[i]][0]} (${errorText(r.reason)})`); });
+      if (s.refs?.failed.length) failed.push(...s.refs.failed);
+      checks = healthChecks(s).map((c) => ({ ...c, items: c.items.map((it, i) => ({ ...it, key: `${c.id}:${i}`, check: c })) }));
+      kit.note(failed.length ? `Could not read: ${failed.join('; ')}. The checks that need them are left out.` : '');
+      render();
+      // The first time, the checks with few items start open
+      if (first) {
+        first = false;
+        L.fold(true);
+        checks.filter((c) => c.items.length && c.items.length <= 20).forEach((c) => L.unfold(c.id));
+      }
       const found = checks.filter((c) => c.items.length);
       status(`${plural(checks.length, 'check')}: ${found.length ? `${found.length} found something (${plural(found.reduce((n, c) => n + c.items.length, 0), 'item')})` : 'nothing found'}.`);
-      $('reload').disabled = false;
-      $('csv').disabled = !found.length;
-      render();
+      return '';
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase();
-      const words = q.split(/\s+/).filter(Boolean);
-      const hit = (it) => words.every((w) => `${it.a} ${it.b} ${it.c}`.toLowerCase().includes(w));
-      let html = '', shown = 0;
+      const match = kit.matcher($('search').value), q = $('search').value.trim();
+      const groups = [];
       for (const c of checks) {
-        const items = c.items.filter(hit);
-        if ($('show').value === 'found' && !items.length) continue;
-        if (q && !items.length) continue;
-        shown += items.length;
-        const isOpen = open.has(c.id) || (q && items.length);
+        const items = c.items.filter((it) => match(it.a, () => `${it.a} ${it.b} ${it.c}`));
+        if (($('show').value === 'found' || q) && !items.length) continue;
         const mark = !c.items.length ? '<span class="tx-ok">✓</span>' : c.level === 'warn' ? '<span class="tx-warn">⚠</span>' : '<span class="tx-muted">ℹ</span>';
-        html += `<div class="tx-r tx-grp" data-g="${esc(c.id)}"><div><span class="tx-tw">${c.items.length ? (isOpen ? '▾' : '▸') : ''}</span>${mark}
-          <b>${esc(c.title)}</b><span class="tx-gr">${esc(c.hint)}</span><span class="sp"></span>
-          <span class="tx-gn">${c.items.length}${items.length < c.items.length ? ` · ${items.length} shown` : ''}</span></div></div>`;
-        if (!isOpen) continue;
-        html += items.map((it) => `<div class="tx-r"><div></div><div title="${esc(it.a)}">${esc(it.a)}</div><div title="${esc(it.b)}">${esc(it.b)}</div><div title="${esc(it.c)}">${esc(it.c)}</div></div>`).join('');
+        groups.push({ key: c.id, rows: items, empty: 'Nothing found.',
+          html: `${mark}<b>${esc(c.title)}</b><span class="tx-gr">${esc(c.hint)}</span><span class="sp"></span>
+            ${c.link && c.items.length ? `<button class="tx-b" data-check="${esc(c.id)}">Open in ${esc(tools.get(c.link.tool) || c.link.tool)}</button>` : ''}
+            <span class="tx-gn">${c.items.length}${items.length < c.items.length ? ` · ${items.length} shown` : ''}</span>` });
       }
-      const el = $('list');
-      el.style.setProperty('--cols', '38px minmax(180px,1fr) minmax(200px,1.3fr) minmax(140px,1fr)');
-      el.innerHTML = html || `<div class="tx-empty">${checks.length ? 'Nothing to show.' : ''}</div>`;
-      $('counts').textContent = `${plural(shown, 'item')} shown`;
+      L.draw(groups.flatMap((g) => g.rows), checks.reduce((n, c) => n + c.items.length, 0), groups);
     }
 
     $('list').addEventListener('click', (e) => {
-      const g = e.target.closest('.tx-grp');
-      if (!g) return;
-      open.has(g.dataset.g) ? open.delete(g.dataset.g) : open.add(g.dataset.g);
-      render();
+      const b = e.target.closest('[data-check]');
+      if (b) open(checks.find((c) => c.id === b.dataset.check).link);
     });
-    $('search').oninput = render;
-    $('show').onchange = render;
-    $('expand').onclick = () => { open = new Set(checks.map((c) => c.id)); render(); };
-    $('collapse').onclick = () => { open.clear(); render(); };
-    $('reload').onclick = load;
-    $('csv').onclick = () => downloadCsv(`3cx-health-${today()}.csv`,
-      [['Check', 'Item', 'Detail', 'More'], ...checks.flatMap((c) => c.items.map((it) => [c.title, it.a, it.b, it.c]))]);
-
+    $('expand').onclick = () => L.fold(false);
+    $('collapse').onclick = () => L.fold(true);
     load();
-    return { isDirty: () => false, destroy: () => { closed = true; } };
+    return kit.handle({ resume: () => load() });
   }
 
   // =====================================================================
@@ -4155,91 +4513,107 @@
     return parts.join('; ') || 'no forwarding set';
   }
 
-  function mountTemplate(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Template user<select data-r="tpl" class="tx-wide"><option value="">Loading...</option></select></label>
-        <label>Search<input data-r="search" placeholder="number, name, 1xx" style="width:200px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
-        <label>Show
-          <select data-r="filter"><option value="all">All users</option><option value="sel">Selected only</option></select>
-        </label>
-      </div>
-      <div class="tx-panel" style="display:block">
-        <div class="tx-panel-h">Copy</div>
-        <div class="tx-chips" data-r="sections">${TEMPLATE_SECTIONS.map((s) =>
-          `<label title="${esc(s.about || '')}"><input type="checkbox" data-sec="${s.id}" ${s.on ? 'checked' : ''}> ${esc(s.label)}</label>`).join('')}</div>
-        <pre class="tx-report" data-r="preview"></pre>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="apply" class="tx-primary" disabled>Copy</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+  const templateName = (f) => TEMPLATE_LABEL[f] || (f === 'ForwardingProfiles' ? 'Forwarding rules' : f);
+  // Read one user's fields (only those this 3CX has), with the forwarding profiles if they are asked for
+  async function readTemplateFields(id, fields) {
+    const plain = fields.filter((f) => f !== 'ForwardingProfiles'), fwd = fields.includes('ForwardingProfiles');
+    const { data: u } = await getFields((sel) => `/Users(${id})?$select=Id,Number${sel ? ',' + sel : ''}${fwd ? '&$expand=ForwardingProfiles' : ''}`, plain, true, 'user:' + plain.join(','));
+    return u;
+  }
+  // What the template sets for one user: the fields that differ from what the user has now
+  function templatePatch(t, tplUser, user, cur, fields) {
+    const patch = {};
+    for (const f of fields) {
+      if (f === 'ForwardingProfiles') {
+        if (!Array.isArray(cur.ForwardingProfiles)) throw new Error('3CX did not return the forwarding profiles of this user');
+        const next = profilesFor(t.ForwardingProfiles || [], tplUser, user, cur.ForwardingProfiles);
+        if (!covers(next, cur.ForwardingProfiles)) patch.ForwardingProfiles = next;
+      } else if (!covers(t[f], cur[f])) patch[f] = clone(t[f]);
+    }
+    return patch;
+  }
+  // [setting, now, new] for each change of a patch
+  function templateRows(cur, patch, peers) {
+    return Object.keys(patch).flatMap((f) => (f !== 'ForwardingProfiles' ? [[templateName(f), templateValue(f, cur[f], peers), templateValue(f, patch[f], peers)]]
+      : patch[f].map((p) => [p, cur[f].find((x) => x.Id === p.Id)]).filter(([p, was]) => !covers(p, was))
+        .map(([p, was]) => [`Forwarding: ${profileName(p)}`, profileSummary(was || {}, peers), profileSummary(p, peers)])));
+  }
+
+  function mountTemplate(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'filter'],
+      top: `<label>Template user<select data-r="tpl" class="tx-wide"><option value="">Loading...</option></select></label>
+        ${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}
+        <div style="flex-basis:100%">
+          <div class="tx-chips" data-r="sections" style="margin:4px 0">${TEMPLATE_SECTIONS.map((s) =>
+            `<label title="${esc(s.about || '')}"><input type="checkbox" data-sec="${s.id}" ${s.on ? 'checked' : ''}> ${esc(s.label)}</label>`).join('')}</div>
+          <pre class="tx-report" data-r="preview" style="max-height:140px;overflow:auto"></pre>
+        </div>`,
+      foot: '<button data-r="apply" class="tx-primary">Copy</button>',
+      render: () => render(), load: (fresh) => load(fresh),
+      buttons: () => {
+        const n = selected.size;
+        $('apply').textContent = n ? `Copy to ${plural(n, 'user')}` : 'Copy';
+        $('apply').disabled = !n || !tpl || !sections().length;
+      },
+    });
+    const { $, status } = kit;
     let data = { users: [], depts: [] };
     let peers = new Map();
     let tpl = null;           // { user, values } of the template user, as 3CX returns it now
-    let selected = new Set(); // user ids
-    let results = new Map();  // user id -> '' when copied, else the error
-    let shown = [], lastIdx = null, busy = false, closed = false;
-    const lines = linesOf;
+    let selected = new Set(); // user ids as text
 
     const sections = () => TEMPLATE_SECTIONS.filter((s) => root.querySelector(`[data-sec="${s.id}"]`).checked);
-    const allFields = (secs) => secs.flatMap((s) => s.fields);
-    // Read one user's fields (only those this 3CX has), with the forwarding profiles if they are asked for
-    async function readUser(id, fields) {
-      const plain = fields.filter((f) => f !== 'ForwardingProfiles');
-      const fwd = fields.includes('ForwardingProfiles');
-      const { data: u } = await getFields((sel) => `/Users(${id})?$select=Id,Number${sel ? ',' + sel : ''}${fwd ? '&$expand=ForwardingProfiles' : ''}`, plain, true, 'user:' + plain.join(','));
-      return u;
-    }
+    const person = (u) => `${u.Number} ${u.name}`.trim();
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.id, csv: 'template-users', empty: () => (data.users.length ? 'No users match the filters.' : ''),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(180px,1.4fr)', val: (u) => u.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(140px,1fr)', val: deptNames },
+        { id: 'Email', label: 'E-mail', w: 'minmax(160px,1fr)', val: (u) => u.email, cls: () => 'tx-faint' },
+      ],
+    });
 
     async function load() {
       status('Loading users...');
       try {
-        [data, peers] = await Promise.all([loadUserList(userQueries('Id')), loadPeers().catch(() => new Map())]);
-        if (closed) return;
-        const keep = $('tpl').value;
-        $('tpl').innerHTML = '<option value="">Choose a user</option>' + data.users.map((u) => `<option value="${u.id}">${esc(u.Number)} ${esc(u.name)}</option>`).join('');
+        [data, peers] = await Promise.all([loadUserList(userQueries('Id,EmailAddress')), loadPeers().catch(() => new Map())]);
+        if (kit.closed) return '';
+        const keep = $('tpl').value || kit.stored('tpl') || '';
+        $('tpl').innerHTML = options(data.users.map((u) => [u.id, person(u)]), 'Choose a user');
         $('tpl').value = keep;
         if ($('tpl').selectedIndex < 0) $('tpl').value = '';
-        const keepD = $('dept').value;
-        $('dept').innerHTML = '<option value="">All departments</option>' + data.depts.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}</option>`).join('');
-        $('dept').value = keepD;
-        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+        kit.fill('dept', options(data.depts.map((d) => [d.id, d.name]), 'All departments'));
         selected = new Set([...selected].filter((id) => data.users.some((u) => String(u.id) === id)));
         status(`${plural(data.users.length, 'user')}. Choose the template user, what to copy, and tick the users to copy it to.`);
         await loadTemplate();
-      } catch (e) { status('Error: ' + e.message); }
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     async function loadTemplate() {
       const id = $('tpl').value;
       tpl = null;
+      kit.store({ tpl: id });
       if (!id) { $('preview').textContent = 'Choose the template user to see what is copied.'; return render(); }
       const user = data.users.find((u) => String(u.id) === id);
-      $('preview').textContent = `Reading ${user.Number} ${user.name}...`;
+      $('preview').textContent = `Reading ${person(user)}...`;
       render();
       try {
-        const values = await readUser(id, allFields(TEMPLATE_SECTIONS));
-        if (closed || $('tpl').value !== id) return;
+        const values = await readTemplateFields(id, TEMPLATE_SECTIONS.flatMap((s) => s.fields));
+        if (kit.closed || $('tpl').value !== id) return;
         tpl = { user, values };
         selected.delete(id);
-      } catch (e) { $('preview').textContent = 'Could not read the template user: ' + e.message; }
-      preview();
+      } catch (e) { $('preview').textContent = 'Could not read the template user: ' + errorText(e); }
+      showTemplate();
       render();
     }
 
-    function preview() {
+    function showTemplate() {
       if (!tpl) return;
       const v = tpl.values, out = [];
       for (const s of sections()) {
@@ -4250,110 +4624,386 @@
           for (const p of v.ForwardingProfiles || []) out.push(`  ${profileName(p)}: ${profileSummary(p, peers)}`);
           continue;
         }
-        out.push(`${s.label}: ` + have.map((f) => `${TEMPLATE_LABEL[f] || f} ${templateValue(f, v[f], peers)}`).join(' · '));
+        out.push(`${s.label}: ` + have.map((f) => `${templateName(f)} ${templateValue(f, v[f], peers)}`).join(' · '));
         if (s.about) out.push('  ' + s.about);
       }
       $('preview').textContent = out.join('\n') || 'Tick what to copy.';
     }
 
-    function visible() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null;
-      const dept = $('dept').value, f = $('filter').value;
-      return data.users.filter((u) => {
+    function render() {
+      const match = kit.matcher($('search').value), dept = $('dept').value, f = $('filter').value;
+      L.draw(data.users.filter((u) => {
         if (String(u.id) === $('tpl').value) return false;
-        if (q) {
-          if (prefix !== null) { if (!u.Number.startsWith(prefix)) return false; }
-          else if (!q.split(/\s+/).every((w) => `${u.Number} ${u.name} ${u.email}`.toLowerCase().includes(w))) return false;
-        }
+        if (!match(u.Number, () => `${u.Number} ${u.name} ${u.email}`)) return false;
         if (dept && !u.depts.some((d) => d.id === dept)) return false;
         return f !== 'sel' || selected.has(String(u.id));
+      }), data.users.length);
+    }
+
+    $('apply').onclick = async () => {
+      const secs = sections(), fields = secs.flatMap((s) => s.fields).filter((f) => f in (tpl?.values || {}));
+      const users = data.users.filter((u) => selected.has(String(u.id)));
+      if (!fields.length || !users.length || kit.busy) return;
+      // Read every user first, so the preview shows what changes for each of them
+      kit.begin();
+      const plans = await kit.run(users, {
+        verb: 'Reading', label: person, key: (u) => u.id,
+        fn: async (u) => { const cur = await readTemplateFields(u.id, fields); return { cur, patch: templatePatch(tpl.values, tpl.user, u, cur, fields) }; },
       });
+      kit.end();
+      if (kit.closed) return;
+      const unread = plans.filter((r) => r.state !== 'ok'), same = plans.filter((r) => r.state === 'ok' && !Object.keys(r.patch).length);
+      const todo = plans.filter((r) => r.state === 'ok' && Object.keys(r.patch).length);
+      status('');
+      if (!todo.length) {
+        if (unread.length) kit.showResults(plans.map((r) => (r.state === 'ok' ? { ...r, text: 'already the same' } : r)), 'Reading');
+        return tell('Nothing to copy', `${same.length ? `${plural(same.length, 'user')} already ${same.length === 1 ? 'has' : 'have'} these settings.` : ''}${unread.length ? ` ${plural(unread.length, 'user')} could not be read.` : ''}`);
+      }
+      if (!(await preview({
+        title: `Copy from ${person(tpl.user)} to ${plural(todo.length, 'user')}`, note: `This replaces these settings of each user: ${secs.map((s) => s.label.toLowerCase()).join(', ')}.`,
+        warn: [secs.some((s) => s.id === 'rec') && 'Call recording is included: check the legal requirements (consent, GDPR) first.',
+          same.length && `${plural(same.length, 'user')} already ${same.length === 1 ? 'has' : 'have'} these settings and ${same.length === 1 ? 'is' : 'are'} left out.`,
+          unread.length && `${plural(unread.length, 'user')} could not be read and ${unread.length === 1 ? 'is' : 'are'} left out: ${unread.map((r) => r.label).join(', ')}.`],
+        head: ['User', 'Setting', 'Now', 'New'], rows: todo.flatMap((r) => templateRows(r.cur, r.patch, peers).map((x) => [r.label, ...x])), action: 'Copy', file: 'template',
+      }))) return;
+      await kit.batch({
+        title: `Copy from ${tpl.user.Number}`, items: todo.map((r) => r.item), noun: 'user', done: 'have the settings of the template', rest: 'The others stay selected.',
+        label: person, key: (u) => u.id,
+        fn: async (u, undo) => {
+          const target = { read: () => readTemplateFields(u.id, fields), write: (f) => api(`/Users(${u.id})`, patchOf(u.id, f)) };
+          const cur = await target.read(), patch = templatePatch(tpl.values, tpl.user, u, cur, fields);
+          if (!Object.keys(patch).length) return { text: 'already the same' };
+          return writeFields({ undo, key: String(u.id), label: person(u), rows: templateRows(cur, patch, peers).map(([w, was, now]) => [w, now, was]), target, was: cur, sent: patch, name: templateName });
+        },
+        after: (results) => results.forEach((r) => { if (r.state === 'ok') selected.delete(String(r.item.id)); }),
+      });
+    };
+
+    $('sections').addEventListener('change', () => { showTemplate(); kit.sync(); });
+    $('tpl').onchange = () => { kit.hideResults(); loadTemplate(); };
+    load();
+    return kit.handle();
+  }
+
+  // =====================================================================
+  // Tool: Edit users (names, email, mobile, caller ID and department in one sheet)
+  // =====================================================================
+  // Cells are edited in place; a block of cells copied from Excel can be pasted into a cell, and a list with a header row
+  // is matched by extension number. Saving sends only the changed fields (PATCH Users) and reads them again. A new
+  // department keeps the user's role (see moveUserDept); a user with a role in several departments is changed in 3CX.
+  const phoneCheck = (v) => (!v || /^\+?[0-9][0-9 ()-]*$/.test(v) ? '' : 'only digits, spaces, + ( ) and -');
+  const SHEET_FIELDS = [
+    { key: 'FirstName', label: 'First name', w: 'minmax(110px,1fr)', check: (v) => (v ? '' : 'a first name is needed') },
+    { key: 'LastName', label: 'Last name', w: 'minmax(110px,1fr)' },
+    { key: 'EmailAddress', label: 'E-mail', w: 'minmax(190px,1.5fr)', check: (v) => (!v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? '' : 'not an e-mail address') },
+    { key: 'Mobile', label: 'Mobile', w: 'minmax(120px,1fr)', check: phoneCheck },
+    { key: 'OutboundCallerID', label: 'Outbound caller ID', w: 'minmax(130px,1fr)', check: phoneCheck },
+    { key: 'dept', label: 'Department', w: 'minmax(140px,1fr)' },
+  ];
+  const SHEET_FIELD = Object.fromEntries(SHEET_FIELDS.map((f) => [f.key, f]));
+  // Column titles of a pasted list, in English and Dutch
+  const SHEET_HEADERS = {
+    Number: ['number', 'extension', 'ext', 'extension number', 'nummer', 'extensie', 'toestel', 'toestelnummer', 'intern nummer'],
+    FirstName: ['first name', 'firstname', 'given name', 'voornaam'],
+    LastName: ['last name', 'lastname', 'surname', 'family name', 'achternaam'],
+    EmailAddress: ['email', 'e-mail', 'mail', 'email address', 'e-mail address', 'e-mailadres', 'emailadres'],
+    Mobile: ['mobile', 'mobile number', 'cell', 'cell phone', 'mobiel', 'mobiel nummer', 'mobiele nummer', 'gsm'],
+    OutboundCallerID: ['caller id', 'outbound caller id', 'callerid', 'nummerweergave', 'uitgaand nummer', 'uitgaande nummerweergave'],
+    dept: ['department', 'group', 'afdeling'],
+  };
+  const USERS_SHEET = userQueries('Id,EmailAddress,Mobile', 'OutboundCallerID');
+  const userFields = (id) => entityFields(`/Users(${id})`, id, '?$select=Id,FirstName,LastName,EmailAddress,Mobile,OutboundCallerID');
+
+  // A table of text: from Excel (tabs), or CSV with semicolons or commas; quotes as Excel writes them
+  function parseTable(text) {
+    const s = String(text ?? '').replace(/^\ufeff/, '').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+    const first = s.split('\n')[0] || '';
+    const sep = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
+    const rows = [[]];
+    let cell = '', quoted = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (quoted) {
+        if (c !== '"') cell += c;
+        else if (s[i + 1] === '"') { cell += '"'; i++; } else quoted = false;
+      } else if (c === '"' && !cell.trim()) { quoted = true; cell = ''; }
+      else if (c === sep) { rows[rows.length - 1].push(cell); cell = ''; }
+      else if (c === '\n') { rows[rows.length - 1].push(cell); cell = ''; rows.push([]); }
+      else cell += c;
+    }
+    rows[rows.length - 1].push(cell);
+    return { rows: s ? rows.map((r) => r.map((x) => x.trim())) : [], sep };
+  }
+
+  function mountUserSheet(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'missing', 'filter'],
+      top: `${SEARCH_FILTER('number, name, e-mail')}${DEPT_FILTER}
+        <label>Empty<select data-r="missing"><option value="">Any</option><option value="email">No e-mail</option><option value="mobile">No mobile</option><option value="cid">No caller ID</option></select></label>
+        ${SHOW_FILTER(['changed', 'Changes only'])}`,
+      tools: `<button data-r="set">Set a value</button><button data-r="paste">Paste a list</button><button data-r="revert">Discard changes</button>
+        <span class="tx-muted">Click a cell to change it. Paste cells from Excel into a cell.</span>`,
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load: (fresh) => load(fresh), dirty: () => pending.size > 0,
+      buttons: () => {
+        $('set').disabled = !selected.size;
+        $('revert').disabled = !pending.size;
+        $('save').disabled = !pending.size;
+        $('save').textContent = pending.size ? `Save ${plural(pending.size, 'user')}` : 'Save';
+      },
+    });
+    const { $, status } = kit;
+    let users = [], depts = [];   // users from loadUserList, key: their id as text
+    let pending = new Map();      // user key -> { field: new value }; a department as its id
+    let selected = new Set();
+    let cur = null;               // { k, f }: the cell with the focus; edit: typing in it
+
+    const person = (u) => `${u.Number} ${u.name}`.trim();
+    const orig = (u, f) => (f === 'dept' ? u.depts[0]?.id ?? '' : String(u.raw[f] ?? ''));
+    const value = (u, f) => { const p = pending.get(u.key); return p && f in p ? p[f] : orig(u, f); };
+    const deptName = (id) => depts.find((d) => d.id === String(id))?.name || '';
+    const text = (u, f) => (f === 'dept' ? deptName(value(u, f)) : value(u, f));
+    const lock = (u, f) => (f !== 'dept' ? '' : u.ownDepts > 1 ? 'A role in several departments: change this in 3CX' : !u.depts.length ? 'No department role could be read' : '');
+    const problem = (u, f) => SHEET_FIELD[f].check?.(value(u, f)) || '';
+    const changed = (u, f) => f in (pending.get(u.key) || {});
+
+    // Mark a change; the value 3CX has removes the mark. Returns '' or why it can't
+    function stage(u, f, v) {
+      v = String(v ?? '').trim();
+      if (lock(u, f)) return lock(u, f);
+      if (f === 'dept') {
+        const d = depts.find((x) => x.id === v || x.name.toLowerCase() === v.toLowerCase());
+        if (!d) return `no department "${v}"`;
+        v = d.id;
+      }
+      const p = { ...pending.get(u.key) };
+      if (v === orig(u, f)) delete p[f]; else p[f] = v;
+      if (Object.keys(p).length) pending.set(u.key, p); else pending.delete(u.key);
+      return '';
+    }
+    // [field, now, new] of the changes of a user
+    const changeRows = (u) => Object.keys(pending.get(u.key) || {}).map((f) => [SHEET_FIELD[f].label, (f === 'dept' ? deptName(orig(u, f)) : orig(u, f)) || 'empty', text(u, f) || 'empty']);
+
+    const cell = (u, f) => {
+      if (cur?.edit && cur.k === u.key && cur.f === f) {
+        return f === 'dept' ? `<select class="tx-in" data-in="${f}">${options(depts.map((d) => [d.id, d.name]))}</select>` : `<input class="tx-in" data-in="${f}" value="${esc(value(u, f))}">`;
+      }
+      const why = lock(u, f), bad = problem(u, f);
+      return `<span class="tx-cell${bad ? ' tx-no' : ''}${cur?.k === u.key && cur.f === f ? ' tx-cur' : ''}" data-f="${f}" tabindex="-1"${why || bad ? ` title="${esc(why || bad)}"` : ''}>${esc(text(u, f)) || '&nbsp;'}</span>`;
+    };
+    const L = kit.list({
+      selected: () => selected, key: (u) => u.key, csv: 'users', extra: () => (pending.size ? ` · ${pending.size} changed` : ''),
+      empty: () => (users.length ? 'No users match the filters.' : 'No users found.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+        ...SHEET_FIELDS.map((f) => ({
+          id: f.key, label: f.label, w: f.w, val: (u) => text(u, f.key), html: (u) => cell(u, f.key), title: () => '',
+          cls: (u) => `tx-ed${changed(u, f.key) ? ' tx-chg' : ''}${lock(u, f.key) ? ' tx-faint' : ''}`,
+        })),
+      ],
+      onClick: (e, u) => {
+        const c = e.target.closest('[data-f], [data-in]');
+        if (c?.dataset.f) go(u.key, c.dataset.f, !lock(u, c.dataset.f));
+        return !!c;
+      },
+    });
+
+    async function load(fresh = false) {
+      status('Loading users...');
+      try {
+        const list = await loadUserList(USERS_SHEET);
+        if (kit.closed) return '';
+        users = list.users.map((u) => ({ ...u, key: String(u.id) }));
+        depts = list.depts;
+        const keep = fresh ? [] : [...pending];
+        pending = new Map();
+        for (const [k, ch] of keep) { const u = users.find((x) => x.key === k); if (u) Object.entries(ch).forEach(([f, v]) => stage(u, f, v)); }
+        selected = new Set([...selected].filter((k) => users.some((u) => u.key === k)));
+        kit.fill('dept', options(depts.map((d) => [d.id, d.name]), 'All departments'));
+        kit.note(users.length && !users.some((u) => 'Mobile' in u.raw) ? 'This 3CX version did not return the mobile numbers.' : '');
+        render();
+        status(`${plural(users.length, 'user')}. Click a cell to change it, or paste a list.`);
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     function render() {
-      shown = visible();
-      const rows = shown.map((u) => {
-        const s = selected.has(String(u.id)), res = results.get(String(u.id));
-        const badge = res === undefined ? '' : res === '' ? '<span class="tx-badge new">copied</span>' : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${u.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div><b>${esc(u.Number)}</b></div><div title="${esc(u.name)}">${esc(u.name)}</div>
-          <div>${esc(u.depts.map((d) => d.name).join(', '))}</div><div title="${esc(res || '')}">${badge}</div></div>`;
-      }).join('');
-      const el = $('list');
-      el.style.setProperty('--cols', '38px 80px minmax(180px,1.4fr) minmax(140px,1fr) 90px');
-      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Result</div></div>' +
-        (rows || `<div class="tx-empty">${data.users.length ? 'No users match the filters.' : ''}</div>`);
-      const n = selected.size;
-      $('counts').textContent = `${shown.length} visible · ${n} selected`;
-      $('apply').textContent = n ? `Copy to ${plural(n, 'user')}` : 'Copy';
-      $('apply').disabled = !n || !tpl || !sections().length || busy;
-      for (const r of ['reload', 'selall', 'selnone', 'tpl']) $(r).disabled = busy;
+      const match = kit.matcher($('search').value), dept = $('dept').value, missing = $('missing').value, f = $('filter').value;
+      L.draw(users.filter((u) => {
+        if (!match(u.Number, () => `${u.Number} ${value(u, 'FirstName')} ${value(u, 'LastName')} ${value(u, 'EmailAddress')}`)) return false;
+        if (dept && !u.depts.some((d) => d.id === dept)) return false;
+        if (missing && value(u, { email: 'EmailAddress', mobile: 'Mobile', cid: 'OutboundCallerID' }[missing])) return false;
+        return f === 'sel' ? selected.has(u.key) : f === 'changed' ? pending.has(u.key) : true;
+      }), users.length);
+      focusCur();
     }
 
-    async function apply() {
-      const secs = sections();
-      const fields = allFields(secs).filter((f) => f in tpl.values);
-      const users = data.users.filter((u) => selected.has(String(u.id)));
-      if (!fields.length || !users.length || busy) return;
-      if (!confirm(`Copy from ${tpl.user.Number} ${tpl.user.name} to ${plural(users.length, 'user')}?\n\n${secs.map((s) => '• ' + s.label).join('\n')}\n\n` +
-        'This replaces these settings of each user.' + (secs.some((s) => s.id === 'rec') ? '\n\nCall recording is included: check the legal requirements first.' : '') +
-        `\n\n${lines(users, (u) => `${u.Number} ${u.name}`)}`)) return;
-      busy = true;
-      results = new Map();
-      render();
-      const t = tpl.values;
-      for (let i = 0; i < users.length && !closed; i++) {
-        const u = users[i];
-        status(`Copying ${i + 1}/${users.length}: ${u.Number} ${u.name}`);
-        try {
-          const cur = await readUser(u.id, fields);
-          const patch = { Id: u.id };
-          for (const f of fields) {
-            if (f === 'ForwardingProfiles') {
-              if (!Array.isArray(cur.ForwardingProfiles)) throw new Error('3CX did not return the forwarding profiles of this user');
-              patch.ForwardingProfiles = profilesFor(t.ForwardingProfiles || [], tpl.user, u, cur.ForwardingProfiles);
-            } else patch[f] = clone(t[f]);
-          }
-          await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify(patch) });
-          // Check what 3CX has now
-          const after = await readUser(u.id, fields);
-          const lost = fields.filter((f) => !covers(patch[f], after[f]));
-          results.set(String(u.id), lost.length ? `3CX did not keep: ${lost.map((f) => TEMPLATE_LABEL[f] || (f === 'ForwardingProfiles' ? 'forwarding rules' : f)).join(', ')}` : '');
-        } catch (e) { results.set(String(u.id), e.message); }
-        render();
+    // --- The cell with the focus, and typing in it ---
+    const cellEl = () => cur && $('list').querySelector(`.tx-r[data-k="${cur.k}"] [data-${cur.edit ? 'in' : 'f'}="${cur.f}"]`);
+    function focusCur() {
+      const el = cellEl();
+      if (!el) return;
+      el.focus();
+      if (el.tagName === 'SELECT') el.value = value(users.find((u) => u.key === cur.k), cur.f);
+      if (el.tagName === 'INPUT' && cur.typed != null) { el.value = cur.typed; cur.typed = null; }
+    }
+    function go(k, f, edit = false, typed = null) {
+      // What was typed in the cell before stays
+      const el = cur?.edit && cellEl(), u = el && users.find((x) => x.key === cur.k);
+      if (u) { const why = stage(u, cur.f, el.value); if (why) status(`${person(u)}: ${why}`); kit.sync(); }
+      const was = cur?.k;
+      cur = { k, f, edit, typed };
+      L.refresh([...new Set([was, k].filter(Boolean))]);
+      focusCur();
+    }
+    // Keep what was typed in the cell, and go to another cell (dr rows, dc columns further)
+    function commit(dr = 0, dc = 0) {
+      const el = cellEl(), u = users.find((x) => x.key === cur?.k);
+      if (!u || !cur.edit || !el) return;
+      const why = stage(u, cur.f, el.value);
+      if (why) status(`${person(u)}: ${why}`);
+      move(dr, dc);
+      kit.sync();
+    }
+    function move(dr, dc) {
+      const rows = L.shown, fields = SHEET_FIELDS.map((x) => x.key);
+      const r = Math.max(0, Math.min(rows.length - 1, rows.findIndex((u) => u.key === cur.k) + dr)), c = Math.max(0, Math.min(fields.length - 1, fields.indexOf(cur.f) + dc));
+      const k = cur.k;
+      cur = { k: rows[r]?.key ?? k, f: fields[c], edit: false };
+      L.refresh([...new Set([k, cur.k])]);
+      focusCur();
+    }
+    $('list').addEventListener('keydown', (e) => {
+      if (!cur || kit.busy) return;
+      const u = users.find((x) => x.key === cur.k);
+      if (cur.edit) {
+        if (e.key === 'Enter') { e.preventDefault(); commit(e.shiftKey ? -1 : 1, 0); }
+        else if (e.key === 'Tab') { e.preventDefault(); commit(0, e.shiftKey ? -1 : 1); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cur.edit = false; L.refresh([cur.k]); focusCur(); }
+        return;
       }
-      busy = false;
-      if (closed) return;
-      const ok = users.filter((u) => results.get(String(u.id)) === '');
-      const bad = users.filter((u) => results.get(String(u.id)));
-      selected = new Set([...selected].filter((id) => results.get(id) !== ''));
-      render();
-      status(`Copied to ${ok.length} of ${plural(users.length, 'user')}.` +
-        (bad.length ? `\n${bad.length} not (fully): ${bad.length === 1 ? 'it stays' : 'they stay'} selected.\n` + lines(bad, (u) => `${u.Number} ${u.name}: ${results.get(String(u.id))}`) : ''));
-    }
-
-    $('list').addEventListener('click', (e) => {
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((u) => String(u.id) === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
-      lastIdx = idx;
-      render();
+      const arrows = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], Tab: [0, e.shiftKey ? -1 : 1] };
+      if (arrows[e.key]) { e.preventDefault(); move(...arrows[e.key]); }
+      else if ((e.key === 'Enter' || e.key === 'F2') && !lock(u, cur.f)) { e.preventDefault(); go(cur.k, cur.f, true); }
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && cur.f !== 'dept') { e.preventDefault(); stage(u, cur.f, ''); L.refresh([cur.k]); focusCur(); kit.sync(); }
+      else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !lock(u, cur.f) && cur.f !== 'dept') { e.preventDefault(); go(cur.k, cur.f, true, e.key); }
     });
-    $('sections').addEventListener('change', () => { preview(); render(); });
-    $('tpl').onchange = () => { results = new Map(); loadTemplate(); };
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((u) => selected.add(String(u.id))); render(); };
-    $('selnone').onclick = () => { selected.clear(); render(); };
-    $('reload').onclick = () => { results = new Map(); load(); };
-    $('apply').onclick = apply;
+    // Leaving a cell keeps what was typed
+    $('list').addEventListener('focusout', (e) => {
+      if (!cur?.edit || !e.target.matches('[data-in]') || $('list').contains(e.relatedTarget)) return;
+      setTimeout(() => { if (cur?.edit && document.activeElement !== cellEl()) commit(); }, 0);
+    });
+    $('list').addEventListener('change', (e) => { if (e.target.matches('select[data-in]')) commit(); });
+    // A block of cells from Excel, from the cell with the focus to the right and down
+    $('list').addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      if (!cur || kit.busy || (cur.edit && !/[\t\n]/.test(text.replace(/\n$/, '')))) return;
+      e.preventDefault();
+      const fields = SHEET_FIELDS.map((x) => x.key), r0 = L.shown.findIndex((u) => u.key === cur.k), c0 = fields.indexOf(cur.f), why = [];
+      const block = text.includes('\t') ? text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n').map((l) => l.split('\t')) : parseTable(text).rows;
+      block.forEach((cells, i) => {
+        const u = L.shown[r0 + i];
+        if (!u) return why.push(`row ${i + 1}: no user below`);
+        cells.forEach((v, j) => { const f = fields[c0 + j]; if (f) { const w = stage(u, f, v.trim()); if (w) why.push(`${u.Number} ${SHEET_FIELD[f].label}: ${w}`); } });
+      });
+      cur.edit = false;
+      render();
+      status(`Pasted ${plural(block.length, 'row')}. Check the changes and click Save.${why.length ? `\nNot taken over: ${why.slice(0, 8).join('; ')}${why.length > 8 ? '; …' : ''}` : ''}`);
+    });
+
+    // --- Set one value for the ticked users ---
+    $('set').onclick = () => {
+      const sel = users.filter((u) => selected.has(u.key));
+      if (!sel.length) return;
+      const P = kit.panel(`
+        <div class="tx-panel-h">Set a value for ${plural(sel.length, 'user')}</div>
+        <div class="tx-prow"><label>Field<select data-p="f">${options(SHEET_FIELDS.map((f) => [f.key, f.label]))}</select></label>
+          <label>New value<span data-p="slot"></span></label></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Mark changes</button><button data-p="cancel">Cancel</button><span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
+      const slot = () => { P('slot').innerHTML = P('f').value === 'dept' ? `<select data-p="v">${options(depts.map((d) => [d.id, d.name]))}</select>` : '<input data-p="v" style="width:220px">'; };
+      P('f').onchange = slot;
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => {
+        const f = P('f').value, why = sel.map((u) => [u, stage(u, f, P('v').value)]).filter(([, w]) => w);
+        kit.hidePanel();
+        render();
+        status(`${SHEET_FIELD[f].label} set for ${plural(sel.length - why.length, 'user')}. Check the changes and click Save.${why.length ? `\nNot for: ${why.map(([u, w]) => `${u.Number} (${w})`).join(', ')}` : ''}`);
+      };
+      slot();
+    };
+
+    // --- Paste a list with a header row: matched by extension number ---
+    $('paste').onclick = () => {
+      const P = kit.panel(`
+        <div class="tx-panel-h">Paste a list</div>
+        <div class="tx-muted" style="margin-bottom:6px">Copy the columns from Excel, with their titles, or paste a CSV. One column is the extension number; the others can be
+          ${SHEET_FIELDS.map((f) => f.label.toLowerCase()).join(', ')}. Dutch titles work too (voornaam, afdeling, mobiel, ...).</div>
+        <textarea data-p="text" rows="6" placeholder="Number&#9;First name&#9;E-mail&#10;101&#9;Ann&#9;ann@example.com"></textarea>
+        <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary" disabled>Mark changes</button><button data-p="cancel">Cancel</button></div>`);
+      const read = () => {
+        const { rows } = parseTable(P('text').value);
+        if (rows.length < 2) return { error: rows.length ? 'Only a title row: add the users below it.' : '' };
+        const cols = rows[0].map((h) => Object.keys(SHEET_HEADERS).find((k) => SHEET_HEADERS[k].includes(h.toLowerCase().replace(/[_.]/g, ' ').replace(/\s+/g, ' ').trim())));
+        const num = cols.indexOf('Number');
+        if (num < 0) return { error: `No column with the extension number. The titles are: ${rows[0].join(', ')}` };
+        const unknown = rows[0].filter((_, i) => !cols[i]), lines = rows.slice(1).filter((r) => r.some(Boolean));
+        const found = lines.map((r) => [r, users.find((u) => u.Number === r[num])]);
+        return { cols, num, unknown, found, missing: found.filter(([, u]) => !u).map(([r]) => r[num]) };
+      };
+      P('text').oninput = () => {
+        const x = read();
+        P('go').disabled = !!x.error || !x.found?.some(([, u]) => u);
+        P('info').className = x.error ? 'tx-no' : 'tx-muted';
+        P('info').textContent = x.error ?? `${plural(x.found.filter(([, u]) => u).length, 'user')} found. Columns: ${x.cols.filter((c) => c && c !== 'Number').map((c) => SHEET_FIELD[c].label).join(', ') || 'none'}.` +
+          (x.unknown.length ? ` Not used: ${x.unknown.join(', ')}.` : '') + (x.missing.length ? ` Not found: ${x.missing.slice(0, 10).join(', ')}${x.missing.length > 10 ? ', …' : ''}.` : '');
+      };
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => {
+        const x = read(), why = [];
+        for (const [r, u] of x.found) if (u) x.cols.forEach((c, i) => { if (c && c !== 'Number') { const w = stage(u, c, r[i] ?? ''); if (w) why.push(`${u.Number} ${SHEET_FIELD[c].label}: ${w}`); } });
+        kit.hidePanel();
+        render();
+        status(`${plural(pending.size, 'user')} with changes. Check them and click Save.${why.length ? `\nNot taken over: ${why.slice(0, 8).join('; ')}${why.length > 8 ? '; …' : ''}` : ''}` +
+          (x.missing.length ? `\nNot found: ${x.missing.join(', ')}` : ''));
+      };
+    };
+    $('revert').onclick = () => { pending = new Map(); cur = null; render(); };
+
+    $('save').onclick = async () => {
+      if (cur?.edit) commit();
+      const todo = users.filter((u) => pending.has(u.key));
+      if (!todo.length || kit.busy) return;
+      const bad = todo.flatMap((u) => Object.keys(pending.get(u.key)).filter((f) => problem(u, f)).map((f) => `${person(u)}, ${SHEET_FIELD[f].label}: ${problem(u, f)}`));
+      if (bad.length) return tell('Check the red cells', bad.join('\n'));
+      if (!(await preview({
+        title: `Change ${plural(todo.length, 'user')}`, head: ['Number', 'Name', 'Field', 'Now', 'New'], action: 'Save', file: 'users',
+        warn: [todo.some((u) => 'dept' in pending.get(u.key)) && 'A new department keeps the role of the user. Office hours, holidays and what the user can see may change with it.'],
+        rows: todo.flatMap((u) => changeRows(u).map((r) => [u.Number, u.name, ...r])),
+      }))) return;
+      cur = null;
+      await kit.batch({
+        title: 'Edit users', items: todo, noun: 'user', done: 'saved', rest: 'What was not saved is still marked in green.', label: person, key: (u) => u.key,
+        fn: async (u, undo) => {
+          const { dept, ...fields } = pending.get(u.key), rows = changeRows(u).map(([w, was, now]) => [w, now, was]);
+          let r = {};
+          if (Object.keys(fields).length) r = await writeFields({ undo, key: u.key, label: person(u), rows: rows.filter(([w]) => w !== 'Department'), target: userFields(u.id), sent: fields, name: (f) => SHEET_FIELD[f].label.toLowerCase() });
+          if (dept !== undefined) {
+            const m = await moveUserDept(u.Number, Number(dept));
+            undo.add({ key: u.key, label: person(u), rows: [['Department', deptName(dept), m.from.name]], fn: undoMoveDept(u.Number, m.from.id, Number(dept)) });
+            if (m.problem) r = { state: 'warn', text: [r.text, m.problem].filter(Boolean).join('; ') };
+          }
+          return r;
+        },
+        after: (results) => results.forEach((r) => { if (r.state === 'ok') pending.delete(r.key); }),
+      });
+    };
 
     load();
-    return { isDirty: () => busy, destroy: () => { closed = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -4371,203 +5021,133 @@
   const FW_WAIT_DEFAULT = '10';
   const fwSendable = (d) => d.fwOutdated && d.sipId != null && !d.dect;
 
-  function mountFirmware(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, name, model, MAC, version" style="width:240px"></label>
-        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+  function mountFirmware(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'model', 'online', 'fw', 'filter'],
+      top: `${SEARCH_FILTER('number, name, model, MAC, version')}${DEPT_FILTER}
         <label>Model<select data-r="model" style="max-width:220px"><option value="">All models</option></select></label>
         <label>Online
           <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
         </label>
         <label>Firmware
           <select data-r="fw"><option value="update" selected>Update available</option><option value="current">Up to date</option><option value="">All phones</option></select>
-        </label>
-        <label>Show
-          <select data-r="filter"><option value="all">All</option><option value="sel">Selected only</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <label class="tx-wait" title="Each phone downloads the firmware from the PBX and restarts. You can change this while the upgrade runs.">Wait between phones
-          <select data-r="wait">${RPS_WAITS.map(([s, t]) => `<option value="${s}">${t}</option>`).join('')}</select>
-        </label>
-        <button data-r="reload">Reload</button>
-        <button data-r="stop" style="display:none">Stop</button>
-        <button data-r="send" class="tx-primary" disabled>Upgrade firmware</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        </label>${SHOW_FILTER()}`,
+      foot: `${WAIT_FIELD('Each phone downloads the firmware from the PBX and restarts.')}<button data-r="send" class="tx-primary">Upgrade firmware</button>`,
+      render: () => render(), load: (fresh) => load(fresh),
+      buttons: () => {
+        const n = selPhones().length;
+        $('send').textContent = n ? `Upgrade firmware of ${plural(n, 'phone')}` : 'Upgrade firmware';
+        $('send').disabled = !n;
+      },
+    });
+    const { $, status } = kit;
+    const wait = phoneWait(kit, FW_WAIT_KEY, FW_WAIT_DEFAULT);
     let devices = [];
     let firmwares = new Map(); // Firmwares Id -> { Version, ... }
     let selected = new Set();  // device keys
     let results = new Map();   // MAC -> '' when 3CX accepted the upgrade, else the error
-    let shown = [], lastIdx = null, sortKey = 'Number', busy = false, stopping = false, closed = false;
-    const lines = linesOf;
 
-    $('wait').value = lsGet(FW_WAIT_KEY, FW_WAIT_DEFAULT);
-    if ($('wait').selectedIndex < 0) $('wait').value = FW_WAIT_DEFAULT;
-    $('wait').onchange = () => lsSet(FW_WAIT_KEY, $('wait').value);
-    async function pause(label) {
-      for (let left = Number($('wait').value) || 0; left > 0 && !stopping; left--) {
-        status(label(left));
-        await new Promise((r) => setTimeout(r, 1000));
-      }
-    }
-    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
     const latest = (d) => firmwares.get(d.fwLatest)?.Version || '';
     // One entry per phone (MAC): a phone with lines for several extensions has a row for each
     const selPhones = () => [...new Map(devices.filter((d) => selected.has(d.key) && fwSendable(d)).map((d) => [d.mac || d.key, d])).values()];
+    const result = (d) => { const r = results.get(d.mac); return r === undefined ? '' : r ? 'failed' : 'sent'; };
+    const phoneText = (d) => `${d.number} ${d.name}, ${d.model} (${d.mac})`;
 
-    async function refresh() {
-      const [data, fws] = await Promise.all([firstWorking(FW_DEVICES), getAll('/Firmwares?$select=Id,Vendor,Model,Version,Default').catch(() => [])]);
-      devices = data.map(sipDevice);
-      firmwares = new Map(fws.map((f) => [String(f.Id), f]));
-      selected = new Set([...selected].filter((k) => devices.some((d) => d.key === k && fwSendable(d))));
-      lastIdx = null;
-      const fill = (el, opts, all) => {
-        const v = $(el).value;
-        $(el).innerHTML = `<option value="">${all}</option>` + opts.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
-        $(el).value = v;
-        if ($(el).selectedIndex < 0) $(el).selectedIndex = 0;
-      };
-      fill('dept', [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))].sort((a, b) => cmp(a[1], b[1])), 'All departments');
-      fill('model', [...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models');
-      const noFw = data.length && !data.some((x) => x.Registrar && 'FirmwareOutdated' in x.Registrar);
-      $('note').textContent = noFw ? 'This 3CX version did not return the firmware of the phones.' : '';
-      $('note').style.display = noFw ? 'block' : 'none';
-      render();
-    }
+    const L = kit.list({
+      selected: () => selected, key: (d) => d.key, can: fwSendable, csv: 'firmware',
+      why: (d) => (d.dect ? '3CX does not upgrade DECT devices' : d.fwOutdated ? 'No SIP device id' : 'No firmware update for this phone'),
+      empty: () => (devices.length ? 'No phones match the filters.' : 'No phones found.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: '80px', val: (d) => d.number, html: (d) => `${onlineDot(d.online)}<b>${esc(d.number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(130px,1fr)', val: (d) => d.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
+        { id: 'Model', label: 'Phone', w: 'minmax(120px,.8fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
+        { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
+        { id: 'Version', label: 'Firmware', w: 'minmax(110px,.8fr)', val: (d) => d.fwVersion },
+        { id: 'Update', label: 'Update', w: 'minmax(120px,.8fr)', val: (d) => (d.fwOutdated ? latest(d) || 'newer available' : d.fwVersion ? 'up to date' : ''),
+          cls: (d) => (d.fwOutdated ? 'tx-warn' : d.fwVersion ? 'tx-ok' : '') },
+        { id: 'Result', label: 'Result', w: '76px', val: result, title: (d) => (result(d) === 'failed' ? results.get(d.mac) : result(d) ? '3CX accepted the upgrade' : ''),
+          html: (d) => (result(d) ? `<span class="tx-badge ${result(d) === 'sent' ? 'new' : 'rem'}">${result(d)}</span>` : '') },
+      ],
+    });
 
-    async function load() {
+    async function load(fresh = false) {
+      if (fresh) results = new Map();
       status('Loading phones...');
       try {
-        await refresh();
+        const [data, fws] = await Promise.all([firstWorking(FW_DEVICES), getAll('/Firmwares?$select=Id,Vendor,Model,Version,Default').catch(() => [])]);
+        devices = data.map(sipDevice);
+        firmwares = new Map(fws.map((f) => [String(f.Id), f]));
+        selected = new Set([...selected].filter((k) => devices.some((d) => d.key === k && fwSendable(d))));
+        kit.fill('dept', deptOptions(devices));
+        kit.fill('model', options([...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models'));
+        kit.note(data.length && !data.some((x) => x.Registrar && 'FirmwareOutdated' in x.Registrar) ? 'This 3CX version did not return the firmware of the phones.' : '');
+        render();
         const n = new Set(devices.filter(fwSendable).map((d) => d.mac || d.key)).size;
         status(`${plural(new Set(devices.map((d) => d.mac || d.key)).size, 'phone')}, ${n} with a firmware update. Tick phones and click Upgrade firmware.`);
-      } catch (e) { status('Error: ' + e.message); }
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
-    function visible() {
-      const q = $('search').value.trim().toLowerCase();
-      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null;
+    function render() {
+      const match = kit.matcher($('search').value);
       const dept = $('dept').value, model = $('model').value, online = $('online').value, fw = $('fw').value, f = $('filter').value;
-      const val = (d) => (sortKey === 'Name' ? d.name : sortKey === 'Dept' ? deptName(d) : sortKey === 'Model' ? d.model
-        : sortKey === 'MAC' ? d.mac : sortKey === 'Version' ? d.fwVersion : d.number);
-      return devices.filter((d) => {
-        if (q) {
-          if (prefix !== null) { if (!d.number.startsWith(prefix)) return false; }
-          else if (!q.split(/\s+/).every((w) => [d.number, d.name, deptName(d), d.model, d.agent, d.mac, d.fwVersion, latest(d)].join(' ').toLowerCase().includes(w))) return false;
-        }
+      L.draw(devices.filter((d) => {
+        if (!match(d.number, () => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, d.fwVersion, latest(d)].join(' '))) return false;
         if (dept && !d.depts.some((g) => g.id === dept)) return false;
         if (model && d.model !== model) return false;
         if (online && d.online !== (online === 'on')) return false;
         if (fw === 'update' && !d.fwOutdated) return false;
         if (fw === 'current' && (d.fwOutdated || !d.fwVersion)) return false;
         return f !== 'sel' || selected.has(d.key);
-      }).sort((a, b) => { const x = val(a), y = val(b); return (!x - !y) || cmp(x, y) || cmp(a.number, b.number); });
-    }
-
-    function render() {
-      shown = visible();
-      const head = (k, label) => `<div data-sort="${k}">${label}${sortKey === k ? ' ▲' : ''}</div>`;
-      const rows = shown.map((d) => {
-        const ok = fwSendable(d), s = selected.has(d.key), res = results.get(d.mac);
-        const why = ok ? '' : ` title="${d.dect ? '3CX does not upgrade DECT devices' : d.fwOutdated ? 'No SIP device id' : 'No firmware update for this phone'}"`;
-        const dot = typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '';
-        const upd = d.fwOutdated ? `<span class="tx-warn">${esc(latest(d) || 'Newer available')}</span>` : d.fwVersion ? '<span class="tx-ok">Up to date</span>' : '';
-        const badge = res === undefined ? '' : res === '' ? '<span class="tx-badge new" title="3CX accepted the upgrade">sent</span>' : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
-        return `<div class="tx-r ${ok ? 'tx-row' : 'tx-off'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"${why}>
-          <div>${ok ? `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>` : ''}</div><div>${dot}<b>${esc(d.number)}</b></div>
-          <div title="${esc(d.name)}">${esc(d.name)}</div><div title="${esc(deptName(d))}">${esc(deptName(d))}</div>
-          <div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div>
-          <div title="${esc(d.fwVersion)}">${esc(d.fwVersion)}</div><div>${upd}</div><div>${badge}</div></div>`;
-      }).join('');
-      const el = $('list');
-      el.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(120px,.8fr) 125px minmax(110px,.8fr) minmax(120px,.8fr) 76px');
-      el.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'Name')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
-        `${head('MAC', 'MAC address')}${head('Version', 'Firmware')}<div>Update</div><div>Result</div></div>` +
-        (rows || `<div class="tx-empty">${devices.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
-      const n = selPhones().length;
-      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
-      $('send').textContent = n ? `Upgrade firmware of ${plural(n, 'phone')}` : 'Upgrade firmware';
-      $('send').disabled = !n || busy;
-      $('stop').style.display = busy ? '' : 'none';
-      $('stop').disabled = stopping;
-      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+      }), devices.length);
     }
 
     $('send').onclick = async () => {
       const todo = selPhones();
-      if (!todo.length || busy) return;
-      const wait = Number($('wait').value) || 0;
-      if (!confirm(`Upgrade the firmware of ${plural(todo.length, 'phone')}?\n\nEach phone downloads the firmware from the PBX and restarts to install it, ` +
-        'which ends calls in progress and takes a few minutes. Best done outside office hours.' +
-        (wait && todo.length > 1 ? `\n\nWith ${wait} s between phones this takes at least ${Math.ceil(((todo.length - 1) * wait) / 60)} minutes. You can stop it at any time.` : '') +
-        `\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.fwVersion || '?'} → ${latest(d) || 'newer'}`)}`)) return;
+      if (!todo.length || kit.busy) return;
+      if (!(await preview({
+        title: `Upgrade the firmware of ${plural(todo.length, 'phone')}`,
+        note: 'Each phone downloads the firmware from the PBX and restarts to install it. An upgrade cannot be undone from here.' + wait.note(todo.length),
+        warn: ['A restart ends calls in progress and takes a few minutes. Best done outside office hours.'],
+        head: ['Number', 'Name', 'Phone', 'MAC address', 'Now', 'New'], rows: todo.map((d) => [d.number, d.name, d.model, d.mac, d.fwVersion || '?', latest(d) || 'newer']),
+        action: 'Upgrade', file: 'firmware',
+      }))) return;
       const before = new Map(todo.map((d) => [d.mac, d.fwVersion]));
-      busy = true;
-      stopping = false;
       results = new Map();
-      render();
-      let failed = 0;
-      for (let i = 0; i < todo.length && !stopping; i++) {
-        const d = todo[i], what = `phone ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`;
-        if (i) await pause((s) => `Waiting ${s} s before ${what}${failed ? ` · ${failed} failed` : ''}`);
-        if (stopping) break;
+      kit.begin();
+      for (let i = 0; i < todo.length && !kit.stopping; i++) {
+        const d = todo[i], what = `phone ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`, failed = [...results.values()].filter(Boolean).length;
+        if (i) await wait.pause((s) => `Waiting ${s} s before ${what}${failed ? ` · ${failed} failed` : ''}`);
+        if (kit.stopping) break;
         status(`Upgrading ${what}`);
         try { await api('/SipDevices/Pbx.BulkUpdateFirmware', { method: 'POST', body: JSON.stringify({ ids: [d.sipId] }) }); results.set(d.mac, ''); }
-        catch (e) { results.set(d.mac, e.message); failed++; }
+        catch (e) { results.set(d.mac, errorText(e)); }
         render();
       }
-      const stopped = stopping;
-      busy = false;
-      stopping = false;
-      if (closed) return;
+      const stopped = kit.stopping;
+      if (kit.closed) return;
+      // The phones that were not upgraded stay selected
       selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac) !== ''));
       status('Checking...');
-      let readError = '';
-      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      const problem = await load();
+      kit.end();
       const ok = todo.filter((d) => results.get(d.mac) === '');
-      const bad = todo.filter((d) => results.get(d.mac));
-      const notSent = todo.length - ok.length - bad.length;
-      const newer = ok.filter((d) => { const x = devices.find((y) => y.mac === d.mac); return x && x.fwVersion && x.fwVersion !== before.get(d.mac); }).length;
+      const newer = (d) => { const x = devices.find((y) => y.mac === d.mac); return !!x?.fwVersion && x.fwVersion !== before.get(d.mac); };
       status((stopped ? 'Stopped. ' : '') + `3CX accepted the firmware upgrade for ${ok.length} of ${plural(todo.length, 'phone')}.` +
-        (ok.length ? ` The phones download it and restart, which takes a few minutes${readError ? '' : `: ${newer} already ${newer === 1 ? 'shows' : 'show'} a new version`}. Reload later to see the rest.` : '') +
-        (readError ? `\nThe list could not be read again (${readError}).` : '') +
-        (bad.length || notSent ? `\n${[bad.length && `${bad.length} failed`, notSent && `${notSent} not sent`].filter(Boolean).join(' and ')}: ${bad.length + notSent === 1 ? 'it stays' : 'they stay'} selected.` : '') +
-        (bad.length ? '\n' + lines(bad, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
+        (ok.length ? ` The phones download it and restart, which takes a few minutes${problem ? '' : `: ${ok.filter(newer).length} already ${ok.filter(newer).length === 1 ? 'shows' : 'show'} a new version`}. Reload later to see the rest.` : '') +
+        (problem ? `\nThe list could not be read again (${problem}).` : '') + (ok.length < todo.length ? '\nThe others stay selected.' : ''));
+      kit.showResults(todo.map((d) => ({
+        key: d.key, label: phoneText(d), state: results.get(d.mac) === undefined ? 'skip' : results.get(d.mac) ? 'fail' : 'ok',
+        text: results.get(d.mac) === undefined ? 'not sent' : results.get(d.mac) || (newer(d) ? `now ${devices.find((y) => y.mac === d.mac).fwVersion}` : 'accepted, the phone installs it'),
+      })));
     };
-    $('stop').onclick = () => { stopping = true; render(); status('Stopping...'); };
-
-    $('list').addEventListener('click', (e) => {
-      const th = e.target.closest('[data-sort]');
-      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((d) => d.key === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) if (fwSendable(shown[i])) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
-      lastIdx = idx;
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['dept', 'model', 'online', 'fw', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.filter(fwSendable).forEach((d) => selected.add(d.key)); render(); };
-    $('selnone').onclick = () => { selected.clear(); render(); };
-    $('reload').onclick = () => { results = new Map(); load(); };
 
     load();
-    return { isDirty: () => busy, destroy: () => { closed = true; stopping = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -4607,92 +5187,37 @@
   // Peer types a DID can go to, and the destination type for them
   const DID_TARGET = { Extension: 'Extension', Queue: 'Queue', RingGroup: 'RingGroup', IVR: 'IVR', RoutePoint: 'RoutePoint' };
 
-  function mountDids(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="number, destination" style="width:220px"></label>
+  const RULE_DESTS = ['OfficeHoursDestination', 'OutOfOfficeHoursDestination', 'HolidaysDestination'];
+  const inboundDests = (id) => entityFields(`/InboundRules(${id})`, id, `?$select=Id,${RULE_DESTS}`);
+  const trunkDids = async (id) => (stripOdata(await api(`/Trunks(${id})?$select=Id,DidNumbers`)).DidNumbers || []).map(String);
+  const setTrunkDids = (id, list) => api(`/Trunks(${id})`, patchOf(id, { DidNumbers: list }));
+  // The rules that route a number, as 3CX has them now
+  const rulesFor = async (number) => (await getAll(`/InboundRules?$select=Id,Data&$filter=Data eq '${String(number).replace(/'/g, "''")}'`)).map(stripOdata);
+
+  function mountDids(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'trunk', 'filter'],
+      top: `${SEARCH_FILTER('number, destination')}
         <label>Trunk<select data-r="trunk"><option value="">All trunks</option></select></label>
         <label>Show
           <select data-r="filter"><option value="">All numbers</option><option value="free">Without a route</option><option value="routed">With a route</option><option value="sel">Selected only</option></select>
-        </label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="add">Add numbers</button>
-        <span class="tx-sep"></span>
-        <button data-r="assign" disabled>Route</button>
-        <button data-r="unroute" disabled>Remove route</button>
-        <span class="tx-sep"></span>
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="csv">Export CSV</button>
-        <button data-r="reload">Reload</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        </label>`,
+      tools: '<button data-r="add">Add numbers</button><span class="tx-sep"></span><button data-r="assign">Route</button><button data-r="unroute">Remove route</button>',
+      render: () => render(), load,
+      buttons: () => {
+        const n = selected.size, routed = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null).length;
+        $('assign').textContent = n ? `Route ${plural(n, 'number')}` : 'Route';
+        $('assign').disabled = !n;
+        $('unroute').disabled = !routed;
+        $('add').disabled = !trunks.length;
+      },
+    });
+    const { $, status } = kit;
     let trunks = [];   // { id, number, name, dids: [] }
     let rows = [];     // { key, number, trunk, rule }
     let rules = [];
     let peers = new Map();
     let selected = new Set(); // row keys
-    let shown = [], lastIdx = null, busy = false, closed = false;
-    const lines = linesOf;
-
-    async function refresh() {
-      const [t, dids, r, p] = await Promise.all([
-        firstWorking(TRUNK_DIDS),
-        firstWorking(['/DidNumbers?$expand=RoutingRule', '/DidNumbers']).catch(() => []),
-        firstWorking(['/InboundRules?$expand=TrunkDN($select=Id,Number,Name)', '/InboundRules']).catch(() => []),
-        loadPeers().catch(() => new Map()),
-      ]);
-      peers = p;
-      rules = r.map(stripOdata);
-      const bridges = t.filter(isWebMeetingTrunk), bridgeIds = new Set(bridges.map((x) => x.Id));
-      trunks = t.filter((x) => Array.isArray(x.DidNumbers) && !bridgeIds.has(x.Id))
-        .map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Gateway?.Name || x.Number || '#' + x.Id, dids: x.DidNumbers }));
-      const bridgeNumbers = new Set([...bridges.flatMap((x) => x.DidNumbers || []), ...dids.filter((d) => bridgeIds.has(d.TrunkId)).map((d) => d.Number)].map(String));
-      const note = bridgeNumbers.size ? `${plural(bridgeNumbers.size, 'number')} of the web meeting bridge (${bridges.map((x) => x.Gateway?.Name || x.Number).join(', ')}) ` +
-        `${bridgeNumbers.size === 1 ? 'is' : 'are'} not shown: those are dial-in numbers for web meetings.` : '';
-      $('note').textContent = note;
-      $('note').style.display = note ? 'block' : 'none';
-      const byKey = new Map();
-      const add = (trunkId, number, rule) => {
-        const k = didKey(trunkId, number);
-        const row = byKey.get(k) || { key: k, number: String(number), trunk: trunks.find((x) => x.id === trunkId), rule: null };
-        row.rule = row.rule || rule || null;
-        byKey.set(k, row);
-      };
-      for (const tr of trunks) for (const n of tr.dids) add(tr.id, n);
-      for (const d of dids) if (!bridgeIds.has(d.TrunkId)) add(d.TrunkId, d.Number, d.RoutingRule ? stripOdata(d.RoutingRule) : null);
-      // A rule that DidNumbers did not link: the rule for this number (on this trunk, if the rule names one)
-      for (const row of byKey.values()) {
-        const full = rules.find((x) => (row.rule?.Id != null && x.Id === row.rule.Id) ||
-          (row.rule?.Id == null && String(x.Data) === row.number && (!x.TrunkDN?.Id || x.TrunkDN.Id === row.trunk?.id)));
-        if (full) row.rule = full;
-      }
-      rows = [...byKey.values()].sort((a, b) => cmp(a.number, b.number));
-      selected = new Set([...selected].filter((k) => byKey.has(k)));
-      lastIdx = null;
-      const keep = $('trunk').value;
-      $('trunk').innerHTML = '<option value="">All trunks</option>' + trunks.map((x) => `<option value="${x.id}">${esc(x.name)} (${x.dids.length})</option>`).join('');
-      $('trunk').value = keep;
-      if ($('trunk').selectedIndex < 0) $('trunk').selectedIndex = 0;
-      render();
-    }
-
-    async function load() {
-      status('Loading numbers...');
-      try {
-        await refresh();
-        status(`${plural(rows.length, 'number')} on ${plural(trunks.length, 'trunk')}, ${rows.filter((x) => !x.rule).length} without a route.`);
-      } catch (e) { status('Error: ' + e.message); }
-    }
 
     const dest = (row) => destText(row.rule?.OfficeHoursDestination, peers);
     const ooo = (row) => {
@@ -4700,52 +5225,78 @@
       if (!r || !r.OutOfOfficeHoursDestination || destKey(r.OutOfOfficeHoursDestination) === destKey(r.OfficeHoursDestination)) return '';
       return destText(r.OutOfOfficeHoursDestination, peers);
     };
-    function visible() {
-      const q = $('search').value.trim().toLowerCase(), tr = $('trunk').value, f = $('filter').value;
-      return rows.filter((x) => {
+    const L = kit.list({
+      selected: () => selected, key: (x) => x.key, csv: 'dids', onTick: kit.hidePanel,
+      empty: () => (rows.length ? 'No numbers match the filters.' : 'No DID numbers. Use Add numbers to add them to a trunk.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: 'minmax(130px,.8fr)', val: (x) => x.number, html: (x) => `<b>${esc(x.number)}</b>` },
+        { id: 'Trunk', label: 'Trunk', w: 'minmax(120px,.8fr)', val: (x) => x.trunk?.name || '' },
+        { id: 'Dest', label: 'Goes to', w: 'minmax(180px,1.3fr)', val: (x) => (x.rule ? dest(x) : ''), html: (x) => (x.rule ? esc(dest(x)) : '<span class="tx-faint">No route</span>') },
+        { id: 'Ooo', label: 'Out of office hours', w: 'minmax(150px,1fr)', val: ooo },
+        { id: 'Rule', label: 'Rule', w: 'minmax(120px,.8fr)', val: (x) => x.rule?.RuleName || '' },
+      ],
+    });
+
+    async function load() {
+      status('Loading numbers...');
+      try {
+        const [t, dids, r, p] = await Promise.all([
+          firstWorking(TRUNK_DIDS),
+          firstWorking(['/DidNumbers?$expand=RoutingRule', '/DidNumbers']).catch(() => []),
+          firstWorking(['/InboundRules?$expand=TrunkDN($select=Id,Number,Name)', '/InboundRules']).catch(() => []),
+          loadPeers().catch(() => new Map()),
+        ]);
+        peers = p;
+        rules = r.map(stripOdata);
+        const bridges = t.filter(isWebMeetingTrunk), bridgeIds = new Set(bridges.map((x) => x.Id));
+        trunks = t.filter((x) => Array.isArray(x.DidNumbers) && !bridgeIds.has(x.Id))
+          .map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Gateway?.Name || x.Number || '#' + x.Id, dids: x.DidNumbers }));
+        const bridgeNumbers = new Set([...bridges.flatMap((x) => x.DidNumbers || []), ...dids.filter((d) => bridgeIds.has(d.TrunkId)).map((d) => d.Number)].map(String));
+        kit.note(bridgeNumbers.size ? `${plural(bridgeNumbers.size, 'number')} of the web meeting bridge (${bridges.map((x) => x.Gateway?.Name || x.Number).join(', ')}) ` +
+          `${bridgeNumbers.size === 1 ? 'is' : 'are'} not shown: those are dial-in numbers for web meetings.` : '');
+        const byKey = new Map();
+        const add = (trunkId, number, rule) => {
+          const k = didKey(trunkId, number);
+          const row = byKey.get(k) || { key: k, number: String(number), trunk: trunks.find((x) => x.id === trunkId), rule: null };
+          row.rule = row.rule || rule || null;
+          byKey.set(k, row);
+        };
+        for (const tr of trunks) for (const n of tr.dids) add(tr.id, n);
+        for (const d of dids) if (!bridgeIds.has(d.TrunkId)) add(d.TrunkId, d.Number, d.RoutingRule ? stripOdata(d.RoutingRule) : null);
+        // A rule that DidNumbers did not link: the rule for this number (on this trunk, if the rule names one)
+        for (const row of byKey.values()) {
+          const full = rules.find((x) => (row.rule?.Id != null && x.Id === row.rule.Id) ||
+            (row.rule?.Id == null && String(x.Data) === row.number && (!x.TrunkDN?.Id || x.TrunkDN.Id === row.trunk?.id)));
+          if (full) row.rule = full;
+        }
+        rows = [...byKey.values()];
+        selected = new Set([...selected].filter((k) => byKey.has(k)));
+        kit.fill('trunk', options(trunks.map((x) => [x.id, `${x.name} (${x.dids.length})`]), 'All trunks'));
+        render();
+        status(`${plural(rows.length, 'number')} on ${plural(trunks.length, 'trunk')}, ${rows.filter((x) => !x.rule).length} without a route.`);
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
+    }
+
+    function render() {
+      const match = kit.matcher($('search').value), tr = $('trunk').value, f = $('filter').value;
+      L.draw(rows.filter((x) => {
         if (tr && String(x.trunk?.id) !== tr) return false;
         if (f === 'free' && x.rule) return false;
         if (f === 'routed' && !x.rule) return false;
         if (f === 'sel' && !selected.has(x.key)) return false;
-        return !q || q.split(/\s+/).every((w) => `${x.number} ${dest(x)} ${ooo(x)} ${x.rule?.RuleName || ''}`.toLowerCase().includes(w));
-      });
+        return match(x.number, () => `${x.number} ${dest(x)} ${ooo(x)} ${x.rule?.RuleName || ''}`);
+      }), rows.length);
     }
-
-    function render() {
-      shown = visible();
-      const html = shown.map((x) => {
-        const s = selected.has(x.key);
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${esc(x.key)}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div><b>${esc(x.number)}</b></div><div>${esc(x.trunk?.name || '')}</div>
-          <div title="${esc(dest(x))}">${x.rule ? esc(dest(x)) : '<span class="tx-faint">No route</span>'}</div>
-          <div title="${esc(ooo(x))}">${esc(ooo(x))}</div><div title="${esc(x.rule?.RuleName || '')}">${esc(x.rule?.RuleName || '')}</div></div>`;
-      }).join('');
-      const el = $('list');
-      el.style.setProperty('--cols', '38px minmax(130px,.8fr) minmax(120px,.8fr) minmax(180px,1.3fr) minmax(150px,1fr) minmax(120px,.8fr)');
-      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Trunk</div><div>Goes to</div><div>Out of office hours</div><div>Rule</div></div>' +
-        (html || `<div class="tx-empty">${rows.length ? 'No numbers match the filters.' : 'No DID numbers. Use Add numbers to add them to a trunk.'}</div>`);
-      const n = selected.size, routed = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null).length;
-      $('counts').textContent = `${shown.length} visible · ${n} selected`;
-      $('assign').textContent = n ? `Route ${plural(n, 'number')}` : 'Route';
-      $('assign').disabled = !n || busy;
-      $('unroute').disabled = !routed || busy;
-      for (const r of ['add', 'reload', 'selall', 'selnone']) $(r).disabled = busy;
-    }
-
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
 
     // --- Add numbers to a trunk ---
-    function openAdd() {
-      if (!trunks.length) return status('No trunk that can have DID numbers.');
-      const P = showPanel(`
+    $('add').onclick = () => {
+      const P = kit.panel(`
         <div class="tx-panel-h">Add numbers to a trunk</div>
-        <div class="tx-prow"><label>Trunk<select data-p="trunk" class="tx-wide">${trunks.map((x) => `<option value="${x.id}">${esc(x.name)} (${x.dids.length} numbers)</option>`).join('')}</select></label></div>
+        <div class="tx-prow"><label>Trunk<select data-p="trunk" class="tx-wide">${options(trunks.map((x) => [x.id, `${x.name} (${x.dids.length} numbers)`]))}</select></label></div>
         <label>Numbers: one per line, or separated by commas. A range: <code>3100001000-999</code> or <code>3100001000-3100001999</code>
           <textarea data-p="text" rows="4" placeholder="3100001000-999"></textarea></label>
         <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
@@ -4753,8 +5304,7 @@
       if ($('trunk').value) P('trunk').value = $('trunk').value;
       const parsed = () => {
         const { numbers, errors } = parseDids(P('text').value);
-        const tr = trunks.find((x) => String(x.id) === P('trunk').value);
-        const have = new Set(tr?.dids.map(String));
+        const tr = trunks.find((x) => String(x.id) === P('trunk').value), have = new Set(tr?.dids.map(String));
         return { tr, errors, add: numbers.filter((n) => !have.has(n)), already: numbers.filter((n) => have.has(n)) };
       };
       const info = () => {
@@ -4768,43 +5318,41 @@
       };
       P('text').oninput = info;
       P('trunk').onchange = info;
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = async () => {
         const { tr, add, errors } = parsed();
-        if (errors.length || !add.length || busy) return;
-        if (!confirm(`Add ${plural(add.length, 'number')} to trunk ${tr.name}?\n\n${lines(add, (n) => n, 10)}`)) return;
-        busy = true;
-        hidePanel();
-        render();
-        try {
-          status(`Adding ${plural(add.length, 'number')} to ${tr.name}...`);
-          // The trunk's list as 3CX has it now, so numbers added elsewhere in the meantime are kept
-          const cur = stripOdata(await api(`/Trunks(${tr.id})?$select=Id,DidNumbers`));
-          const list = [...new Set([...(cur.DidNumbers || []).map(String), ...add])];
-          await api(`/Trunks(${tr.id})`, { method: 'PATCH', body: JSON.stringify({ Id: tr.id, DidNumbers: list }) });
-          const after = new Set((stripOdata(await api(`/Trunks(${tr.id})?$select=Id,DidNumbers`)).DidNumbers || []).map(String));
-          const kept = add.filter((n) => after.has(n));
-          busy = false;
-          await refresh();
-          status(`${tr.name} now has ${kept.length} of the ${plural(add.length, 'new number')}.` +
-            (kept.length < add.length ? `\n3CX did not keep ${add.length - kept.length}: ${add.filter((n) => !after.has(n)).slice(0, 10).join(', ')}` : '') +
-            (kept.length ? '\nTick them and use Route to send them to a user, queue or other destination.' : ''));
-          $('filter').value = 'free';
-          render();
-        } catch (e) { busy = false; status('Error: ' + e.message); render(); }
+        if (errors.length || !add.length || kit.busy) return;
+        if (!(await preview({ title: `Add ${plural(add.length, 'number')} to trunk ${tr.name}`, head: ['Number', 'Trunk'], rows: add.map((n) => [n, tr.name]), action: 'Add', file: 'new-dids' }))) return;
+        await kit.batch({
+          title: `Add numbers to ${tr.name}`, items: [tr], noun: 'trunk', verb: 'Adding to', done: 'updated', label: () => `${tr.name}: ${plural(add.length, 'number')}`,
+          fn: async (_, undo) => {
+            // The trunk's list as 3CX has it now, so numbers added elsewhere in the meantime are kept
+            await setTrunkDids(tr.id, [...new Set([...(await trunkDids(tr.id)), ...add])]);
+            undo.add({ label: tr.name, rows: add.map((n) => [n, 'on the trunk', 'removed']), fn: async () => {
+              // A number that has a route by now stays
+              const routed = new Set();
+              for (const n of add) if ((await rulesFor(n)).length) routed.add(n);
+              await setTrunkDids(tr.id, (await trunkDids(tr.id)).filter((n) => !add.includes(n) || routed.has(n)));
+              return routed.size ? `${plural(routed.size, 'number')} with a route now stayed: ${[...routed].slice(0, 10).join(', ')}` : '';
+            } });
+            const after = new Set(await trunkDids(tr.id)), lost = add.filter((n) => !after.has(n));
+            return lost.length ? { state: 'warn', text: `3CX did not keep ${plural(lost.length, 'number')}: ${lost.slice(0, 10).join(', ')}` } : { text: 'Tick them and use Route to send them to a user, queue or other destination.' };
+          },
+          after: ([r]) => { if (r.state !== 'fail') kit.setFilters({ trunk: String(tr.id), filter: 'free' }); },
+        });
       };
       info();
-    }
+    };
 
     // --- Route numbers ---
-    function openAssign() {
+    $('assign').onclick = () => {
       const sel = rows.filter((x) => selected.has(x.key));
-      if (!sel.length || busy) return;
+      if (!sel.length || kit.busy) return;
       // Default: the most common length of user extension numbers
       const lens = new Map();
       for (const p of peers.values()) if (p.type === 'Extension') lens.set(p.number.length, (lens.get(p.number.length) || 0) + 1);
       const common = [...lens].sort((a, b) => b[1] - a[1])[0]?.[0] || 3;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Route ${plural(sel.length, 'number')}</div>
         <div class="tx-prow">
           <label>How<select data-p="mode"><option value="one">All to one destination</option><option value="tail">Each to the extension in its last digits</option></select></label>
@@ -4813,7 +5361,7 @@
         </div>
         <label class="tx-inline"><input type="checkbox" data-p="all" checked> Also out of office hours and on holidays (the destination's own office hours then apply)</label>
         <label class="tx-inline"><input type="checkbox" data-p="cid"> Make the number the outbound caller ID of the user it goes to</label>
-        <pre class="tx-report" data-p="prev" style="margin-top:10px;max-height:160px;overflow:auto"></pre>
+        <div class="tx-muted" data-p="info" style="margin-top:10px"></div>
         <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary">Route</button><button data-p="cancel">Cancel</button></div>`);
       const D = wireDest(P, 'dest');
       // The destination for each number, or why it has none
@@ -4823,29 +5371,31 @@
         if (!n || !p || !DID_TARGET[p.type]) return { x, d: null, why: `no extension ${tail}` };
         return { x, d: { To: DID_TARGET[p.type], Number: p.number, Name: p.name, Type: p.type } };
       });
-      const prev = () => {
+      const info = () => {
         P('one-w').style.display = P('mode').value === 'one' ? '' : 'none';
         P('tail-w').style.display = P('mode').value === 'tail' ? '' : 'none';
         const pl = plan(), ok = pl.filter((p) => p.d);
-        P('prev').textContent = lines(pl, (p) => `${p.x.number} → ${p.d ? destText(p.d, peers) : 'skipped: ' + p.why}${p.x.rule ? `   (now: ${dest(p.x)})` : ''}`, 200);
+        P('info').textContent = ok.length < pl.length ? `${pl.length - ok.length} skipped: ${pl.filter((p) => !p.d).slice(0, 5).map((p) => `${p.x.number} (${p.why})`).join(', ')}${pl.length - ok.length > 5 ? ', …' : ''}` : '';
         P('go').disabled = !ok.length;
         P('go').textContent = ok.length ? `Route ${plural(ok.length, 'number')}` : 'Route';
       };
-      for (const n of ['mode', 'dest', 'dest-ext', 'digits']) { P(n).addEventListener('input', prev); P(n).addEventListener('change', prev); }
-      P('cancel').onclick = hidePanel;
+      for (const n of ['mode', 'dest', 'dest-ext', 'digits']) { P(n).addEventListener('input', info); P(n).addEventListener('change', info); }
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = () => route(plan().filter((p) => p.d), P('all').checked, P('cid').checked);
-      prev();
-    }
+      info();
+    };
 
     async function route(todo, all, cid) {
-      if (!todo.length || busy) return;
+      if (!todo.length || kit.busy) return;
       const moving = todo.filter((p) => p.x.rule);
-      if (!confirm(`Route ${plural(todo.length, 'number')}?\n\n` + lines(todo, (p) => `${p.x.number} → ${destText(p.d, peers)}`) +
-        (moving.length ? `\n\n${plural(moving.length, 'number')} ${moving.length === 1 ? 'has' : 'have'} a route now, which changes.` : '') +
-        (cid ? '\n\nThe number becomes the outbound caller ID of the user it goes to.' : ''))) return;
-      busy = true;
-      hidePanel();
-      render();
+      // Outbound caller ID: per user the last number routed to that user
+      const cids = cid ? [...new Map(todo.filter((p) => p.d.To === 'Extension').map((p) => [p.d.Number, p.x.number]))] : [];
+      if (!(await preview({
+        title: `Route ${plural(todo.length, 'number')}`, warn: [moving.length && `${plural(moving.length, 'number')} ${moving.length === 1 ? 'has' : 'have'} a route now, which changes.`],
+        head: ['Number', 'What', 'Now', 'New'], action: 'Route', file: 'did-routes',
+        rows: [...todo.map((p) => [p.x.number, 'Goes to', p.x.rule ? dest(p.x) : 'no route', destText(p.d, peers)]),
+          ...cids.map(([ext, number]) => [ext, 'Outbound caller ID of the user', peers.get(ext)?.name || '', number])],
+      }))) return;
       // A new rule looks like the PBX's other DID rules; without one, like the console's defaults
       const like = rules.find((r) => r.Condition === 'BasedOnDID') || {};
       const base = {
@@ -4854,89 +5404,56 @@
         AlterDestinationDuringHolidays: like.AlterDestinationDuringHolidays ?? false,
         ...(like.Hours ? { Hours: clone(like.Hours) } : {}),
       };
-      const errors = [], done = [];
-      for (let i = 0; i < todo.length && !closed; i++) {
-        const { x, d } = todo[i];
-        status(`Routing ${i + 1}/${todo.length}: ${x.number}`);
-        const dests = { OfficeHoursDestination: d, ...(all || !x.rule ? { OutOfOfficeHoursDestination: d, HolidaysDestination: d } : {}) };
-        try {
-          if (x.rule?.Id != null) await api(`/InboundRules(${x.rule.Id})`, { method: 'PATCH', body: JSON.stringify({ Id: x.rule.Id, ...dests }) });
-          else {
-            await api('/InboundRules', { method: 'POST', body: JSON.stringify({ ...base, RuleName: x.number, Data: x.number,
-              TrunkDN: { Id: x.trunk.id, Number: x.trunk.number }, ...dests }) });
+      const items = [...todo.map((p) => ({ p })), ...cids.map(([ext, number]) => ({ ext, number }))];
+      await kit.batch({
+        title: 'Route numbers', items, noun: 'change', verb: 'Routing', done: 'done', rest: 'The others stay selected.',
+        label: (it) => (it.p ? `${it.p.x.number} → ${destText(it.p.d, peers)}` : `Caller ID of ${it.ext}: ${it.number}`), key: (it) => (it.p ? it.p.x.key : null),
+        fn: async (it, undo) => {
+          if (it.ext) {
+            const u = peers.get(it.ext), target = entityFields(`/Users(${u.id})`, u.id, '?$select=Id,OutboundCallerID'), was = await target.read();
+            return writeFields({ undo, label: `Caller ID of ${it.ext}`, rows: [['Outbound caller ID', it.number, was.OutboundCallerID || 'empty']], target, was,
+              sent: { OutboundCallerID: it.number }, name: () => 'the caller ID' });
           }
-          done.push(todo[i]);
-        } catch (e) { errors.push(`${x.number}: ${e.message}`); }
-      }
-      // Outbound caller ID: per user the last number routed to that user
-      let cids = 0;
-      if (cid && !closed) {
-        const byUser = new Map(done.filter((p) => p.d.Type === 'Extension' || p.d.To === 'Extension').map((p) => [p.d.Number, p.x.number]));
-        for (const [ext, number] of byUser) {
-          const u = peers.get(ext);
-          status(`Caller ID of ${ext}...`);
-          try { await api(`/Users(${u.id})`, { method: 'PATCH', body: JSON.stringify({ Id: u.id, OutboundCallerID: number }) }); cids++; }
-          catch (e) { errors.push(`caller ID of ${ext}: ${e.message}`); }
-        }
-      }
-      busy = false;
-      if (closed) return;
-      status('Checking...');
-      let readError = '';
-      try { await refresh(); } catch (e) { readError = e.message; render(); }
-      const now = (p) => rows.find((r) => r.key === p.x.key);
-      const kept = done.filter((p) => destKey(now(p)?.rule?.OfficeHoursDestination) === destKey(p.d));
-      selected = new Set([...selected].filter((k) => !kept.some((p) => p.x.key === k)));
-      render();
-      status(`${kept.length} of ${plural(todo.length, 'number')} now go to their new destination in 3CX.` +
-        (cid ? ` Caller ID set for ${plural(cids, 'user')}.` : '') +
-        (readError ? `\nThe list could not be read again (${readError}).` : done.length > kept.length ? `\n${done.length - kept.length} accepted, but 3CX shows another destination: Reload later.` : '') +
-        (errors.length ? '\n' + errors.slice(0, 15).join('\n') : ''));
+          const { x, d } = it.p, dests = { OfficeHoursDestination: d, ...(all || !x.rule ? { OutOfOfficeHoursDestination: d, HolidaysDestination: d } : {}) };
+          if (x.rule?.Id != null) {
+            return writeFields({ undo, key: x.key, label: x.number, rows: [['Goes to', destText(d, peers), dest(x)]], target: inboundDests(x.rule.Id), sent: dests, name: (k) => ROUTE_LABEL[k] || k });
+          }
+          const made = await api('/InboundRules', { method: 'POST', body: JSON.stringify({ ...base, RuleName: x.number, Data: x.number, TrunkDN: { Id: x.trunk.id, Number: x.trunk.number }, ...dests }) });
+          const id = made?.Id ?? (await rulesFor(x.number)).pop()?.Id;
+          if (id == null) return { state: 'warn', text: '3CX accepted the rule, but it was not found afterwards: Reload to check' };
+          undo.add({ key: x.key, label: x.number, rows: [['Goes to', destText(d, peers), 'no route']], fn: async () => {
+            if (!covers(dests, await inboundDests(id).read())) throw new Error('the route was changed after this run, so it is left as it is');
+            await api(`/InboundRules(${id})`, { method: 'DELETE' });
+          } });
+          return covers(dests, await inboundDests(id).read()) ? {} : { state: 'warn', text: '3CX shows another destination' };
+        },
+        after: (results) => results.forEach((r) => { if (r.state === 'ok' && r.key) selected.delete(r.key); }),
+      });
     }
 
-    async function unroute() {
+    $('unroute').onclick = async () => {
       const sel = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null);
-      if (!sel.length || busy) return;
-      if (!confirm(`Remove the route of ${plural(sel.length, 'number')}?\n\nCalls to them then have no destination. The numbers stay on their trunk.\n\n` +
-        lines(sel, (x) => `${x.number} (now: ${dest(x)})`))) return;
-      busy = true;
-      render();
-      const errors = [];
-      for (let i = 0; i < sel.length && !closed; i++) {
-        status(`Removing ${i + 1}/${sel.length}: ${sel[i].number}`);
-        try { await api(`/InboundRules(${sel[i].rule.Id})`, { method: 'DELETE' }); } catch (e) { errors.push(`${sel[i].number}: ${e.message}`); }
-      }
-      busy = false;
-      if (closed) return;
-      try { await refresh(); } catch (e) { errors.push('reading again: ' + e.message); }
-      const left = sel.filter((x) => rows.find((r) => r.key === x.key)?.rule).length;
-      status(`${sel.length - left} of ${plural(sel.length, 'number')} have no route now.` + (errors.length ? '\n' + errors.join('\n') : ''));
-    }
-
-    $('list').addEventListener('click', (e) => {
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((x) => x.key === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
-      lastIdx = idx;
-      hidePanel();
-      render();
-    });
-    $('search').oninput = () => { lastIdx = null; render(); };
-    for (const r of ['trunk', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((x) => selected.add(x.key)); hidePanel(); render(); };
-    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
-    $('add').onclick = openAdd;
-    $('assign').onclick = openAssign;
-    $('unroute').onclick = unroute;
-    $('reload').onclick = () => { hidePanel(); load(); };
-    $('csv').onclick = () => downloadCsv(`3cx-dids-${today()}.csv`,
-      [['Number', 'Trunk', 'Goes to', 'Out of office hours', 'Rule'], ...rows.map((x) => [x.number, x.trunk?.name || '', x.rule ? dest(x) : '', ooo(x), x.rule?.RuleName || ''])]);
+      if (!sel.length || kit.busy) return;
+      if (!(await preview({
+        title: `Remove the route of ${plural(sel.length, 'number')}`, note: 'Calls to them then have no destination. The numbers stay on their trunk.',
+        head: ['Number', 'Now', 'New'], rows: sel.map((x) => [x.number, dest(x), 'no route']), action: 'Remove route', danger: true, file: 'did-routes',
+      }))) return;
+      await kit.batch({
+        title: 'Remove routes', items: sel, noun: 'number', verb: 'Removing the route of', done: 'have no route now', label: (x) => x.number, key: (x) => x.key,
+        fn: async (x, undo) => {
+          const { Id, ...rule } = x.rule;
+          await api(`/InboundRules(${Id})`, { method: 'DELETE' });
+          undo.add({ key: x.key, label: x.number, rows: [['Goes to', 'no route', dest(x)]], fn: async () => {
+            if ((await rulesFor(x.number)).length) throw new Error('has a route again, so it is left as it is');
+            await api('/InboundRules', { method: 'POST', body: JSON.stringify({ ...rule, TrunkDN: rule.TrunkDN ? { Id: rule.TrunkDN.Id, Number: rule.TrunkDN.Number } : undefined }) });
+          } });
+          return (await rulesFor(x.number)).some((r) => r.Id === Id) ? { state: 'warn', text: '3CX still has the rule' } : {};
+        },
+      });
+    };
 
     load();
-    return { isDirty: () => busy, destroy: () => { closed = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -4978,115 +5495,158 @@
     ] },
   };
 
-  function mountQueueSettings(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Show<select data-r="type"><option value="queue">Queues</option><option value="ringgroup">Ring groups</option></select></label>
-        <label>Search<input data-r="search" placeholder="number, name" style="width:200px"></label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="change" disabled>Change setting</button>
-        <button data-r="revert" disabled>Undo changes</button>
-        <span class="tx-sep"></span>
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
-    let type = 'queue';
+  // Copy settings: what a queue or ring group can take over from another one, per part. Recording and the agents are off
+  // at first: those are seldom the same everywhere.
+  const QS_COPY = {
+    queue: [
+      { id: 'ring', label: 'Ring strategy and times', on: true, fields: ['PollingStrategy', 'RingTimeout', 'MasterTimeout', 'MaxCallersInQueue', 'WrapUpTime', 'PriorityQueue', 'AgentAvailabilityMode', 'SkillBasedRingAllCumulativePollingEnabled', 'AutoLogoutMissedCalls'] },
+      { id: 'dest', label: 'Destinations (no answer, breaks, holidays, out of office)', on: true, fields: ['ForwardNoAnswer', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
+      { id: 'prompts', label: 'Prompts and music', on: true, fields: ['EnableIntro', 'IntroFile', 'OnHoldFile', 'GreetingFile', 'PlayFullPrompt', 'PromptSet', 'StopBackgroundWhenPrompt', 'ComfortPrompts', 'ComfortPromptsEnabled', 'ComfortPromptsInterval', 'DestinationNoAnswerPrompt'] },
+      { id: 'announce', label: 'Announcements', on: true, fields: ['AnnounceQueuePosition', 'AnnouncementInterval', 'AnnounceEstimatedWaitTime', 'AnnounceEstimatedWaitTimeInterval'] },
+      { id: 'callback', label: 'Callback', on: true, fields: ['CallbackEnableTime', 'CallbackPrefix', 'CallbackOfferOnly', 'CallbackOfferPrompt'] },
+      { id: 'sla', label: 'SLA, notifications and statistics', on: true, fields: ['SLATime', 'NotifyCodes', 'VMEmailList', 'VMEmailOptions', 'ResetQueueStatisticsSchedule', 'ResetStatisticsScheduleEnabled'] },
+      { id: 'rec', label: 'Recording and transcription', on: false, fields: ['Recording', 'TranscriptionMode'] },
+      { id: 'members', label: 'Agents', on: false, fields: ['Agents'] },
+    ],
+    ringgroup: [
+      { id: 'ring', label: 'Ring strategy and time', on: true, fields: ['RingStrategy', 'RingTime'] },
+      { id: 'dest', label: 'Destinations (no answer, breaks, holidays, out of office)', on: true, fields: ['ForwardNoAnswer', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'] },
+      { id: 'prompts', label: 'Greeting', on: true, fields: ['GreetingFile'] },
+      { id: 'sla', label: 'Voicemail notifications', on: true, fields: ['VMEmailList', 'VMEmailOptions'] },
+      { id: 'members', label: 'Members', on: false, fields: ['Members'] },
+    ],
+  };
+  // A name for a field without a column
+  const qsFieldName = (k) => k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/\bV M\b/, 'Voicemail').toLowerCase().replace(/^./, (c) => c.toUpperCase());
+  // A destination to the template's own number becomes the target's own
+  function ownNumber(v, from, to) {
+    const out = clone(v);
+    eachDest(out, (d) => { if (String(d.Number ?? '') === from.number) Object.assign(d, { Number: to.number, Name: to.name }); });
+    return out;
+  }
+
+  function mountQueueSettings(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'filter'],
+      top: `<label>Type<select data-r="type"><option value="queue">Queues</option><option value="ringgroup">Ring groups</option></select></label>
+        ${SEARCH_FILTER('number, name')}${SHOW_FILTER(['changed', 'Changes only'])}`,
+      tools: '<button data-r="change">Change setting</button><button data-r="copy" title="Make one the template and copy its settings to the ticked ones">Copy settings</button><button data-r="revert">Discard changes</button>',
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load: (fresh) => load(fresh), dirty: () => pending.size > 0,
+      buttons: () => {
+        const n = selected.size, changed = pending.size;
+        $('change').disabled = !n || !fields.length;
+        $('change').textContent = n ? `Change setting of ${n}` : 'Change setting';
+        $('copy').disabled = !n || items.length < 2;
+        $('revert').disabled = !changed;
+        $('save').disabled = !changed;
+        $('save').textContent = changed ? `Save ${plural(changed, T().one)}` : 'Save';
+        $('type').disabled = kit.busy;
+      },
+    });
+    const { $, status } = kit;
+    let type = kit.stored('type') === 'ringgroup' || ctx.params?.type === 'ringgroup' ? 'ringgroup' : 'queue';
+    $('type').value = type;
     let items = [];          // { id, number, name, members, raw }
-    let fields = [];         // the fields of this type that this 3CX returned
-    let pending = new Map(); // id -> { field: new value }
+    let fields = [];         // the fields of this type that this 3CX returned, with a column
+    let pending = new Map(); // id as text -> { field: new value }
     let selected = new Set();
     let peers = new Map(), prompts = [];
-    let shown = [], lastIdx = null, busy = false, closed = false;
     const T = () => QS_TYPES[type];
-    const lines = linesOf;
+    const def = (k) => fields.find((f) => f.key === k) || T().fields.find((f) => f.key === k);
+    const label = (k) => def(k)?.long || def(k)?.label || qsFieldName(k);
 
-    async function load() {
+    const value = (x, k) => { const p = pending.get(String(x.id)); return p && k in p ? p[k] : x.raw[k]; };
+    const fileName = (v) => prompts.find((p) => p.file === v)?.name || v || '';
+    function show(k, v) {
+      const f = def(k);
+      if (v === undefined) return '';
+      if (f?.type === 'enum') return f.values[v] || v || '';
+      if (f?.type === 'file' || (typeof v === 'string' && isAudio(v))) return fileName(v);
+      if (typeof v === 'boolean') return v ? 'yes' : 'no';
+      if (isDest(v)) return destText(v, peers);
+      if (v && typeof v === 'object' && 'Route' in v) return `${destText(v.Route, peers) || 'as usual'}${v.IsPromptEnabled && v.Prompt ? `, prompt ${fileName(v.Prompt)}` : ''}`;
+      if (Array.isArray(v)) return v.map((x) => (x && typeof x === 'object' ? x.Number ?? JSON.stringify(x) : x)).join(', ');
+      if (v && typeof v === 'object') return JSON.stringify(v);
+      return v ?? '';
+    }
+    // [setting, now, new] of the changes of one item
+    const changeRows = (x) => Object.entries(pending.get(String(x.id)) || {}).map(([k, v]) => [label(k), String(show(k, x.raw[k])) || 'empty', String(show(k, v)) || 'empty']);
+
+    const L = kit.list({
+      selected: () => selected, key: (x) => x.id, onTick: kit.hidePanel, extra: () => (pending.size ? ` · ${pending.size} changed` : ''),
+      rowClass: (x) => (pending.has(String(x.id)) ? 'add' : ''),
+      empty: () => (items.length ? 'Nothing matches the filters.' : `No ${T().label.toLowerCase()}.`),
+      cols: [],
+    });
+    const columns = () => [
+      { id: 'Number', label: 'Number', w: '70px', val: (x) => x.number, html: (x) => `<b>${esc(x.number)}</b>` },
+      { id: 'Name', label: 'Name', w: 'minmax(140px,1fr)', val: (x) => x.name },
+      { id: 'Members', label: T().members === 'Agents' ? 'Agents' : 'Members', w: '70px', val: (x) => (value(x, T().members) || []).length || x.members },
+      ...fields.map((f) => ({
+        id: f.key, label: f.label, long: f.long, w: f.w, val: (x) => (f.type === 'int' ? value(x, f.key) ?? null : String(show(f.key, value(x, f.key)))),
+        text: (x) => String(show(f.key, value(x, f.key))), cls: (x) => (f.key in (pending.get(String(x.id)) || {}) ? 'tx-chg' : ''),
+        title: (x) => (f.key in (pending.get(String(x.id)) || {}) ? `${show(f.key, value(x, f.key))} (was: ${show(f.key, x.raw[f.key]) || 'empty'})` : String(show(f.key, x.raw[f.key]))),
+      })),
+    ];
+    L.cols = columns();
+
+    // The changes that are not saved stay, for the items where 3CX does not have them yet; fresh: drop them
+    async function load(fresh = false) {
       status(`Loading ${T().label.toLowerCase()}...`);
       try {
-        const t = T();
+        const t = T(), want = type;
         const [res, p, cp] = await Promise.all([
           getFields((sel) => `/${t.entity}?$select=Id,Number,Name${sel ? ',' + sel : ''}&$expand=${t.members}($select=Number)&$orderby=Number`, t.fields.map((f) => f.key)),
           loadPeers().catch(() => new Map()),
           getAll('/CustomPrompts?$select=Filename,DisplayName').catch(() => []),
         ]);
-        if (closed) return;
+        if (kit.closed || type !== want) return '';
         peers = p;
         prompts = cp.map((x) => ({ file: x.Filename, name: x.DisplayName || x.Filename })).sort((a, b) => cmp(a.name, b.name));
         fields = t.fields.filter((f) => res.fields.includes(f.key));
+        const keep = fresh ? [] : [...pending];
         items = res.data.map((x) => ({ id: x.Id, number: String(x.Number ?? ''), name: x.Name || '', members: (x[t.members] || []).length, raw: stripOdata(x) }));
         pending = new Map();
+        for (const [id, ch] of keep) {
+          const x = items.find((y) => String(y.id) === id);
+          if (!x) continue;
+          const left = Object.fromEntries(Object.entries(ch).filter(([k, v]) => !(k in x.raw) || !covers(v, x.raw[k])));
+          if (Object.keys(left).length) pending.set(id, left);
+        }
         selected = new Set([...selected].filter((id) => items.some((x) => String(x.id) === id)));
         const missing = t.fields.filter((f) => !res.fields.includes(f.key)).map((f) => f.long || f.label);
-        $('note').textContent = missing.length ? `Not available on this 3CX version: ${missing.join(', ')}.` : '';
-        $('note').style.display = missing.length ? 'block' : 'none';
-        status(`${plural(items.length, t.one)}. Tick some, then Change setting.`);
+        kit.note(missing.length ? `Not available on this 3CX version: ${missing.join(', ')}.` : '');
+        L.cols = columns();
+        L.minWidth = t.width;
         render();
-      } catch (e) { status('Error: ' + e.message); }
-    }
-
-    const value = (x, f) => (pending.get(x.id) && f.key in pending.get(x.id) ? pending.get(x.id)[f.key] : x.raw[f.key]);
-    const fileName = (v) => prompts.find((p) => p.file === v)?.name || v || '';
-    function show(f, v) {
-      if (f.type === 'enum') return f.values[v] || v || '';
-      if (f.type === 'bool') return v === true ? 'yes' : v === false ? 'no' : '';
-      if (f.type === 'dest') return destText(v, peers);
-      if (f.type === 'file') return fileName(v);
-      return v ?? '';
+        status(`${plural(items.length, t.one)}. Tick some, then Change setting or Copy settings.`);
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase();
-      shown = items.filter((x) => !q || q.split(/\s+/).every((w) => `${x.number} ${x.name}`.toLowerCase().includes(w)));
-      const el = $('list');
-      el.classList.toggle('tx-mw', !!T().width);
-      el.style.setProperty('--minw', T().width ? T().width + 'px' : 'auto');
-      el.style.setProperty('--cols', `38px 70px minmax(140px,1fr) 70px ${fields.map((f) => f.w).join(' ')}`);
-      const rows = shown.map((x) => {
-        const s = selected.has(String(x.id)), ch = pending.get(x.id) || {};
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${x.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div><b>${esc(x.number)}</b></div><div title="${esc(x.name)}">${esc(x.name)}</div><div>${x.members}</div>` +
-          fields.map((f) => { const t = String(show(f, value(x, f))); return `<div class="${f.key in ch ? 'tx-chg' : ''}" title="${esc(t)}">${esc(t)}</div>`; }).join('') + '</div>';
-      }).join('');
-      el.innerHTML = `<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>${T().members === 'Agents' ? 'Agents' : 'Members'}</div>` +
-        fields.map((f) => `<div title="${esc(f.long || f.label)}">${esc(f.label)}</div>`).join('') + '</div>' +
-        (rows || `<div class="tx-empty">${items.length ? 'Nothing matches the search.' : `No ${T().label.toLowerCase()}.`}</div>`);
-      const n = selected.size, changed = pending.size;
-      $('counts').textContent = `${shown.length} visible · ${n} selected${changed ? ` · ${changed} changed` : ''}`;
-      $('change').disabled = !n || busy || !fields.length;
-      $('change').textContent = n ? `Change setting of ${n}` : 'Change setting';
-      $('revert').disabled = !changed || busy;
-      $('save').disabled = !changed || busy;
-      $('save').textContent = changed ? `Save ${plural(changed, T().one)}` : 'Save';
-      for (const r of ['reload', 'selall', 'selnone', 'type']) $(r).disabled = busy;
+      const match = kit.matcher($('search').value), f = $('filter').value;
+      L.draw(items.filter((x) => match(x.number, () => `${x.number} ${x.name}`) && (f === 'sel' ? selected.has(String(x.id)) : f === 'changed' ? pending.has(String(x.id)) : true)), items.length);
     }
 
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      return (name) => p.querySelector(`[data-p="${name}"]`);
+    function stage(x, k, v) {
+      const ch = { ...(pending.get(String(x.id)) || {}) };
+      if (covers(v, x.raw[k]) && covers(x.raw[k], v)) delete ch[k]; else ch[k] = clone(v);
+      if (Object.keys(ch).length) pending.set(String(x.id), ch); else pending.delete(String(x.id));
     }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
 
-    function openChange() {
+    // --- Change one setting of the ticked ones ---
+    $('change').onclick = () => {
       const sel = items.filter((x) => selected.has(String(x.id)));
       if (!sel.length) return;
-      const P = showPanel(`
+      const P = kit.panel(`
         <div class="tx-panel-h">Change a setting of ${plural(sel.length, T().one)}</div>
         <div class="tx-prow">
-          <label>Setting<select data-p="field">${fields.map((f) => `<option value="${f.key}">${esc(f.long || f.label)}</option>`).join('')}</select></label>
+          <label>Setting<select data-p="field">${options(fields.map((f) => [f.key, f.long || f.label]))}</select></label>
           <label>New value<span data-p="slot"></span></label>
         </div>
         <div class="tx-muted" data-p="now" style="margin-bottom:10px"></div>
@@ -5094,12 +5654,12 @@
           <span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
       let get = () => undefined;
       const slot = () => {
-        const f = fields.find((x) => x.key === P('field').value);
-        const vals = [...new Set(sel.map((x) => JSON.stringify(value(x, f))))];
-        P('now').textContent = `Now: ${vals.map((v) => show(f, v === undefined ? undefined : JSON.parse(v)) || 'empty').slice(0, 6).join(' · ')}${vals.length > 6 ? ' …' : ''}`;
-        const first = sel.length ? value(sel[0], f) : undefined;
+        const f = def(P('field').value);
+        const vals = [...new Set(sel.map((x) => JSON.stringify(value(x, f.key))))];
+        P('now').textContent = `Now: ${vals.map((v) => show(f.key, v === undefined ? undefined : JSON.parse(v)) || 'empty').slice(0, 6).join(' · ')}${vals.length > 6 ? ' …' : ''}`;
+        const first = value(sel[0], f.key);
         if (f.type === 'enum') {
-          P('slot').innerHTML = `<select data-p="v">${Object.entries(f.values).map(([k, t]) => `<option value="${k}">${esc(t)}</option>`).join('')}</select>`;
+          P('slot').innerHTML = `<select data-p="v">${options(Object.entries(f.values))}</select>`;
           if (first) P('v').value = first;
           get = () => P('v').value;
         } else if (f.type === 'bool') {
@@ -5110,7 +5670,7 @@
           P('slot').innerHTML = `<input data-p="v" type="number" min="0" step="1" style="width:120px" value="${esc(first ?? '')}">`;
           get = () => { const n = Number(P('v').value); return P('v').value !== '' && Number.isInteger(n) && n >= 0 ? n : undefined; };
         } else if (f.type === 'file') {
-          P('slot').innerHTML = `<select data-p="v" class="tx-wide"><option value="">(none)</option>${prompts.map((p) => `<option value="${esc(p.file)}">${esc(p.name)}</option>`).join('')}</select>`;
+          P('slot').innerHTML = `<select data-p="v" class="tx-wide">${options(prompts.map((p) => [p.file, p.name]), '(none)')}</select>`;
           P('v').value = first || '';
           if (P('v').selectedIndex < 0) P('v').value = '';
           get = () => P('v').value;
@@ -5122,84 +5682,89 @@
         }
       };
       P('field').onchange = slot;
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = () => {
-        const f = fields.find((x) => x.key === P('field').value), v = get();
-        if (v === undefined) return alert('Enter a valid value.');
-        for (const x of sel) {
-          const ch = { ...(pending.get(x.id) || {}) };
-          if (JSON.stringify(x.raw[f.key] ?? null) === JSON.stringify(v ?? null) || (f.type === 'dest' && destKey(x.raw[f.key]) === destKey(v))) delete ch[f.key];
-          else ch[f.key] = clone(v);
-          Object.keys(ch).length ? pending.set(x.id, ch) : pending.delete(x.id);
-        }
-        hidePanel();
+        const f = def(P('field').value), v = get();
+        if (v === undefined) return tell('Enter a valid value');
+        sel.forEach((x) => stage(x, f.key, v));
+        kit.hidePanel();
         render();
+        status(`${plural(sel.filter((x) => pending.has(String(x.id))).length, T().one)} with changes, shown in green. Check them and click Save.`);
       };
       slot();
-    }
-
-    async function save() {
-      const todo = items.filter((x) => pending.has(x.id));
-      if (!todo.length || busy) return;
-      const label = (k) => fields.find((f) => f.key === k)?.long || fields.find((f) => f.key === k)?.label || k;
-      if (!confirm(`Save ${plural(todo.length, T().one)}?\n\n` + lines(todo, (x) => `${x.number} ${x.name}: ` +
-        Object.entries(pending.get(x.id)).map(([k, v]) => `${label(k)} → ${show(fields.find((f) => f.key === k), v) || 'empty'}`).join(', ')))) return;
-      busy = true;
-      hidePanel();
-      render();
-      const sent = new Map(), errors = [];
-      for (let i = 0; i < todo.length && !closed; i++) {
-        const x = todo[i], ch = pending.get(x.id);
-        status(`Saving ${i + 1}/${todo.length}: ${x.number} ${x.name}`);
-        try { await api(`/${T().entity}(${x.id})`, { method: 'PATCH', body: JSON.stringify({ Id: x.id, ...ch }) }); sent.set(x.id, ch); }
-        catch (e) { errors.push(`${x.number} ${x.name}: ${e.message}`); }
-      }
-      busy = false;
-      if (closed) return;
-      const failed = new Map(todo.filter((x) => !sent.has(x.id)).map((x) => [x.id, pending.get(x.id)]));
-      await load();
-      // Check what 3CX has now; what failed to save stays as a change
-      const lost = [];
-      for (const [id, ch] of sent) {
-        const x = items.find((y) => y.id === id);
-        const bad = Object.keys(ch).filter((k) => !(x && (covers(ch[k], x.raw[k]) || (isDest(ch[k]) && destKey(ch[k]) === destKey(x.raw[k])))));
-        if (bad.length) lost.push(`${x?.number || id} ${x?.name || ''}: 3CX did not keep ${bad.map(label).join(', ')}`);
-      }
-      pending = new Map([...failed].filter(([id]) => items.some((y) => y.id === id)));
-      render();
-      status(`Saved ${sent.size - lost.length} of ${plural(todo.length, T().one)}.` + (lost.length || errors.length ? '\n' + [...lost, ...errors].join('\n') : '') +
-        (failed.size ? `\n${plural(failed.size, 'change')} not saved stay as changes: Save tries again.` : ''));
-    }
-
-    $('list').addEventListener('click', (e) => {
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((x) => String(x.id) === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
-      lastIdx = idx;
-      hidePanel();
-      render();
-    });
-    $('type').onchange = () => {
-      if (pending.size && !confirm('Unsaved changes will be lost. Continue?')) { $('type').value = type; return; }
-      type = $('type').value;
-      selected.clear();
-      lastIdx = null;
-      hidePanel();
-      load();
     };
-    $('search').oninput = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((x) => selected.add(String(x.id))); hidePanel(); render(); };
-    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
-    $('change').onclick = openChange;
+
+    // --- Copy settings from a template queue or ring group ---
+    $('copy').onclick = () => {
+      const sel = items.filter((x) => selected.has(String(x.id)));
+      if (!sel.length) return;
+      const parts = QS_COPY[type];
+      const P = kit.panel(`
+        <div class="tx-panel-h">Copy settings to ${plural(sel.length, T().one)}</div>
+        <div class="tx-prow"><label>From (the template)<select data-p="src" class="tx-wide">${options(items.map((x) => [x.id, `${x.number} ${x.name}`]))}</select></label></div>
+        <div class="tx-chips">${parts.map((p) => `<label><input type="checkbox" data-part="${p.id}" ${p.on ? 'checked' : ''}> ${esc(p.label)}</label>`).join('')}</div>
+        <div class="tx-muted" style="margin-bottom:10px">A destination to the template itself (such as its voicemail) becomes each ${T().one}'s own. The template itself is skipped. Nothing is saved until you click Save.</div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Mark changes</button><button data-p="cancel">Cancel</button></div>`);
+      const other = items.find((x) => !selected.has(String(x.id)));
+      if (other) P('src').value = String(other.id);
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const src = items.find((x) => String(x.id) === P('src').value), keys = parts.filter((p) => $('panel').querySelector(`[data-part="${p.id}"]`).checked).flatMap((p) => p.fields);
+        if (!keys.length) return tell('Tick at least one part');
+        const targets = sel.filter((x) => x !== src);
+        if (!targets.length) return tell('Nothing to copy to', 'Tick other ones than the template.');
+        P('go').disabled = true;
+        status(`Reading the settings of ${plural(items.length, T().one)}...`);
+        try {
+          // All copied fields of all of them, so the preview can show what each has now
+          const t = T(), plain = keys.filter((k) => k !== t.members), withMembers = keys.includes(t.members);
+          const { data, fields: got } = await getFields((sel2) => `/${t.entity}?$select=Id${sel2 ? ',' + sel2 : ''}${withMembers ? `&$expand=${t.members}` : ''}&$orderby=Number`, plain, false, `copy:${type}:${plain}`);
+          for (const r of data.map(stripOdata)) { const x = items.find((y) => y.id === r.Id); if (x) Object.assign(x.raw, r); }
+          const use = [...got, ...(withMembers ? [t.members] : [])], lost = keys.filter((k) => !use.includes(k));
+          for (const x of targets) for (const k of use.filter((f) => src.raw[f] !== undefined)) stage(x, k, k === t.members ? (src.raw[k] || []).map((m) => (type === 'queue' ? { Number: m.Number, SkillGroup: m.SkillGroup || '1' } : { Number: m.Number })) : ownNumber(src.raw[k], src, x));
+          kit.hidePanel();
+          render();
+          const n = targets.filter((x) => pending.has(String(x.id))).length;
+          status(`${plural(n, T().one)} with changes from ${src.number} ${src.name}, shown in green. Settings without a column are in the preview of Save.` +
+            (lost.length ? `\nNot available on this 3CX version: ${lost.map(label).join(', ')}.` : ''));
+        } catch (e) { P('go').disabled = false; status('Error: ' + errorText(e)); }
+      };
+    };
     $('revert').onclick = () => { pending = new Map(); render(); };
-    $('save').onclick = save;
-    $('reload').onclick = () => { if (pending.size && !confirm('Unsaved changes will be lost. Reload?')) return; hidePanel(); load(); };
+
+    $('save').onclick = async () => {
+      const todo = items.filter((x) => pending.has(String(x.id)));
+      if (!todo.length || kit.busy) return;
+      if (!(await preview({
+        title: `Change ${plural(todo.length, T().one)}`, head: ['Number', 'Name', 'Setting', 'Now', 'New'], action: 'Save', file: 'queue-settings',
+        rows: todo.flatMap((x) => changeRows(x).map((r) => [x.number, x.name, ...r])),
+      }))) return;
+      const t = T();
+      await kit.batch({
+        title: `${t.label} settings`, items: todo, noun: t.one, done: 'saved', rest: 'What was not saved is still marked in green.', label: (x) => `${x.number} ${x.name}`, key: (x) => x.id,
+        fn: (x, undo) => {
+          const ch = pending.get(String(x.id)), keys = Object.keys(ch), plain = keys.filter((k) => k !== t.members);
+          const target = entityFields(`/${t.entity}(${x.id})`, x.id, `?$select=Id${plain.length ? ',' + plain.join(',') : ''}${keys.includes(t.members) ? `&$expand=${t.members}` : ''}`);
+          return writeFields({ undo, key: String(x.id), label: `${x.number} ${x.name}`, rows: changeRows(x).map(([w, was, now]) => [w, now, was]), target, sent: ch, name: label });
+        },
+        // Saved: no longer a change, also for the settings that have no column (and are not read again)
+        after: (results) => results.forEach((r) => { if (r.state === 'ok') pending.delete(String(r.item.id)); }),
+      });
+    };
+
+    $('type').onchange = async () => {
+      if (!(await kit.discardOk())) { $('type').value = type; return; }
+      type = $('type').value;
+      kit.store({ type });
+      pending = new Map();
+      selected.clear();
+      kit.hidePanel();
+      kit.hideResults();
+      load(true);
+    };
 
     load();
-    return { isDirty: () => busy || pending.size > 0, destroy: () => { closed = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -5210,99 +5775,88 @@
   // departments, and saves with PATCH Groups, keeping each department's own Type and IgnoreHolidays.
   const HOURS_KIND = { Hours: 'Office hours', BreakTime: 'Break times' };
 
-  function mountOfficeHours(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Show<select data-r="kind"><option value="Hours">Office hours</option><option value="BreakTime">Break times</option></select></label>
-        <label>Search<input data-r="search" placeholder="department" style="width:200px"></label>
-      </div>
-      <div class="tx-tools">
-        <button data-r="edit" disabled>Set hours</button>
-        <button data-r="revert" disabled>Undo changes</button>
-        <span class="tx-sep"></span>
-        <button data-r="selall">Check visible</button>
-        <button data-r="selnone">Uncheck all</button>
-        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-panel" data-r="panel" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="reload">Reload</button>
-        <button data-r="save" class="tx-primary" disabled>Save</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+  const weekText = (by) => WEEK.filter((day) => by[day]?.length).map((day) => `${day.slice(0, 3)} ${rangesText(by[day])}`).join('; ') || 'closed all week';
+  const sameSchedule = (a, b) => sameRanges(dayRanges(a), dayRanges(b)) && (a?.Type ?? null) === (b?.Type ?? null) && !!a?.IgnoreHolidays === !!b?.IgnoreHolidays;
+
+  function mountOfficeHours(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['kind', 'search', 'filter'],
+      top: `<label>Hours<select data-r="kind"><option value="Hours">Office hours</option><option value="BreakTime">Break times</option></select></label>
+        ${SEARCH_FILTER('department')}${SHOW_FILTER(['changed', 'Changes only'])}`,
+      tools: '<button data-r="edit">Set hours</button><button data-r="revert">Discard changes</button>',
+      foot: '<button data-r="save" class="tx-primary">Save</button>',
+      render: () => render(), load: (fresh) => load(fresh), dirty: () => pending.size > 0,
+      buttons: () => {
+        const n = selected.size;
+        $('edit').disabled = !n;
+        $('edit').textContent = n ? `Set ${HOURS_KIND[kind()].toLowerCase()} of ${plural(n, 'department')}` : 'Set hours';
+        $('revert').disabled = $('save').disabled = !pending.size;
+      },
+    });
+    const { $, status } = kit;
     let depts = [];          // { id, name, raw: { Hours, BreakTime, TimeZoneId } }
     let pending = new Map(); // `${id}|${kind}` -> day ranges
     let selected = new Set();
-    let shown = [], lastIdx = null, busy = false, closed = false;
     const kind = () => $('kind').value;
-    const lines = linesOf;
     const ranges = (d, k = kind()) => pending.get(`${d.id}|${k}`) || dayRanges(d.raw[k]);
+    const changed = (d, k = kind()) => pending.has(`${d.id}|${k}`);
 
-    async function load() {
+    const L = kit.list({
+      selected: () => selected, key: (d) => d.id, csv: 'office-hours', onTick: kit.hidePanel,
+      extra: () => { const n = new Set([...pending.keys()].map((x) => x.split('|')[0])).size; return n ? ` · ${plural(n, 'department')} changed` : ''; },
+      empty: () => (depts.length ? 'No departments match the filters.' : 'No departments.'),
+      cols: [
+        { id: 'Name', label: 'Department', w: 'minmax(150px,1.2fr)', val: (d) => d.name, html: (d) => `<b>${esc(d.name)}</b>` },
+        ...WEEK.map((day) => ({
+          id: day, label: day, w: 'minmax(95px,1fr)', wrap: true, val: (d) => rangesText(ranges(d)[day]),
+          cls: (d) => (changed(d) && rangesText(ranges(d)[day]) !== rangesText(dayRanges(d.raw[kind()])[day]) ? 'tx-chg' : ''),
+          title: (d) => `${day}: ${rangesText(ranges(d)[day]) || 'closed'}`,
+          html: (d) => { const t = rangesText(ranges(d)[day]); return t ? esc(t.replace(/, /g, ' ')) : '<span class="tx-faint">–</span>'; },
+        })),
+        { id: 'Type', label: 'Type', w: 'minmax(110px,.8fr)', val: (d) => d.raw[kind()]?.Type || '', cls: () => 'tx-muted',
+          title: (d) => `Type: ${d.raw[kind()]?.Type || '?'}${d.raw[kind()]?.IgnoreHolidays ? ', ignores holidays' : ''}` },
+      ],
+    });
+
+    // The changes that are not saved stay, for the departments where 3CX does not have them yet; fresh: drop them
+    async function load(fresh = false) {
       status('Loading departments...');
       try {
         const { data, fields } = await getFields((sel) => `/Groups?$select=Id,Name${sel ? ',' + sel : ''}&$filter=${NO_FAVORITES}&$orderby=Name`, ['Hours', 'BreakTime', 'TimeZoneId']);
-        if (closed) return;
-        depts = data.map((g) => ({ id: g.Id, name: g.Name || '#' + g.Id, raw: stripOdata(g) })).sort((a, b) => cmp(a.name, b.name));
-        pending = new Map();
+        if (kit.closed) return '';
+        const keep = fresh ? [] : [...pending];
+        depts = data.map((g) => ({ id: g.Id, name: g.Name || '#' + g.Id, raw: stripOdata(g) }));
+        pending = new Map(keep.filter(([key, by]) => { const [id, k] = key.split('|'), d = depts.find((x) => String(x.id) === id); return d && !sameRanges(by, dayRanges(d.raw[k])); }));
         selected = new Set([...selected].filter((id) => depts.some((d) => String(d.id) === id)));
         const missing = ['Hours', 'BreakTime'].filter((f) => !fields.includes(f));
-        $('note').textContent = missing.length ? `Not available on this 3CX version: ${missing.map((f) => HOURS_KIND[f]).join(', ')}.` : '';
-        $('note').style.display = missing.length ? 'block' : 'none';
-        status(`${plural(depts.length, 'department')}. Tick departments, then Set hours.`);
+        kit.note(missing.length ? `Not available on this 3CX version: ${missing.map((f) => HOURS_KIND[f]).join(', ')}.` : '');
         render();
-      } catch (e) { status('Error: ' + e.message); }
+        status(`${plural(depts.length, 'department')}. Tick departments, then Set hours.`);
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase(), k = kind();
-      shown = depts.filter((d) => !q || d.name.toLowerCase().includes(q));
-      const el = $('list');
-      el.style.setProperty('--cols', `38px minmax(150px,1.2fr) repeat(7,minmax(95px,1fr)) minmax(110px,.8fr)`);
-      const rows = shown.map((d) => {
-        const s = selected.has(String(d.id)), by = ranges(d), ch = pending.has(`${d.id}|${k}`);
-        const sched = d.raw[k];
-        return `<div class="tx-r tx-row ${s ? 'sel' : ''}" data-k="${d.id}"><div><input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}></div>
-          <div title="${esc(d.name)}"><b>${esc(d.name)}</b></div>` +
-          WEEK.map((day) => { const t = rangesText(by[day]); return `<div class="tx-wrap ${ch && t !== rangesText(dayRanges(sched)[day]) ? 'tx-chg' : ''}" title="${esc(day + ': ' + (t || 'closed'))}">${t ? esc(t.replace(/, /g, ' ')) : '<span class="tx-faint">–</span>'}</div>`; }).join('') +
-          `<div class="tx-muted" title="${esc(`Type: ${sched?.Type || '?'}${sched?.IgnoreHolidays ? ', ignores holidays' : ''}`)}">${esc(sched?.Type || '')}</div></div>`;
-      }).join('');
-      el.innerHTML = `<div class="tx-r tx-h"><div></div><div>Department</div>${WEEK.map((d) => `<div>${d}</div>`).join('')}<div>Type</div></div>` +
-        (rows || `<div class="tx-empty">${depts.length ? 'No departments match the search.' : 'No departments.'}</div>`);
-      const n = selected.size, ch = new Set([...pending.keys()].map((x) => x.split('|')[0])).size;
-      $('counts').textContent = `${shown.length} visible · ${n} selected${ch ? ` · ${plural(ch, 'department')} changed` : ''}`;
-      $('edit').disabled = !n || busy;
-      $('edit').textContent = n ? `Set ${HOURS_KIND[k].toLowerCase()} of ${plural(n, 'department')}` : 'Set hours';
-      $('revert').disabled = !pending.size || busy;
-      $('save').disabled = !pending.size || busy;
-      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+      const match = kit.matcher($('search').value), f = $('filter').value;
+      L.draw(depts.filter((d) => match('', () => d.name) && (f === 'sel' ? selected.has(String(d.id)) : f === 'changed' ? [...pending.keys()].some((k) => k.startsWith(d.id + '|')) : true)), depts.length);
     }
 
-    function showPanel(html) {
-      const p = $('panel');
-      p.innerHTML = html;
-      p.style.display = 'block';
-      return (name) => p.querySelector(`[data-p="${name}"]`);
-    }
-    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
-
-    function openEdit() {
+    $('edit').onclick = () => {
       const sel = depts.filter((d) => selected.has(String(d.id)));
       if (!sel.length) return;
-      const k = kind();
-      const P = showPanel(`
+      const k = kind(), off = sel.filter((d) => ['AllHours', 'Never'].includes(d.raw[k]?.Type));
+      const P = kit.panel(`
         <div class="tx-panel-h">${HOURS_KIND[k]} for ${plural(sel.length, 'department')}</div>
         <div class="tx-prow">
-          <label>Start from<select data-p="from"><option value="">Empty week</option>${depts.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></label>
+          <label>Start from<select data-p="from">${options(depts.map((d) => [d.id, d.name]), 'Empty week')}</select></label>
           <button data-p="weekdays" type="button">Monday to all weekdays</button>
         </div>
         <div class="tx-hours">${WEEK.map((day) => `<label>${day}<input data-p="d-${day}" placeholder="closed"></label>`).join('')}</div>
         <div class="tx-muted" style="margin:8px 0">Per day one or more ranges, such as <code>09:00-12:30, 13:00-17:30</code>. Empty is closed. 24:00 is the end of the day.</div>
-        ${sel.some((d) => ['AllHours', 'Never'].includes(d.raw[k]?.Type)) ? `<div class="tx-warn" style="margin-bottom:8px">Set to ${esc([...new Set(sel.map((d) => d.raw[k]?.Type).filter((t) => ['AllHours', 'Never'].includes(t)))].join(' / '))} in 3CX: ${esc(sel.filter((d) => ['AllHours', 'Never'].includes(d.raw[k]?.Type)).map((d) => d.name).join(', '))}. Their periods have no effect until that is changed in the department.</div>` : ''}
+        ${off.length ? `<div class="tx-warn" style="margin-bottom:8px">Set to ${esc([...new Set(off.map((d) => d.raw[k].Type))].join(' / '))} in 3CX: ${esc(off.map((d) => d.name).join(', '))}. Their periods have no effect until that is changed in the department.</div>` : ''}
         <div class="tx-no" data-p="err" style="margin-bottom:8px"></div>
         <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Apply to ${plural(sel.length, 'department')}</button><button data-p="cancel">Cancel</button>
           <span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
@@ -5311,83 +5865,43 @@
       fill(ranges(sel[0], k));
       P('from').onchange = () => { const d = depts.find((x) => String(x.id) === P('from').value); fill(d ? ranges(d, k) : {}); };
       P('weekdays').onclick = () => WEEK.slice(1, 5).forEach((day) => { P('d-' + day).value = P('d-Monday').value; });
-      P('cancel').onclick = hidePanel;
+      P('cancel').onclick = kit.hidePanel;
       P('go').onclick = () => {
         const by = {};
-        try { for (const day of WEEK) by[day] = parseTimeRanges(P('d-' + day).value).map(([a, b]) => [a, b]); }
-        catch (e) { P('err').textContent = e.message; return; }
+        try { for (const day of WEEK) by[day] = parseTimeRanges(P('d-' + day).value); } catch (e) { P('err').textContent = e.message; return; }
         for (const d of sel) {
           const key = `${d.id}|${k}`;
-          sameRanges(by, dayRanges(d.raw[k])) ? pending.delete(key) : pending.set(key, by);
+          if (sameRanges(by, dayRanges(d.raw[k]))) pending.delete(key); else pending.set(key, by);
         }
-        hidePanel();
+        kit.hidePanel();
         render();
+        status(`${plural(sel.filter((d) => changed(d, k)).length, 'department')} with changes, shown in green. Check them and click Save.`);
       };
-    }
-
-    async function save() {
-      const keys = [...pending.keys()];
-      if (!keys.length || busy) return;
-      const byDept = new Map();
-      for (const key of keys) { const [id, k] = key.split('|'); byDept.set(id, [...(byDept.get(id) || []), k]); }
-      const todo = depts.filter((d) => byDept.has(String(d.id)));
-      if (!confirm(`Save the hours of ${plural(todo.length, 'department')}?\n\n` + lines(todo, (d) => `${d.name}: ` + byDept.get(String(d.id)).map((k) => {
-        const by = pending.get(`${d.id}|${k}`);
-        return `${HOURS_KIND[k]} ` + (WEEK.filter((day) => by[day].length).map((day) => `${day.slice(0, 3)} ${rangesText(by[day])}`).join('; ') || 'closed all week');
-      }).join(' · ')))) return;
-      busy = true;
-      hidePanel();
-      render();
-      const errors = [], saved = [];
-      for (let i = 0; i < todo.length && !closed; i++) {
-        const d = todo[i], patch = { Id: d.id };
-        status(`Saving ${i + 1}/${todo.length}: ${d.name}`);
-        for (const k of byDept.get(String(d.id))) {
-          // The department's own Type and IgnoreHolidays stay; only the periods change
-          const own = d.raw[k] || {};
-          patch[k] = { ...(own.Type ? { Type: own.Type } : { Type: 'SpecificHours' }), IgnoreHolidays: own.IgnoreHolidays ?? false, Periods: periodsOf(pending.get(`${d.id}|${k}`)) };
-        }
-        try { await api(`/Groups(${d.id})`, { method: 'PATCH', body: JSON.stringify(patch) }); saved.push([d, patch]); }
-        catch (e) { errors.push(`${d.name}: ${e.message}`); }
-      }
-      busy = false;
-      if (closed) return;
-      const keep = new Map([...pending].filter(([key]) => !saved.some(([d]) => key.startsWith(d.id + '|'))));
-      await load();
-      const lost = [];
-      for (const [d, patch] of saved) {
-        const now = depts.find((x) => x.id === d.id);
-        const bad = Object.keys(patch).filter((k) => k !== 'Id' && !sameRanges(dayRanges(patch[k]), dayRanges(now?.raw[k])));
-        if (bad.length) lost.push(`${d.name}: 3CX shows other ${bad.map((k) => HOURS_KIND[k].toLowerCase()).join(' and ')}`);
-      }
-      pending = keep;
-      render();
-      status(`Saved ${saved.length - lost.length} of ${plural(todo.length, 'department')}.` + (lost.length || errors.length ? '\n' + [...lost, ...errors].join('\n') : '') +
-        (keep.size ? '\nWhat was not saved stays as a change: Save tries again.' : ''));
-    }
-
-    $('list').addEventListener('click', (e) => {
-      const row = e.target.closest('.tx-row');
-      if (!row || busy) return;
-      const idx = shown.findIndex((d) => String(d.id) === row.dataset.k);
-      const on = !selected.has(row.dataset.k);
-      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
-      for (let i = a; i <= b; i++) on ? selected.add(String(shown[i].id)) : selected.delete(String(shown[i].id));
-      lastIdx = idx;
-      hidePanel();
-      render();
-    });
-    $('kind').onchange = () => { hidePanel(); render(); };
-    $('search').oninput = () => { lastIdx = null; render(); };
-    $('selall').onclick = () => { shown.forEach((d) => selected.add(String(d.id))); hidePanel(); render(); };
-    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
-    $('edit').onclick = openEdit;
+    };
     $('revert').onclick = () => { pending = new Map(); render(); };
-    $('save').onclick = save;
-    $('reload').onclick = () => { if (pending.size && !confirm('Unsaved changes will be lost. Reload?')) return; hidePanel(); load(); };
+
+    $('save').onclick = async () => {
+      if (!pending.size || kit.busy) return;
+      const kinds = (d) => Object.keys(HOURS_KIND).filter((k) => changed(d, k));
+      const todo = depts.filter((d) => kinds(d).length);
+      const rows = (d) => kinds(d).map((k) => [HOURS_KIND[k], weekText(dayRanges(d.raw[k])), weekText(pending.get(`${d.id}|${k}`))]);
+      if (!(await preview({ title: `Change the hours of ${plural(todo.length, 'department')}`, head: ['Department', 'What', 'Now', 'New'], rows: todo.flatMap((d) => rows(d).map((r) => [d.name, ...r])), action: 'Save', file: 'office-hours' }))) return;
+      await kit.batch({
+        title: 'Office hours', items: todo, noun: 'department', done: 'saved', rest: 'What was not saved is still marked in green.', label: (d) => d.name, key: (d) => d.id,
+        fn: (d, undo) => {
+          // The department's own Type and IgnoreHolidays stay; only the periods change
+          const sent = Object.fromEntries(kinds(d).map((k) => {
+            const own = d.raw[k] || {};
+            return [k, { Type: own.Type || 'SpecificHours', IgnoreHolidays: own.IgnoreHolidays ?? false, Periods: periodsOf(pending.get(`${d.id}|${k}`)) }];
+          }));
+          return writeFields({ undo, key: String(d.id), label: d.name, rows: rows(d).map(([w, was, now]) => [w, now, was]), target: entityFields(`/Groups(${d.id})`, d.id, '?$select=Id,Hours,BreakTime'),
+            sent, same: sameSchedule, name: (k) => HOURS_KIND[k].toLowerCase() });
+        },
+      });
+    };
 
     load();
-    return { isDirty: () => busy || pending.size > 0, destroy: () => { closed = true; } };
+    return kit.handle();
   }
 
   // =====================================================================
@@ -5426,35 +5940,37 @@
     return out;
   }
 
-  function mountAudio(root) {
-    root.innerHTML = `
-      <div class="tx-top">
-        <label>Search<input data-r="search" placeholder="file, queue, department" style="width:240px"></label>
+  function mountAudio(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['search', 'show'],
+      top: `${SEARCH_FILTER('file, queue, department')}
         <label>Show
           <select data-r="show"><option value="">All files</option><option value="used">Used</option><option value="unused">Not used</option><option value="missing">Used but not in the list</option></select>
-        </label>
-      </div>
-      <div class="tx-note" data-r="note" style="display:none"></div>
-      <div class="tx-scroll tx-list" data-r="list"></div>
-      <div class="tx-foot">
-        <span data-r="status" class="tx-status"></span><span class="sp"></span>
-        <button data-r="csv" disabled>Export CSV</button>
-        <button data-r="reload">Reload</button>
-      </div>`;
-    const $ = refs(root);
-    const status = (m) => { $('status').textContent = m; };
+        </label>`,
+      render: () => render(), load,
+    });
+    const { $, status } = kit;
     let files = [];   // { file, name, type, link, listed, uses: [{ where, what }] }
-    let closed = false;
+
+    const L = kit.list({
+      key: (f) => f.file.toLowerCase(), csv: 'audio', empty: () => (files.length ? 'No files match.' : 'No audio files.'),
+      cols: [
+        { id: 'File', label: 'File', w: 'minmax(200px,1fr)', val: (f) => f.name, title: (f) => f.file,
+          html: (f) => `${f.link ? `<a href="${esc(f.link)}" target="_blank" rel="noopener" title="Open ${esc(f.file)}">${esc(f.name)}</a>` : esc(f.name)}${f.name !== f.file ? ` <span class="tx-faint">${esc(f.file)}</span>` : ''}` },
+        { id: 'Type', label: 'Type', w: '110px', val: (f) => (f.listed ? f.type : 'not listed'), cls: (f) => (f.listed ? '' : 'tx-warn'), title: (f) => (f.listed ? f.type : 'Used, but not in the audio file list') },
+        { id: 'Used', label: 'Used', w: '60px', val: (f) => f.uses.length, cls: (f) => (f.uses.length ? '' : 'tx-faint') },
+        { id: 'Where', label: 'Where', w: 'minmax(300px,2.2fr)', wrap: true, sort: false, title: () => '', val: (f) => f.uses.map((u) => `${u.where} · ${u.what}`).join('; '),
+          html: (f) => f.uses.map((u) => `<span class="tx-tag" title="${esc(u.what)}">${esc(u.where)} · ${esc(u.what)}</span>`).join('') || '<span class="tx-faint">Not used</span>' },
+      ],
+    });
 
     async function load() {
       status('Loading audio files and where they are used...');
-      $('reload').disabled = true;
       const [prompts, ...got] = await Promise.allSettled([
         getAll('/CustomPrompts?$select=Filename,DisplayName,PromptType,FileLink'),
         ...AUDIO_SOURCES.map((s) => (s.fields.length ? getFields(s.make, s.fields, s.one).then((r) => r.data) : getAll(s.make()))),
       ]);
-      if (closed) return;
-      $('reload').disabled = false;
+      if (kit.closed) return '';
       const failed = [];
       const map = new Map(); // lower-case file name -> entry
       const entry = (file) => {
@@ -5463,17 +5979,13 @@
         return map.get(k);
       };
       if (prompts.status === 'fulfilled') {
-        for (const p of prompts.value) {
-          if (!p.Filename) continue;
-          Object.assign(entry(p.Filename), { name: p.DisplayName || p.Filename, type: p.PromptType || '', link: p.FileLink || '', listed: true });
-        }
-      } else failed.push(`audio file list (${prompts.reason?.message || prompts.reason})`);
+        for (const p of prompts.value) if (p.Filename) Object.assign(entry(p.Filename), { name: p.DisplayName || p.Filename, type: p.PromptType || '', link: p.FileLink || '', listed: true });
+      } else failed.push(`audio file list (${errorText(prompts.reason)})`);
       const known = new Set(map.keys());
       got.forEach((r, i) => {
         const s = AUDIO_SOURCES[i];
-        if (r.status !== 'fulfilled') { failed.push(`${s.label} (${r.reason?.message || r.reason})`); return; }
-        const list = s.one ? [r.value] : r.value;
-        for (const o of list) {
+        if (r.status !== 'fulfilled') { failed.push(`${s.label} (${errorText(r.reason)})`); return; }
+        for (const o of s.one ? [r.value] : r.value) {
           const raw = stripOdata(o);
           const where = s.one ? s.kind : s.key === 'playlists' ? `Playlist ${raw.Name || raw.PromptName || ''}`.trim()
             : `${s.kind} ${raw.Number ?? ''} ${raw.Name || ''}`.replace(/\s+/g, ' ').trim();
@@ -5486,68 +5998,876 @@
           }
         }
       });
-      files = [...map.values()].sort((a, b) => cmp(a.name, b.name));
-      $('note').textContent = failed.length ? `Could not read: ${failed.join('; ')}. Files used there show as not used.` : '';
-      $('note').style.display = failed.length ? 'block' : 'none';
+      files = [...map.values()];
+      kit.note(failed.length ? `Could not read: ${failed.join('; ')}. Files used there show as not used.` : '');
+      render();
       const used = files.filter((f) => f.listed && f.uses.length).length, missing = files.filter((f) => !f.listed).length;
       status(`${plural(files.filter((f) => f.listed).length, 'audio file')}: ${used} used, ${files.filter((f) => f.listed && !f.uses.length).length} not used` +
         (missing ? `, ${missing} used but not in the audio file list (a system prompt, or deleted)` : '') +
         '.\nChecked: queues, ring groups, digital receptionists, departments (prompts, music on hold, holidays), holidays, music on hold, conference and playlists. Call flow apps and voicemail greetings are not checked.');
-      $('csv').disabled = !files.length;
-      render();
+      return '';
     }
 
     function render() {
-      const q = $('search').value.trim().toLowerCase(), show = $('show').value;
-      const list = files.filter((f) => {
+      const match = kit.matcher($('search').value), show = $('show').value;
+      L.draw(files.filter((f) => {
         if (show === 'used' && !f.uses.length) return false;
         if (show === 'unused' && (f.uses.length || !f.listed)) return false;
         if (show === 'missing' && f.listed) return false;
-        return !q || q.split(/\s+/).every((w) => `${f.name} ${f.file} ${f.uses.map((u) => u.where + ' ' + u.what).join(' ')}`.toLowerCase().includes(w));
-      });
-      const el = $('list');
-      el.style.setProperty('--cols', 'minmax(200px,1fr) 90px 60px minmax(300px,2.2fr)');
-      el.innerHTML = '<div class="tx-r tx-h"><div>File</div><div>Type</div><div>Used</div><div>Where</div></div>' + (list.map((f) => {
-        const name = f.link ? `<a href="${esc(f.link)}" target="_blank" rel="noopener" title="Open ${esc(f.file)}">${esc(f.name)}</a>` : esc(f.name);
-        const where = f.uses.map((u) => `<span class="tx-tag" title="${esc(u.what)}">${esc(u.where)} · ${esc(u.what)}</span>`).join('');
-        return `<div class="tx-r"><div title="${esc(f.file)}">${name}${f.name !== f.file ? ` <span class="tx-faint">${esc(f.file)}</span>` : ''}</div>
-          <div>${f.listed ? esc(f.type) : '<span class="tx-warn" title="Used, but not in the audio file list">not listed</span>'}</div>
-          <div>${f.uses.length || '<span class="tx-faint">0</span>'}</div><div class="tx-wrap">${where || '<span class="tx-faint">Not used</span>'}</div></div>`;
-      }).join('') || `<div class="tx-empty">${files.length ? 'No files match.' : 'No audio files.'}</div>`);
+        return match('', () => `${f.name} ${f.file} ${f.uses.map((u) => u.where + ' ' + u.what).join(' ')}`);
+      }), files.length);
     }
 
-    $('search').oninput = render;
-    $('show').onchange = render;
-    $('reload').onclick = load;
-    $('csv').onclick = () => downloadCsv(`3cx-audio-${today()}.csv`, [['File', 'Name', 'Type', 'In the list', 'Used by', 'As'],
-      ...files.flatMap((f) => (f.uses.length ? f.uses : [{ where: '', what: '' }]).map((u) => [f.file, f.name, f.type, f.listed ? 'yes' : 'no', u.where, u.what]))]);
+    load();
+    return kit.handle();
+  }
+
+  // =====================================================================
+  // Tool: Where is it used (every place that points to an extension, and replace it)
+  // =====================================================================
+  const USAGE_TYPES = [['Extension', 'Users'], ['Queue', 'Queues'], ['RingGroup', 'Ring groups'], ['IVR', 'Digital receptionists'], ['RoutePoint', 'Call flow apps'], ['Fax', 'Fax'], ['other', 'Other']];
+
+  function mountUsage(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'type', 'used', 'filter'],
+      top: `${SEARCH_FILTER('number or name, 1xx')}
+        <label>Type<select data-r="type"><option value="">All types</option>${options(USAGE_TYPES)}<option value="missing">Does not exist</option></select></label>
+        <label>Used<select data-r="used"><option value="">Used or not</option><option value="yes">Used</option><option value="no">Not used</option></select></label>
+        ${SHOW_FILTER()}`,
+      tools: '<button data-r="replace">Replace with another extension</button><span class="tx-muted">Click a place to open it</span>',
+      render: () => render(), load,
+      buttons: () => { $('replace').disabled = !selected.size; },
+    });
+    const { $, status } = kit;
+    let refs = { places: [], cx: { peers: new Map(), users: new Map() }, failed: [] };
+    let rows = [];            // { key: number, number, name, type, uses, covers, info }
+    let selected = new Set(); // numbers
+
+    const typeText = (r) => (r.type === 'missing' ? 'Does not exist' : PEER_LABEL[r.type] || r.type);
+    const placeText = (p) => `${p.owner} · ${p.what}`;
+    const tag = (p, faint = false) => `<span class="tx-tag${faint ? ' tx-faint' : ''}"${p.link ? ` data-link="${esc(JSON.stringify(p.link))}"` : ''} title="${esc(p.why || (p.link ? 'Click to open it' : ''))}">${esc(placeText(p))}</span>`;
+    const L = kit.list({
+      selected: () => selected, key: (r) => r.number, csv: 'where-used',
+      empty: () => (rows.length ? 'Nothing matches the filters.' : 'No extensions found.'),
+      cols: [
+        { id: 'Number', label: 'Number', w: '90px', val: (r) => r.number, html: (r) => `<b>${esc(r.number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(140px,1fr)', val: (r) => r.name },
+        { id: 'Type', label: 'Type', w: '150px', val: typeText, cls: (r) => (r.type === 'missing' ? 'tx-no' : '') },
+        { id: 'Used', label: 'Used', long: 'Places that point to it', w: '70px', val: (r) => r.uses.length, cls: (r) => (r.uses.length ? '' : 'tx-faint') },
+        { id: 'Where', label: 'Where', w: 'minmax(320px,3fr)', wrap: true, sort: false, title: () => '',
+          val: (r) => [...r.uses, ...r.info].map(placeText).join('; '),
+          html: (r) => [...r.uses.map((p) => tag(p)), ...r.info.map((p) => tag(p, true)), ...r.covers.map((p) => tag({ ...p, why: 'This rule covers the number with a range' }, true))].join('')
+            || '<span class="tx-faint">Not used</span>' },
+      ],
+      onClick: (e, r) => {
+        const t = e.target.closest('[data-link]');
+        if (t) { const l = JSON.parse(t.dataset.link); ctx.openTool(l.tool, l.params); }
+        return !!t;
+      },
+    });
+
+    async function load() {
+      status('Reading queues, ring groups, digital receptionists, departments, rules, forwarding and BLF keys...');
+      try {
+        refs = await loadRefs();
+        const { peers } = refs.cx, by = new Map();
+        const row = (n, p) => {
+          if (!by.has(n)) by.set(n, { key: n, number: n, name: p?.name || '', type: p ? (USAGE_TYPES.some(([t]) => t === p.type) ? p.type : p.type || 'other') : 'missing', uses: [], covers: [], info: [] });
+          return by.get(n);
+        };
+        for (const p of peers.values()) row(p.number, p);
+        for (const p of refs.places) if (p.number) (p.kind === 'info' ? row(p.number, peers.get(p.number)).info : row(p.number, peers.get(p.number)).uses).push(p);
+        for (const p of refs.places.filter((x) => x.kind === 'cover')) for (const r of by.values()) if (rangeHas(p.range, r.number)) r.covers.push(p);
+        rows = [...by.values()];
+        selected = new Set([...selected].filter((n) => by.has(n)));
+        kit.note(refs.failed.length ? `Could not read: ${refs.failed.join('; ')}. Places there are not shown.` : '');
+        render();
+        const used = rows.filter((r) => r.type !== 'missing' && r.uses.length).length, missing = rows.filter((r) => r.type === 'missing').length;
+        status(`${plural(peers.size, 'extension')}: ${used} used, ${peers.size - used} not used.${missing ? ` ${plural(missing, 'number')} that ${missing === 1 ? 'does' : 'do'} not exist ${missing === 1 ? 'is' : 'are'} still used.` : ''}\n` +
+          'Checked: queues, ring groups, digital receptionists, departments, inbound and outbound rules, the forwarding and BLF keys of users, and system settings. Call flow apps and phone templates are not checked.');
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
+    }
+
+    function render() {
+      const match = kit.matcher($('search').value), type = $('type').value, used = $('used').value, f = $('filter').value;
+      L.draw(rows.filter((r) => {
+        if (!match(r.number, () => `${r.number} ${r.name} ${typeText(r)}`)) return false;
+        if (type === 'other' ? USAGE_TYPES.some(([t]) => t === r.type) || r.type === 'missing' : type && r.type !== type) return false;
+        if (used && !!r.uses.length !== (used === 'yes')) return false;
+        return f !== 'sel' || selected.has(r.number);
+      }), rows.length);
+    }
+
+    // --- Replace: point the places of the ticked numbers to another extension ---
+    $('replace').onclick = () => {
+      const from = rows.filter((r) => selected.has(r.number));
+      const places = from.flatMap((r) => [...r.uses.map((p) => ({ p, from: r.number, on: true })), ...r.covers.map((p) => ({ p, from: r.number, on: false, cover: true }))]);
+      if (!places.length) return tell('Nothing to replace', `${from.length === 1 ? 'This extension is' : 'These extensions are'} not used anywhere that this tool can change.`);
+      const info = from.flatMap((r) => r.info);
+      const P = kit.panel(`
+        <div class="tx-panel-h">Replace ${from.map((r) => r.number).join(', ')} with another extension</div>
+        <div class="tx-prow"><label>New extension<input data-p="to" list="tx-usage-peers" placeholder="number" style="width:160px" autocomplete="off"></label>
+          <span class="tx-muted" data-p="who"></span></div>
+        <datalist id="tx-usage-peers">${[...refs.cx.peers.values()].filter((p) => !selected.has(p.number)).map((p) => `<option value="${esc(p.number)}">${esc(peerText(p))}</option>`).join('')}</datalist>
+        <div class="tx-muted" style="margin-bottom:6px">Untick the places that should stay as they are. A range of an outbound rule stays; tick it to also add the new number to that rule.</div>
+        <div class="tx-chips tx-places">${places.map((x, i) => `<label><input type="checkbox" data-i="${i}" ${x.on ? 'checked' : ''}><span>${esc(x.from)} → <b data-p="t${i}">?</b>: ${esc(placeText(x.p))}${x.cover ? ' (add the new number)' : ''}</span></label>`).join('')}</div>
+        ${info.length ? `<div class="tx-muted" style="margin:6px 0">Not changed here: ${info.map((p) => `${esc(placeText(p))} (${esc(p.why)})`).join('; ')}</div>` : ''}
+        <div class="tx-prow" style="margin:10px 0 0"><button data-p="go" class="tx-primary">Replace</button><button data-p="cancel">Cancel</button></div>`);
+      const peerTo = () => refs.cx.peers.get(P('to').value.trim());
+      const sync = () => {
+        const p = peerTo();
+        P('who').textContent = p ? peerText(p) : P('to').value.trim() ? 'No such extension' : '';
+        places.forEach((_, i) => { P('t' + i).textContent = p ? p.number : '?'; });
+      };
+      P('to').oninput = sync;
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const to = peerTo();
+        if (!to) return tell('Pick an extension', 'Enter the number of an extension that exists in 3CX.');
+        if (selected.has(to.number)) return tell('Pick another extension', `${to.number} is one of the extensions to replace.`);
+        const picked = places.filter((_, i) => $('panel').querySelector(`[data-i="${i}"]`).checked);
+        if (!picked.length) return tell('Nothing ticked', 'Tick at least one place.');
+        // Try each change on a copy first, so the preview says what cannot be done
+        const changes = [], cannot = [];
+        for (const x of picked) {
+          const p = x.cover ? { ...x.p } : x.p, c = { place: p, from: x.from, to: to.number };
+          const s = REF_SOURCE[p.src], entity = (refs.data[s.key] || []).find((e) => (s.single ? true : (e.Id ?? e.MacAddress ?? e.Link) === p.id));
+          const why = entity ? REF_KINDS[p.kind].set(clone(entity), p, c, refs.cx) : '';
+          if (why) cannot.push(`${placeText(p)}: ${why}`); else changes.push(c);
+        }
+        if (!changes.length) return tell('Nothing can be replaced', cannot.join('\n'));
+        if (!(await preview({
+          title: `Replace with ${peerText(to)}`, warn: cannot.length ? [`Left as they are: ${cannot.join('; ')}`] : [],
+          head: ['Place', 'What', 'Now', 'New'], rows: changes.map((c) => [c.place.owner, c.place.what, c.place.kind === 'cover' ? `range ${c.place.range.From}-${c.place.range.To}` : c.from, c.place.kind === 'cover' ? `also ${c.to}` : c.to]),
+          action: `Replace ${plural(changes.length, 'place')}`, file: 'replace',
+        }))) return;
+        await kit.batch({
+          title: `Replace with ${to.number}`, items: refItems(changes), noun: 'item', done: 'changed', label: (it) => it.label, key: (it) => it.changes[0].from,
+          fn: (it, undo) => refRun(it, undo, refs.cx),
+        });
+      };
+      sync();
+      P('to').focus();
+    };
 
     load();
-    return { isDirty: () => false, destroy: () => { closed = true; } };
+    return kit.handle();
+  }
+
+  // =====================================================================
+  // Tool: Snapshot & compare (save the configuration, and see what changed)
+  // =====================================================================
+  // A snapshot is a JSON file with the settings of the chosen parts, keyed by number or name instead of 3CX's ids, so two
+  // snapshots, a snapshot and this PBX now, or two PBXs can be compared. Only the fields listed here are saved, and never
+  // passwords, PINs or provisioning links; SNAP_SECRET also drops any field whose name looks like one. It only compares:
+  // nothing is put back from a snapshot.
+  const SNAP_FORMAT = '3cx-tools/snapshot';
+  const SNAP_SECRET = /password|secret|token|authid|provlink|provisioning|^vmpin$|^pin$|pincode|apikey|accesskey/i;
+  const QUEUE_SNAP_FIELDS = [...new Set(['Name', ...QS_TYPES.queue.fields.map((f) => f.key), ...QS_COPY.queue.flatMap((p) => p.fields).filter((f) => f !== 'Agents')])];
+
+  // A value as people read it: destinations, routes and schedules as text, lists of members as numbers
+  function snapValue(v) {
+    if (v == null || v === '') return null;
+    if (Array.isArray(v)) {
+      if (v.every((x) => x && typeof x === 'object' && 'Number' in x)) return v.map((x) => String(x.Number) + (x.SkillGroup && x.SkillGroup !== '1' ? ` (skill ${x.SkillGroup})` : '')).join(', ');
+      return v.map((x) => (x && typeof x === 'object' ? JSON.stringify(snapObject(x)) : String(x))).join(', ');
+    }
+    if (typeof v !== 'object') return v;
+    if (isDest(v)) return destText(v) || 'none';
+    if ('Route' in v && ('IsPromptEnabled' in v || 'Prompt' in v)) return `${destText(v.Route) || 'as usual'}${v.IsPromptEnabled && v.Prompt ? `, prompt ${v.Prompt}` : ''}`;
+    if ('Periods' in v) return `${v.Type || ''}${v.IgnoreHolidays ? ', ignores holidays' : ''}: ${weekText(dayRanges(v))}`;
+    return snapObject(v);
+  }
+  function snapObject(o) {
+    const out = {};
+    for (const [k, v] of Object.entries(o || {})) {
+      if (SNAP_SECRET.test(k) || k === 'Id' || k.includes('@odata')) continue;
+      const x = snapValue(v);
+      if (x != null && !(typeof x === 'object' && !Object.keys(x).length)) out[k] = x;
+    }
+    return out;
+  }
+  // Read with these fields (those this 3CX has), trying each $expand in turn
+  async function snapRead(make, fields, expands = ['']) {
+    let last;
+    for (const ex of expands) {
+      try { return (await getFields((s) => make(s, ex), fields, false, `snap:${make('', ex)}:${fields}`)).data.map(stripOdata); } catch (e) { last = e; }
+    }
+    throw last;
+  }
+  const snapSel = (base, s) => [base, s].filter(Boolean).join(',');
+  const SNAP_PARTS = [
+    { id: 'users', label: 'Users', personal: true, read: async () => (await snapRead((s, ex) => `/Users?$select=${snapSel('Number', s)}${ex}&$orderby=Number`,
+      ['FirstName', 'LastName', 'EmailAddress', 'Mobile', 'OutboundCallerID', 'Enabled', 'Language', 'PromptSet', 'VMEnabled', 'VMEmailOptions', 'RecordCalls', 'SendEmailMissedCalls',
+        'CallScreening', 'HideInPhonebook', 'Hours', 'BreakTime', 'Blfs'],
+      ['&$expand=ForwardingProfiles,Groups($select=Name;$expand=Rights($select=RoleName))', '&$expand=ForwardingProfiles', '']))
+      .map((u) => {
+        const { Number, ForwardingProfiles, Groups, Blfs, ...rest } = u;
+        const keys = parseBlfs(Blfs);
+        return [Number, { ...snapObject(rest),
+          ...(Groups ? { Departments: Groups.filter((g) => g.Rights?.RoleName !== 'observers' && !isHiddenDept(g.Name)).map((g) => `${g.Name}${g.Rights?.RoleName ? ` (${g.Rights.RoleName})` : ''}`).join(', ') } : {}),
+          ...(ForwardingProfiles ? { Forwarding: Object.fromEntries(ForwardingProfiles.map((p) => [profileName(p), snapObject({ ...p, Name: undefined, CustomName: undefined })])) } : {}),
+          ...(keys?.length ? { Keys: Object.fromEntries(keys.map((k) => [`Button ${k.no}`, blfText(k)])) } : {}) }];
+      }) },
+    { id: 'queues', label: 'Queues', read: async () => (await snapRead((s, ex) => `/Queues?$select=${snapSel('Number', s)}${ex}&$orderby=Number`, QUEUE_SNAP_FIELDS,
+      ['&$expand=Agents($select=Number,SkillGroup),Managers($select=Number)', '&$expand=Agents', ''])).map(({ Number, ...q }) => [Number, snapObject(q)]) },
+    { id: 'ringGroups', label: 'Ring groups', read: async () => (await snapRead((s, ex) => `/RingGroups?$select=${snapSel('Number', s)}${ex}&$orderby=Number`,
+      ['Name', 'RingStrategy', 'RingTime', 'ForwardNoAnswer', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute', 'GreetingFile', 'VMEmailList', 'VMEmailOptions'],
+      ['&$expand=Members($select=Number)', '&$expand=Members', ''])).map(({ Number, ...g }) => [Number, snapObject(g)]) },
+    { id: 'ivrs', label: 'Digital receptionists', read: async () => (await snapRead((s, ex) => `/Receptionists?$select=${snapSel('Number', s)}${ex}&$orderby=Number`,
+      ['Name', 'PromptFilename', 'Timeout', 'TimeoutForwardDN', 'TimeoutForwardType', 'InvalidKeyForwardDN', 'BreakRoute', 'HolidaysRoute', 'OutOfOfficeRoute'], ['&$expand=Forwards', '']))
+      .map(({ Number, Forwards, ...r }) => [Number, { ...snapObject(r), ...(Forwards ? { Keys: Object.fromEntries(Forwards.map((f) => [`Key ${f.Input}`, `${f.ForwardType}${f.ForwardDN ? ' ' + f.ForwardDN : ''}`])) } : {}) }]) },
+    { id: 'groups', label: 'Departments', read: async () => (await snapRead((s, ex) => `/Groups?$select=${snapSel('Name', s)}${ex}&$filter=${NO_FAVORITES}&$orderby=Name`,
+      ['Hours', 'BreakTime', 'OfficeRoute', 'OutOfOfficeRoute', 'BreakRoute', 'HolidaysRoute', 'TimeZoneId'], ['&$expand=OfficeHolidays', '']))
+      .map(({ Name, OfficeHolidays, ...g }) => [Name, { ...snapObject(g), ...(OfficeHolidays ? { Holidays: OfficeHolidays.map((h) => `${h.Name} ${holidayDate(h)}`).sort(cmp).join(', ') } : {}) }]) },
+    { id: 'inbound', label: 'Inbound rules', read: async () => (await snapRead((s, ex) => `/InboundRules?$select=${snapSel('Data', s)}${ex}`,
+      ['RuleName', 'Condition', 'CallType', 'OfficeHoursDestination', 'OutOfOfficeHoursDestination', 'HolidaysDestination', 'AlterDestinationDuringOutOfOfficeHours', 'AlterDestinationDuringHolidays', 'Hours'],
+      ['&$expand=TrunkDN($select=Number,Name)', ''])).map(({ Data, TrunkDN, ...r }) => [Data || r.RuleName, { ...snapObject(r), ...(TrunkDN ? { Trunk: TrunkDN.Name || TrunkDN.Number } : {}) }]) },
+    { id: 'outbound', label: 'Outbound rules', read: async () => {
+      const [rules, depts] = await Promise.all([getAll('/OutboundRules?$select=Name,Priority,Prefix,NumberLengthRanges,DNRanges,GroupIds,GroupNames,Routes&$orderby=Priority'), getDepartments().catch(() => [])]);
+      const seen = new Map();
+      return rules.map(stripOdata).sort(byPrio).map((r, i) => {
+        const n = (seen.get(r.Name) || 0) + 1;
+        seen.set(r.Name, n);
+        return [n > 1 ? `${r.Name} (${n})` : r.Name, snapObject({ Position: i + 1, Prefix: r.Prefix, Length: rangesToText(r.NumberLengthRanges), Extensions: rangesToText(r.DNRanges),
+          Departments: ruleDepts(r, depts.map((d) => ({ id: d.id, name: d.name }))).join(', '), Routes: (r.Routes || []).filter(routeSet).map((x, k) => `${k + 1}. ${routeText(x, [])}`).join('; ') })];
+      });
+    } },
+    { id: 'trunks', label: 'Trunks', read: async () => (await snapRead((s, ex) => `/Trunks?$select=${snapSel('Number', s)}${ex}`, ['ExternalNumber', 'OutboundCallerID', 'SimultaneousCalls', 'DidNumbers'], ['&$expand=Gateway($select=Name)', '']))
+      .map(({ Number, Gateway, DidNumbers, ...t }) => [Gateway?.Name || Number, { Number, ...snapObject(t), ...(DidNumbers ? { 'DID numbers': [...DidNumbers].map(String).sort(cmp).join(', ') } : {}) }]) },
+    { id: 'phones', label: 'Phones', read: async () => (await firstWorking(SIP_DEVICES)).map(sipDevice).filter((d) => d.mac)
+      .map((d) => [`${d.mac}${d.number ? ` (${d.number})` : ''}`, snapObject({ Extension: d.number, Model: d.model, Firmware: d.fwVersion, Provisioning: d.prov })]) },
+    { id: 'system', label: 'System settings', read: async () => {
+      const one = async (path, fields) => { try { return (await getFields((s) => `${path}?$select=${s}`, fields, true)).data; } catch { return null; } };
+      const [general, parking, moh] = await Promise.all([one('/GeneralSettingsForPbx', ['OperatorExtension']), one('/CallParkingSettings', ['AutoPickupEnabled', 'AutoPickupForwardDN', 'AutoPickupForwardType', 'AutoPickupTimeout', 'MaximumParkedCalls', 'MusicOnHold']),
+        one('/MusicOnHoldSettings', ['MusicOnHold'])]);
+      return [['General', general], ['Call parking', parking], ['Music on hold', moh]].filter(([, v]) => v).map(([k, v]) => [k, snapObject(v)]);
+    } },
+  ];
+
+  // Every value of an item as path -> text, for comparing
+  function flatSnap(o, path = '', out = {}) {
+    if (o && typeof o === 'object' && !Array.isArray(o)) { for (const [k, v] of Object.entries(o)) flatSnap(v, path ? `${path} · ${k}` : k, out); }
+    else out[path] = o == null ? '' : String(o);
+    return out;
+  }
+  const SNAP_FIELD_NAME = (p) => p.split(' · ').map((k) => TEMPLATE_LABEL[k] || QS_TYPES.queue.fields.find((f) => f.key === k)?.long || qsFieldName(k)).join(' · ');
+  // The differences between two snapshots: [{ part, key, what, a, b, kind }]
+  function snapDiff(A, B) {
+    const out = [];
+    for (const p of SNAP_PARTS) {
+      const a = A.parts?.[p.id], b = B.parts?.[p.id];
+      if (!a || !b) continue;
+      for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort(cmp)) {
+        if (!(key in b)) { out.push({ part: p.id, key, what: '', a: 'exists', b: '', kind: 'removed' }); continue; }
+        if (!(key in a)) { out.push({ part: p.id, key, what: '', a: '', b: 'exists', kind: 'added' }); continue; }
+        const fa = flatSnap(a[key]), fb = flatSnap(b[key]);
+        for (const path of [...new Set([...Object.keys(fa), ...Object.keys(fb)])]) {
+          if ((fa[path] ?? '') !== (fb[path] ?? '')) out.push({ part: p.id, key, what: SNAP_FIELD_NAME(path), a: fa[path] ?? '', b: fb[path] ?? '', kind: 'changed' });
+        }
+      }
+    }
+    return out;
+  }
+
+  function mountSnapshot(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      filters: ['search', 'part', 'kind'],
+      top: `${SEARCH_FILTER('item, setting, value')}
+        <label>Part<select data-r="part"><option value="">All parts</option>${options(SNAP_PARTS.map((p) => [p.id, p.label]))}</select></label>
+        <label>Change<select data-r="kind"><option value="">All changes</option><option value="changed">Changed</option><option value="added">Added</option><option value="removed">Removed</option></select></label>
+        <div style="flex-basis:100%" class="tx-chips" data-r="parts">${SNAP_PARTS.map((p) => `<label${p.personal ? ' title="Names, e-mail addresses and mobile numbers: keep the file safe"' : ''}><input type="checkbox" data-part="${p.id}" ${p.personal ? '' : 'checked'}> ${esc(p.label)}${p.personal ? ' (personal data)' : ''}</label>`).join('')}</div>`,
+      tools: '<button data-r="save" class="tx-primary">Save snapshot</button><button data-r="compare">Compare</button><span class="tx-muted">Reads only: nothing is changed, and nothing is put back from a snapshot.</span>',
+      render: () => render(), load: async () => { status('Save a snapshot of the ticked parts, or compare two snapshots, or a snapshot with this PBX now.'); render(); return ''; },
+      buttons: () => { $('save').disabled = !parts().length; },
+    });
+    const { $, status } = kit;
+    let diff = [], sides = ['', ''];
+    const parts = () => SNAP_PARTS.filter((p) => root.querySelector(`[data-part="${p.id}"]`).checked);
+    const partLabel = (id) => SNAP_PARTS.find((p) => p.id === id)?.label || id;
+
+    const L = kit.list({
+      key: (d) => `${d.part}|${d.key}|${d.what}`, csv: 'compare', empty: () => (diff.length ? 'Nothing matches the filters.' : sides[0] ? 'No differences.' : 'Nothing compared yet.'),
+      csvCols: [{ label: 'Part', text: (d) => partLabel(d.part) }],
+      cols: [],
+    });
+    const columns = () => [
+      { id: 'key', label: 'Item', w: 'minmax(150px,1fr)', val: (d) => d.key, html: (d) => `<b>${esc(d.key)}</b>` },
+      { id: 'what', label: 'Setting', w: 'minmax(170px,1.2fr)', val: (d) => d.what, wrap: true },
+      { id: 'a', label: sides[0] || 'A', w: 'minmax(170px,1.3fr)', val: (d) => d.a, wrap: true, cls: () => 'tx-faint' },
+      { id: 'b', label: sides[1] || 'B', w: 'minmax(170px,1.3fr)', val: (d) => d.b, wrap: true },
+      { id: 'kind', label: 'Change', w: '90px', val: (d) => d.kind, html: (d) => `<span class="tx-badge ${{ added: 'new', removed: 'rem' }[d.kind] || ''}">${d.kind}</span>` },
+    ];
+    L.cols = columns();
+
+    function render() {
+      const match = kit.matcher($('search').value), part = $('part').value, kind = $('kind').value;
+      const rows = diff.filter((d) => (!part || d.part === part) && (!kind || d.kind === kind) && match('', () => `${d.key} ${d.what} ${d.a} ${d.b}`));
+      const groups = SNAP_PARTS.map((p) => ({ key: p.id, rows: rows.filter((d) => d.part === p.id) })).filter((g) => g.rows.length)
+        .map((g) => ({ ...g, html: `<b>${esc(partLabel(g.key))}</b><span class="sp"></span><span class="tx-gn">${plural(new Set(g.rows.map((d) => d.key)).size, 'item')}, ${plural(g.rows.length, 'difference')}</span>` }));
+      L.draw(rows, diff.length, groups);
+    }
+
+    // This PBX now, as a snapshot of these parts
+    async function take(list) {
+      const snap = { format: SNAP_FORMAT, version: 1, pbx: location.host, taken: new Date().toISOString(), parts: {}, failed: [] };
+      for (const p of list) {
+        if (kit.closed) break;
+        status(`Reading ${p.label.toLowerCase()}...`);
+        try { snap.parts[p.id] = Object.fromEntries((await p.read()).filter(([k]) => k != null && k !== '').map(([k, v]) => [String(k), v])); }
+        catch (e) { snap.failed.push(`${p.label.toLowerCase()} (${errorText(e)})`); }
+      }
+      return snap;
+    }
+    const stamp = (s) => `${s.pbx}, ${String(s.taken).slice(0, 16).replace('T', ' ')}`;
+
+    $('save').onclick = async () => {
+      const list = parts();
+      if (!list.length || kit.busy) return;
+      kit.begin();
+      const snap = await take(list);
+      kit.end();
+      if (kit.closed) return;
+      if (!Object.keys(snap.parts).length) return status(`Nothing could be read: ${snap.failed.join('; ')}`);
+      saveJson(`3cx-snapshot-${location.hostname}-${today()}.json`, snap);
+      const n = Object.values(snap.parts).reduce((x, p) => x + Object.keys(p).length, 0);
+      status(`Saved: ${plural(n, 'item')} in ${plural(Object.keys(snap.parts).length, 'part')}.` + (snap.parts.users ? ' The file holds personal data: keep it safe, and delete it when you no longer need it.' : '') +
+        (snap.failed.length ? `\nCould not read: ${snap.failed.join('; ')}.` : ''));
+    };
+
+    $('compare').onclick = () => {
+      const side = (n, def) => `<div><label>${n === 'a' ? 'Compare' : 'With'}<select data-p="${n}">${options([['file', 'A snapshot file'], ['now', 'This PBX now']])}</select></label>
+        <input type="file" accept=".json,application/json" data-p="${n}-file" style="margin-top:6px"><div class="tx-muted" data-p="${n}-info"></div></div>`;
+      const P = kit.panel(`
+        <div class="tx-panel-h">Compare</div>
+        <div class="tx-prow" style="align-items:flex-start;gap:28px">${side('a')}${side('b')}</div>
+        <div class="tx-muted" style="margin-bottom:10px">Only the parts that both sides have are compared. A file from another PBX works too.</div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Compare</button><button data-p="cancel">Cancel</button></div>`);
+      P('b').value = 'now';
+      const files = {};
+      for (const n of ['a', 'b']) {
+        const sync = () => { P(`${n}-file`).style.display = P(n).value === 'file' ? '' : 'none'; };
+        P(n).onchange = sync;
+        sync();
+        P(`${n}-file`).onchange = async () => {
+          const f = P(`${n}-file`).files[0];
+          files[n] = null;
+          try {
+            const j = JSON.parse(await f.text());
+            if (j.format !== SNAP_FORMAT || !j.parts) throw new Error('this is not a snapshot of 3CX Tools');
+            files[n] = j;
+            P(`${n}-info`).textContent = `${stamp(j)}: ${Object.keys(j.parts).map(partLabel).join(', ')}`;
+          } catch (e) { P(`${n}-info`).textContent = 'Cannot use this file: ' + e.message; }
+        };
+      }
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const pick = (n) => (P(n).value === 'now' ? 'now' : files[n]);
+        const a = pick('a'), b = pick('b');
+        if (!a || !b) return tell('Choose the files', 'Choose a snapshot file for each side that is not This PBX now.');
+        if (a === 'now' && b === 'now') return tell('Choose a file', 'At least one side must be a snapshot file.');
+        // This PBX now: only the parts the file has
+        const want = SNAP_PARTS.filter((p) => (a === 'now' ? b : a).parts[p.id]);
+        kit.begin();
+        const now = a === 'now' || b === 'now' ? await take(want) : null;
+        kit.end();
+        if (kit.closed) return;
+        const A = a === 'now' ? now : a, B = b === 'now' ? now : b;
+        sides = [a === 'now' ? 'Now' : stamp(A), b === 'now' ? 'Now' : stamp(B)];
+        diff = snapDiff(A, B);
+        L.cols = columns();
+        kit.setFilters({});
+        render();
+        const items = new Set(diff.map((d) => `${d.part}|${d.key}`)).size, count = (k) => new Set(diff.filter((d) => d.kind === k).map((d) => `${d.part}|${d.key}`)).size;
+        const both = SNAP_PARTS.filter((p) => A.parts[p.id] && B.parts[p.id]).map((p) => p.label.toLowerCase());
+        status(`${plural(diff.length, 'difference')} in ${plural(items, 'item')}: ${count('changed')} changed, ${count('added')} added, ${count('removed')} removed. Compared: ${both.join(', ') || 'nothing (no parts in common)'}.` +
+          (now?.failed.length ? `\nCould not read: ${now.failed.join('; ')}.` : ''));
+      };
+    };
+
+    $('parts').addEventListener('change', () => kit.sync());
+    status('Save a snapshot of the ticked parts, or compare two snapshots, or a snapshot with this PBX now.');
+    render();
+    return kit.handle();
+  }
+
+  // =====================================================================
+  // Tool: Renumber extensions (plan new numbers, make the import file, put every reference back)
+  // =====================================================================
+  // 3CX cannot change the number of a user that exists. 3CX's advice: export the users to a CSV file, change the numbers,
+  // delete the users and import the file. The import does not bring back what points to the old numbers (queue agents,
+  // forwarding, BLF keys of other users, routes, ...), nor the users' own forwarding rules and hours. This tool does that,
+  // in three steps:
+  //   1. Plan: the new numbers, checked against what exists, saved as a plan file with every place that points to the old
+  //      numbers and the users' own settings.
+  //   2. Import file: 3CX's own export with only the number column changed, for the users in the plan.
+  //   3. Put back: after the import, each place points to the new number again, and the users get their own settings back.
+  // The tool deletes nothing: that is done in the 3CX console.
+  const PLAN_FORMAT = '3cx-tools/renumber-plan';
+  const RENUMBER_OWN = [...TEMPLATE_SECTIONS.flatMap((s) => s.fields), 'Blfs'];
+  const NUMBER_HEADERS = ['number', 'extension', 'extension number', 'ext', 'ext.', 'nummer', 'extensie', 'toestel'];
+
+  // The cells of a CSV text with where each one starts and ends, so one cell can be changed and the rest stays as it was
+  function csvSpans(s, sep) {
+    const rows = [];
+    let row = [], i = 0;
+    for (;;) {
+      const start = i;
+      let value = '', quoted = false;
+      if (s[i] === '"') {
+        quoted = true;
+        i++;
+        while (i < s.length) {
+          if (s[i] === '"') { if (s[i + 1] === '"') { value += '"'; i += 2; continue; } i++; break; }
+          value += s[i++];
+        }
+        while (i < s.length && s[i] !== sep && s[i] !== '\n' && s[i] !== '\r') i++;
+      } else while (i < s.length && s[i] !== sep && s[i] !== '\n' && s[i] !== '\r') value += s[i++];
+      row.push({ start, end: i, value: value.trim(), quoted });
+      if (i >= s.length) { rows.push(row); break; }
+      if (s[i] === sep) { i++; continue; }
+      i += s[i] === '\r' && s[i + 1] === '\n' ? 2 : 1;
+      rows.push(row);
+      row = [];
+      if (i >= s.length) break;
+    }
+    return rows;
+  }
+  // 3CX's export with new numbers in its number column. only: just the rows of these users. Resolves { text, changed, column, missing }
+  function renumberCsv(raw, map, only = true) {
+    const bom = raw.startsWith('\ufeff') ? '\ufeff' : '', s = raw.slice(bom.length), nl = s.includes('\r\n') ? '\r\n' : '\n';
+    const first = s.split(/\r?\n/)[0], sep = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
+    const rows = csvSpans(s, sep);
+    if (rows.length < 2) throw new Error('this file has no users');
+    // The number column: by its title, else the column that holds most of the old numbers
+    let col = rows[0].findIndex((c) => NUMBER_HEADERS.includes(c.value.toLowerCase()));
+    if (col < 0) {
+      const hits = rows[0].map((_, i) => rows.slice(1).filter((r) => map.has(r[i]?.value)).length);
+      col = hits.indexOf(Math.max(...hits));
+      if (!hits[col]) throw new Error('no column with the extension numbers was found');
+    }
+    const found = new Set(), out = [];
+    rows.forEach((r, n) => {
+      const cell = r[col], text = s.slice(r[0].start, r[r.length - 1].end);
+      if (n && cell && map.has(cell.value)) {
+        found.add(cell.value);
+        const to = cell.quoted ? `"${map.get(cell.value)}"` : map.get(cell.value), at = cell.start - r[0].start;
+        out.push(text.slice(0, at) + to + text.slice(at + cell.end - cell.start));
+      } else if (!n || !only) out.push(text);
+    });
+    return { text: bom + out.join(nl) + nl, changed: found.size, column: rows[0][col].value || `column ${col + 1}`, missing: [...map.keys()].filter((k) => !found.has(k)) };
+  }
+  // Point every destination and key in o from old numbers to new ones
+  function mapNumbers(o, map, peers) {
+    const out = clone(o);
+    eachDest(out, (d) => { if (map.has(String(d.Number ?? ''))) { d.Number = map.get(String(d.Number)); d.Name = peers.get(d.Number)?.name || d.Name; } });
+    return out;
+  }
+  function mapKeys(xml, map, cx) {
+    const keys = parseBlfs(xml);
+    if (!keys) return xml;
+    for (const k of keys) {
+      const [n, ...rest] = String(k.value || '').split('\n');
+      if (!map.has(n.trim())) continue;
+      const to = map.get(n.trim());
+      if (k.kind === 'CustomSpeedDial') k.value = [to, ...rest].join('\n');
+      else Object.assign(k, { value: to, id: String(cx.users.get(to)?.Id ?? k.id) });
+    }
+    return renderBlfs(keys);
+  }
+
+  function mountRenumber(root, ctx) {
+    const kit = toolKit(root, ctx, {
+      ticks: true, filters: ['search', 'dept', 'filter'],
+      top: `<label>Step<select data-r="step"><option value="1">1. Plan the new numbers</option><option value="2">2. Make the import file</option><option value="3">3. Put everything back</option></select></label>
+        ${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}`,
+      tools: `<button data-r="numbers">New numbers</button><button data-r="unplan">Leave out of the plan</button><button data-r="loadplan">Load a plan file</button>
+        <input type="file" accept=".json,application/json" data-r="planfile" style="display:none">`,
+      foot: '<button data-r="saveplan" class="tx-primary">Save plan file</button><button data-r="csvfile">Make the import file</button><button data-r="putback" class="tx-primary">Put back</button>',
+      render: () => render(), load: (fresh) => load(fresh),
+      buttons: () => {
+        const s = step();
+        $('numbers').style.display = $('unplan').style.display = $('saveplan').style.display = s === '1' ? '' : 'none';
+        $('loadplan').style.display = s === '1' ? 'none' : '';
+        $('csvfile').style.display = s === '2' ? '' : 'none';
+        $('putback').style.display = s === '3' ? '' : 'none';
+        $('numbers').disabled = !sel1.size;
+        $('unplan').disabled = ![...sel1].some((k) => plan.has(users.find((u) => u.key === k)?.Number));
+        $('saveplan').disabled = !plan.size;
+        $('saveplan').textContent = plan.size ? `Save plan file (${plural(plan.size, 'user')})` : 'Save plan file';
+        $('csvfile').disabled = !planFile;
+        const n = rows3.filter((r) => sel3.has(r.key)).length;
+        $('putback').disabled = !n;
+        $('putback').textContent = n ? `Put back ${plural(n, 'item')}` : 'Put back';
+        kit.able('dept', s === '1');
+      },
+    });
+    const { $, status } = kit;
+    const step = () => $('step').value;
+    let users = [], peers = new Map();
+    let plan = new Map();      // step 1: old number -> new number
+    let planFile = null;       // the plan of step 1, or the plan file that was loaded
+    let sel1 = new Set(), sel3 = new Set();
+    let rows3 = [], refs = null;
+    const person = (u) => `${u.Number} ${u.name}`.trim();
+    $('step').value = ['2', '3'].includes(kit.stored('step')) ? kit.stored('step') : '1';
+
+    // Why a new number cannot be used, or ''
+    function planProblem(old) {
+      const to = plan.get(old);
+      if (!to) return '';
+      if (!/^\d+$/.test(to)) return 'not a number';
+      if (to === old) return 'the same number';
+      const twice = [...plan].find(([o, n]) => n === to && o !== old);
+      if (twice) return `also planned for ${twice[0]}`;
+      const p = peers.get(to);
+      // A number that is renumbered away itself is free after the import
+      if (p && !(plan.has(to) && plan.get(to) !== to)) return `${to} exists: ${peerText(p)}`;
+      return '';
+    }
+
+    const L = kit.list({ selected: () => (step() === '3' ? sel3 : sel1), key: (r) => r.key, can: (r) => r.can !== false, why: (r) => r.why || '', empty: () => emptyText(), csv: 'renumber', cols: [] });
+    const emptyText = () => (step() === '1' ? 'No users match the filters.' : !planFile ? 'No plan yet: save one in step 1, or load a plan file.' : 'Nothing matches the filters.');
+    const COLS = {
+      1: [
+        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (u) => u.name },
+        { id: 'Dept', label: 'Department', w: 'minmax(120px,1fr)', val: deptNames },
+        { id: 'New', label: 'New number', w: '110px', val: (u) => plan.get(u.Number) || '', cls: (u) => (plan.has(u.Number) ? 'tx-chg' : '') },
+        { id: 'Problem', label: 'Problem', w: 'minmax(200px,1.4fr)', val: (u) => planProblem(u.Number), cls: () => 'tx-no' },
+      ],
+      2: [
+        { id: 'Old', label: 'Old number', w: '100px', val: (r) => r.old, html: (r) => `<b>${esc(r.old)}</b>` },
+        { id: 'New', label: 'New number', w: '100px', val: (r) => r.new },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1fr)', val: (r) => r.name },
+        { id: 'Places', label: 'Places', long: 'Places that point to it', w: '80px', val: (r) => r.places },
+      ],
+      3: [
+        { id: 'owner', label: 'Place', w: 'minmax(180px,1.3fr)', val: (r) => r.owner },
+        { id: 'what', label: 'What', w: 'minmax(140px,1fr)', val: (r) => r.what },
+        { id: 'now', label: 'Now', w: 'minmax(110px,.8fr)', val: (r) => r.now, cls: () => 'tx-faint' },
+        { id: 'new', label: 'New', w: '90px', val: (r) => r.to },
+        { id: 'state', label: 'State', w: 'minmax(150px,1fr)', val: (r) => r.state, cls: (r) => ({ done: 'tx-ok', changed: 'tx-warn', waiting: 'tx-muted' }[r.kind] || '') },
+      ],
+    };
+
+    async function load(fresh = false) {
+      kit.hidePanel();
+      if (step() === '3') return loadPutBack();
+      status('Loading users...');
+      try {
+        const [list, p] = await Promise.all([loadUserList(userQueries('Id')), loadPeers()]);
+        if (kit.closed) return '';
+        users = list.users.map((u) => ({ ...u, key: String(u.id) }));
+        peers = p;
+        kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
+        if (fresh) plan = new Map();
+        render();
+        status(step() === '1' ? 'Tick the users to renumber and click New numbers. Then save the plan file: it is needed in step 3.'
+          : `Make the file to import in 3CX, from 3CX's own export of the users. ${planFile ? '' : 'Load the plan file first.'}`);
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
+    }
+
+    function render() {
+      const s = step(), match = kit.matcher($('search').value), f = $('filter').value;
+      L.cols = COLS[s];
+      if (s === '1') {
+        const dept = $('dept').value;
+        return L.draw(users.filter((u) => match(u.Number, () => `${u.Number} ${u.name}`) && (!dept || u.depts.some((d) => d.id === dept)) && (f !== 'sel' || sel1.has(u.key))), users.length);
+      }
+      if (s === '2') {
+        const list = (planFile?.users || []).map((u) => ({ key: u.old, can: false, old: u.old, new: u.new, name: u.name, places: planFile.places.filter((p) => p.from === u.old).length }));
+        return L.draw(list.filter((r) => match(r.old, () => `${r.old} ${r.new} ${r.name}`)), list.length);
+      }
+      const list = rows3.filter((r) => match(r.from, () => `${r.from} ${r.to} ${r.owner} ${r.what}`) && (f !== 'sel' || sel3.has(r.key)));
+      const groups = (planFile?.users || []).map((u) => {
+        const has = peers.get(u.new);
+        return { key: u.old, rows: list.filter((r) => r.from === u.old), empty: 'Nothing points to this number.',
+          html: `<b>${esc(u.old)} → ${esc(u.new)}</b><span class="tx-gr">${esc(u.name)}</span><span class="sp"></span>
+            <span class="tx-gn ${has ? 'tx-ok' : 'tx-warn'}">${has ? `${u.new} exists` : `${u.new} does not exist yet: import the users first`}</span>` };
+      });
+      L.draw(list, rows3.length, groups);
+    }
+
+    $('step').onchange = () => { kit.store({ step: step() }); kit.hideResults(); load(); };
+
+    // --- Step 1: the plan ---
+    $('numbers').onclick = () => {
+      const sel = users.filter((u) => sel1.has(u.key));
+      const P = kit.panel(`
+        <div class="tx-panel-h">New numbers for ${plural(sel.length, 'user')}</div>
+        <div class="tx-prow">
+          <label>How<select data-p="how"><option value="prefix">Other first digits (1xx becomes 2xx)</option><option value="add">Add or subtract</option><option value="list">A list: old and new number per line</option></select></label>
+          <label data-p="w-prefix">First digits<span class="tx-dest"><input data-p="from" placeholder="1" style="width:70px"> become <input data-p="to" placeholder="2" style="width:70px"></span></label>
+          <label data-p="w-add" style="display:none">Add (or a minus)<input data-p="add" type="number" value="100" style="width:110px"></label>
+        </div>
+        <textarea data-p="list" rows="5" style="display:none" placeholder="101 201&#10;102 202"></textarea>
+        <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Put in the plan</button><button data-p="cancel">Cancel</button></div>`);
+      // [old, new] pairs the form gives
+      const pairs = () => {
+        const how = P('how').value;
+        if (how === 'list') return parseTable(P('list').value.replace(/[ \t]*[;,\t ][ \t]*/g, '\t')).rows.filter((r) => r[0]).map((r) => [r[0], r[1] || '']);
+        if (how === 'add') { const n = Number(P('add').value); return sel.map((u) => [u.Number, Number.isFinite(n) && /^\d+$/.test(u.Number) ? String(Number(u.Number) + n).padStart(u.Number.length, '0') : '']); }
+        const a = P('from').value.trim(), b = P('to').value.trim();
+        return sel.filter((u) => a && u.Number.startsWith(a)).map((u) => [u.Number, b + u.Number.slice(a.length)]);
+      };
+      const sync = () => {
+        const how = P('how').value;
+        P('w-prefix').style.display = how === 'prefix' ? '' : 'none';
+        P('w-add').style.display = how === 'add' ? '' : 'none';
+        P('list').style.display = how === 'list' ? '' : 'none';
+        const p = pairs(), unknown = p.filter(([o]) => !users.some((u) => u.Number === o));
+        P('info').textContent = `${plural(p.length - unknown.length, 'user')}${p[0] ? `, such as ${p[0][0]} → ${p[0][1] || '?'}` : ''}.${unknown.length ? ` Not a user: ${unknown.map(([o]) => o).slice(0, 8).join(', ')}.` : ''}` +
+          (how === 'prefix' && sel.some((u) => !u.Number.startsWith(P('from').value.trim())) ? ' Ticked users whose number does not start with these digits are left out.' : '');
+      };
+      for (const n of ['how', 'from', 'to', 'add', 'list']) P(n).addEventListener('input', sync);
+      P('how').onchange = sync;
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => {
+        const p = pairs().filter(([o, n]) => n && users.some((u) => u.Number === o));
+        p.forEach(([o, n]) => plan.set(o, n));
+        kit.hidePanel();
+        render();
+        const bad = [...plan.keys()].filter(planProblem);
+        status(`${plural(plan.size, 'user')} in the plan.${bad.length ? ` ${plural(bad.length, 'problem')} to solve first: see the Problem column.` : ' Save the plan file next.'}`);
+      };
+      sync();
+    };
+    $('unplan').onclick = () => { users.filter((u) => sel1.has(u.key)).forEach((u) => plan.delete(u.Number)); render(); };
+
+    $('saveplan').onclick = async () => {
+      const bad = [...plan.keys()].filter(planProblem);
+      if (bad.length) return tell('Solve the problems first', bad.map((o) => `${o} → ${plan.get(o)}: ${planProblem(o)}`).join('\n'));
+      const list = users.filter((u) => plan.has(u.Number));
+      kit.begin();
+      status('Reading every place that points to these numbers...');
+      try {
+        refs = await loadRefs();
+        const olds = new Set(plan.keys());
+        const places = [
+          ...refs.places.filter((p) => p.kind !== 'cover' && olds.has(p.number)).map((p) => ({ ...p, from: p.number })),
+          ...refs.places.filter((p) => p.kind === 'cover').flatMap((p) => [...olds].filter((o) => rangeHas(p.range, o)).map((o) => ({ ...p, from: o }))),
+        ];
+        const read = await kit.run(list, { verb: 'Reading the settings of', label: person, key: (u) => u.key, fn: async (u) => ({ settings: await readTemplateFields(u.id, RENUMBER_OWN) }) });
+        kit.end();
+        const failed = read.filter((r) => r.state !== 'ok');
+        if (failed.length) { kit.showResults(read, 'Reading'); return status(`The settings of ${plural(failed.length, 'user')} could not be read, so no plan file was saved.`); }
+        planFile = {
+          format: PLAN_FORMAT, version: 1, pbx: location.host, made: new Date().toISOString(), failed: refs.failed,
+          users: read.map((r) => { const { Id, Number, ...settings } = r.settings; return { old: r.item.Number, new: plan.get(r.item.Number), name: r.item.name, settings }; }),
+          places,
+        };
+        saveJson(`3cx-renumber-plan-${location.hostname}-${today()}.json`, planFile);
+        status(`Plan saved: ${plural(list.length, 'user')}, ${plural(places.filter((p) => p.kind !== 'cover').length, 'place')} that point to their numbers.` +
+          (refs.failed.length ? ` Could not read: ${refs.failed.join('; ')}: places there are not in the plan.` : '') +
+          '\nThe file holds names and settings of these users: keep it until step 3 is done, then delete it. Next: step 2.');
+      } catch (e) { kit.end(); status('Error: ' + errorText(e)); }
+    };
+
+    // --- A plan file, for step 2 or 3 ---
+    $('loadplan').onclick = () => $('planfile').click();
+    $('planfile').onchange = async () => {
+      const f = $('planfile').files[0];
+      $('planfile').value = '';
+      try {
+        const j = JSON.parse(await f.text());
+        if (j.format !== PLAN_FORMAT || !Array.isArray(j.users)) throw new Error('this is not a plan file of Renumber extensions');
+        if (j.pbx !== location.host && !(await ask('A plan of another PBX', `This plan was made on ${j.pbx}, and this is ${location.host}. Use it anyway?`, 'Use it'))) return;
+        planFile = j;
+        load();
+      } catch (e) { tell('Cannot use this file', e.message); }
+    };
+
+    // --- Step 2: the import file ---
+    $('csvfile').onclick = () => {
+      const map = new Map(planFile.users.map((u) => [u.old, u.new]));
+      const P = kit.panel(`
+        <div class="tx-panel-h">Make the import file</div>
+        <ol class="tx-steps">
+          <li>Make a backup of 3CX first.</li>
+          <li>Export the users in the 3CX console (Users, Export), or let this tool read the export: <button data-p="read">Read the export from 3CX</button> or choose the file: <input type="file" accept=".csv,text/csv" data-p="file"></li>
+          <li><label class="tx-inline"><input type="checkbox" data-p="only" checked> Only the rows of the ${plural(map.size, 'user')} in the plan</label> <button data-p="go" class="tx-primary" disabled>Download the import file</button></li>
+          <li>Delete these users in the 3CX console, and import the file there.</li>
+          <li>Then step 3 puts everything back.</li>
+        </ol>
+        <div class="tx-muted" data-p="info"></div>
+        <div class="tx-warn" style="margin-top:6px">The export and the import file hold personal data and the passwords of the users. Delete both files after the import.</div>
+        <div class="tx-muted" style="margin-top:6px">What 3CX does not take over: voicemail messages, call history and recordings of the deleted users stay with the old numbers. 3CX may also not import BLF keys in every version: step 3 puts them back.</div>
+        <div class="tx-prow" style="margin:10px 0 0"><button data-p="cancel">Close</button></div>`);
+      let raw = '';
+      const use = (text, from) => {
+        try {
+          const r = renumberCsv(text, map, true);
+          raw = text;
+          P('go').disabled = false;
+          P('info').className = 'tx-muted';
+          P('info').textContent = `${from}: number column "${r.column}", ${r.changed} of the ${plural(map.size, 'user')} found.${r.missing.length ? ` Not in the export: ${r.missing.join(', ')}.` : ''}`;
+        } catch (e) { P('go').disabled = true; P('info').className = 'tx-no'; P('info').textContent = `${from}: ${e.message}`; }
+      };
+      P('read').onclick = async () => {
+        P('info').textContent = 'Reading...';
+        try {
+          const x = await api('/Users/Pbx.ExportExtensions()');
+          if (typeof x !== 'string' || !/[,;\t]/.test(x.split(/\r?\n/)[0] || '')) throw new Error('3CX did not return a CSV file here: export the users in the 3CX console, and choose that file');
+          use(x, 'Export of 3CX');
+        } catch (e) { P('info').className = 'tx-no'; P('info').textContent = errorText(e); }
+      };
+      P('file').onchange = async () => use(await P('file').files[0].text(), P('file').files[0].name);
+      P('go').onclick = () => {
+        const r = renumberCsv(raw, map, P('only').checked);
+        download(`3cx-import-renumbered-${today()}.csv`, r.text, 'text/csv');
+        status(`Import file made: ${plural(r.changed, 'user')} with a new number. Delete these users in 3CX, import the file, then go to step 3.`);
+      };
+      P('cancel').onclick = kit.hidePanel;
+    };
+
+    // --- Step 3: put back ---
+    async function loadPutBack() {
+      rows3 = [];
+      if (!planFile) { render(); status('Load the plan file of step 1.'); return ''; }
+      status('Reading every place that points to an extension...');
+      try {
+        refs = await loadRefs();
+        if (kit.closed) return '';
+        peers = refs.cx.peers;
+        const map = new Map(planFile.users.map((u) => [u.old, u.new]));
+        const entity = (p) => { const s = REF_SOURCE[p.src]; return (refs.data[p.src] || []).find((e) => (s.single ? true : (e.Id ?? e.MacAddress ?? e.Link) === p.id)); };
+        const seen = new Set(), add = (place, from, restore) => {
+          const to = map.get(from), x = entity(place), c = { place, from, to, restore };
+          const key = `${place.src}:${place.id}:${place.kind}:${place.field}:${JSON.stringify(place.path || place.input || place.no || '')}:${from}`;
+          if (seen.has(key)) return;
+          seen.add(key);
+          const now = x ? REF_KINDS[place.kind].now(x, place, c) : undefined, empty = now == null || now === '';
+          const [kind, state] = place.kind === 'info' ? ['info', `change this in 3CX: ${place.why}`]
+            : !x ? ['gone', 'no longer in 3CX'] : now === to ? ['done', 'done'] : !peers.get(to) ? ['waiting', 'waiting for the new user']
+            : now === from ? ['todo', 'to do'] : empty ? ['restore', 'cleared: put back'] : ['changed', `changed since the plan: ${now}`];
+          rows3.push({ key, c, from, to, owner: place.owner, what: place.what, now: place.kind === 'cover' ? `range ${place.range.From}-${place.range.To}` : empty ? 'empty' : now, kind, state,
+            can: ['todo', 'restore'].includes(kind), why: kind === 'done' ? 'Done' : state });
+        };
+        for (const p of planFile.places || []) add(p, p.from, true);
+        // Places that point to an old number now, and were not in the plan
+        for (const p of refs.places) if (p.kind !== 'cover' && map.has(p.number)) add(p, p.number, false);
+        // The users' own settings, on the new user
+        for (const u of planFile.users) {
+          const nu = refs.cx.users.get(u.new), key = `own:${u.old}`;
+          let kind = 'waiting', state = 'waiting for the new user', sent = null;
+          if (nu) {
+            try {
+              const cur = await readTemplateFields(nu.Id, Object.keys(u.settings));
+              sent = ownSettings(u, cur, map);
+              [kind, state] = Object.keys(sent).length ? ['todo', `${plural(Object.keys(sent).length, 'setting')} to put back`] : ['done', 'done'];
+            } catch (e) { [kind, state] = ['changed', 'could not be read: ' + errorText(e)]; }
+          }
+          rows3.push({ key, own: u, from: u.old, to: u.new, owner: `User ${u.new} ${u.name}`, what: 'Own settings: forwarding, hours, voicemail, keys', now: '', kind, state, can: kind === 'todo', why: state });
+        }
+        const keys = new Set(rows3.filter((r) => r.can).map((r) => r.key));
+        sel3 = new Set([...sel3].filter((k) => keys.has(k)));
+        if (!sel3.size) sel3 = keys;
+        render();
+        const count = (k) => rows3.filter((r) => r.kind === k).length;
+        status(`${plural(rows3.length, 'item')}: ${count('todo') + count('restore')} to put back, ${count('done')} done, ${count('waiting')} waiting for a new user, ${count('changed')} changed since the plan.` +
+          (refs.failed.length ? `\nCould not read: ${refs.failed.join('; ')}.` : ''));
+        return '';
+      } catch (e) {
+        status('Error: ' + errorText(e));
+        return errorText(e);
+      }
+    }
+    // The saved settings of a user, for the new user: only those that differ from what it has now
+    function ownSettings(u, cur, map) {
+      const out = {};
+      for (const [f, v] of Object.entries(u.settings)) {
+        if (!(f in cur)) continue;
+        const want = f === 'ForwardingProfiles' ? mapNumbers(profilesFor(v, { Number: u.old }, { Number: u.new, name: u.name }, cur.ForwardingProfiles || []), map, peers)
+          : f === 'Blfs' ? mapKeys(v, map, refs.cx) : mapNumbers(v, map, peers);
+        if (!covers(want, cur[f])) out[f] = want;
+      }
+      return out;
+    }
+
+    $('putback').onclick = async () => {
+      const todo = rows3.filter((r) => sel3.has(r.key) && r.can);
+      if (!todo.length || kit.busy) return;
+      if (!(await preview({
+        title: `Put back ${plural(todo.length, 'item')}`, note: 'Each place points to the new number again. A place that was changed after the plan stays as it is.',
+        warn: [todo.some((r) => r.kind === 'restore') && 'Some places are empty now (3CX cleared them when it deleted the old user): they are filled in again.'],
+        head: ['Number', 'Place', 'What', 'Now', 'New'], rows: todo.map((r) => [`${r.from} → ${r.to}`, r.owner, r.what, r.own ? 'saved settings' : r.now, r.own ? 'put back' : r.to]), action: 'Put back', file: 'renumber',
+      }))) return;
+      const map = new Map(planFile.users.map((u) => [u.old, u.new]));
+      const items = [...refItems(todo.filter((r) => r.c).map((r) => r.c)), ...todo.filter((r) => r.own).map((r) => ({ key: r.key, label: r.owner, own: r.own }))];
+      await kit.batch({
+        title: 'Renumber: put back', items, noun: 'item', done: 'put back', label: (it) => it.label, key: (it) => (it.own ? it.key : null),
+        fn: async (it, undo) => {
+          if (!it.own) return refRun(it, undo, refs.cx, null);
+          const nu = refs.cx.users.get(it.own.new), fields = Object.keys(it.own.settings);
+          const target = { read: () => readTemplateFields(nu.Id, fields), write: (f) => api(`/Users(${nu.Id})`, patchOf(nu.Id, f)) };
+          const cur = await target.read(), sent = ownSettings(it.own, cur, map);
+          if (!Object.keys(sent).length) return { text: 'already done' };
+          return writeFields({ undo, key: it.key, label: it.label, rows: Object.keys(sent).map((f) => [templateName(f), 'put back', 'as before']), target, was: cur, sent, name: templateName });
+        },
+      });
+    };
+
+    load();
+    return kit.handle();
   }
 
   // =====================================================================
   // Tool registry (add new tools here)
   // =====================================================================
-  // The menu shows the tools per group, in this order
+  // The menu shows the tools per group, in this order. about: the line under the title; words: more to find it by.
+  // mount(root, ctx) draws the tool in root; ctx has id, params, openTool(id, params) for a link, and setTitle(text).
   const TOOL_GROUPS = ['Users', 'Phones', 'Call routing', 'Overview'];
   const TOOLS = [
-    { id: 'members', group: 'Users', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
-    { id: 'memberships', group: 'Users', icon: 'list', title: 'User memberships', mount: mountMemberships },
-    { id: 'template', group: 'Users', icon: 'copy', title: 'Copy from a template user', mount: mountTemplate },
-    { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf },
-    { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
-    { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware },
-    { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps },
-    { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters },
-    { id: 'queuesettings', group: 'Call routing', icon: 'sliders', title: 'Queue & ring group settings', mount: mountQueueSettings },
-    { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids },
-    { id: 'officehours', group: 'Call routing', icon: 'clock', title: 'Office hours', mount: mountOfficeHours },
-    { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays },
-    { id: 'outbound', group: 'Call routing', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
-    { id: 'tester', group: 'Call routing', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
-    { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth },
-    { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio },
+    { id: 'members', group: 'Users', icon: 'users', title: 'Queue & ring group members', mount: mountMembers,
+      about: 'Tick the users of a queue or ring group', words: 'agents add remove' },
+    { id: 'memberships', group: 'Users', icon: 'list', title: 'User memberships', mount: mountMemberships,
+      about: 'The queues and ring groups of each user, and queue login', words: 'agents log in out logout status' },
+    { id: 'usersheet', group: 'Users', icon: 'table', title: 'Edit users', mount: mountUserSheet,
+      about: 'Names, email, mobile, caller ID and department in one sheet', words: 'spreadsheet excel paste bulk outbound mail' },
+    { id: 'template', group: 'Users', icon: 'copy', title: 'Copy from a template user', mount: mountTemplate,
+      about: 'Forwarding, hours, voicemail and more, to many users', words: 'settings recording language permissions' },
+    { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf,
+      about: 'Edit the phone keys of a user, or copy them to others', words: 'buttons speed dial parking' },
+    { id: 'renumber', group: 'Users', icon: 'shuffle', title: 'Renumber extensions', mount: mountRenumber,
+      about: 'Plan new numbers, and put every reference back', words: 'change number migrate csv import' },
+    { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones,
+      about: 'Language, time zone, ring tone and more; reprovision', words: 'transfer screensaver backlight led date format' },
+    { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware,
+      about: 'See which phones have an update, and upgrade them', words: 'version update' },
+    { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps,
+      about: 'Register phones again with the RPS server of their maker', words: 'yealink redirect provisioning resend' },
+    { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters,
+      about: 'Which phones are behind which router phone, and move them', words: 'sbc' },
+    { id: 'queuesettings', group: 'Call routing', icon: 'sliders', title: 'Queue & ring group settings', mount: mountQueueSettings,
+      about: 'All settings side by side; change or copy them for many', words: 'strategy timeout music recording' },
+    { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids,
+      about: 'Add ranges to a trunk, and route many numbers at once', words: 'inbound rules route phone numbers' },
+    { id: 'officehours', group: 'Call routing', icon: 'clock', title: 'Office hours', mount: mountOfficeHours,
+      about: 'The week of every department side by side', words: 'break times opening hours' },
+    { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays,
+      about: 'Copy holidays between departments', words: 'closed days' },
+    { id: 'outbound', group: 'Call routing', icon: 'out', title: 'Outbound rules', mount: mountOutbound,
+      about: 'Edit, copy, order, export and import rules', words: 'trunk prefix' },
+    { id: 'tester', group: 'Call routing', icon: 'check', title: 'Outbound rule tester', mount: mountTester,
+      about: 'The rule, trunk and caller ID a call would get', words: 'simulate emergency move user department' },
+    { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth,
+      about: 'What looks wrong, with a link to where you fix it', words: 'offline errors problems' },
+    { id: 'usage', group: 'Overview', icon: 'target', title: 'Where is it used', mount: mountUsage,
+      about: 'Every place that points to an extension, and replace it', words: 'references find replace unused orphan' },
+    { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio,
+      about: 'Which prompts and music are used, and where', words: 'wav mp3 unused' },
+    { id: 'snapshot', group: 'Overview', icon: 'layers', title: 'Snapshot & compare', mount: mountSnapshot,
+      about: 'Save the configuration, and see what changed', words: 'backup diff difference export json' },
   ];
 
   // =====================================================================
@@ -5572,7 +6892,7 @@
     overlay.innerHTML = `
       <div id="tx-modal" role="dialog" aria-label="3CX Tools ${VERSION}">
         <header>
-          <button id="tx-back" title="Back to the menu" style="display:none">‹ Menu</button>
+          <button id="tx-back" style="display:none">‹ Menu</button>
           <h2 id="tx-title">3CX Tools</h2>
           <button id="tx-theme" title="Theme: auto, light or dark"></button>
           <button id="tx-close" title="Close">×</button>
@@ -5582,7 +6902,6 @@
     document.body.append(btn, overlay);
 
     const q = (id) => overlay.querySelector('#' + id);
-    let current = null; // { tool, handle }
 
     // Theme
     let themeMode = THEME_MODES.includes(lsGet(THEME_KEY)) ? lsGet(THEME_KEY) : 'auto';
@@ -5598,58 +6917,105 @@
     window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themeMode === 'auto') applyTheme(); });
     applyTheme();
 
-    const leaveOk = () => !(current?.handle?.isDirty?.()) || confirm('Unsaved changes will be lost. Continue?');
-    // Let the open tool stop what it keeps running (such as a live connection)
-    const leaveTool = () => {
-      try { current?.handle?.destroy?.(); } catch { /* the tool is closed anyway */ }
-      current = null;
+    // The open tool, and the tools behind it: a link opens the next tool on top, and Back returns to where you were
+    let current = null; // { tool, handle, view, title }
+    let trail = [];
+
+    const canLeave = async (list) => {
+      const why = list.map((c) => c?.handle?.isDirty?.()).find(Boolean);
+      return !why || ask('Leave this tool?', why, 'Leave');
     };
+    // Let a tool stop what it keeps running (such as a live connection, or a run)
+    const stop = (c) => { try { c?.handle?.destroy?.(); } catch { /* the tool is closed anyway */ } };
+    function stopAll() {
+      [current, ...trail].forEach(stop);
+      current = null;
+      trail = [];
+    }
 
     function showHome() {
-      leaveTool();
+      stopAll();
       q('tx-back').style.display = 'none';
       q('tx-title').textContent = '3CX Tools';
       q('tx-modal').classList.add('home');
-      q('tx-body').innerHTML = `<div class="tx-home">${TOOL_GROUPS.map((g) => `<div><h4>${esc(g)}</h4>${TOOLS.filter((t) => t.group === g).map((t) =>
-        `<button class="tx-item" data-tool="${t.id}">${icon(t.icon)}${esc(t.title)}</button>`).join('')}</div>`).join('')}</div>`;
+      q('tx-body').innerHTML = '<div class="tx-find"><input id="tx-find" placeholder="Find a tool, or type an extension number" aria-label="Find a tool" autocomplete="off"></div><div class="tx-home"></div>';
+      const item = (t, title = t.title, about = t.about, number = '') =>
+        `<button class="tx-item" data-tool="${t.id}"${number ? ` data-number="${esc(number)}"` : ''}>${icon(t.icon)}<span>${esc(title)}<small>${esc(about)}</small></span></button>`;
+      const draw = () => {
+        const text = q('tx-find').value.trim(), words = text.toLowerCase().split(/\s+/).filter(Boolean);
+        const hits = TOOLS.filter((t) => words.every((w) => `${t.title} ${t.about} ${t.words || ''}`.toLowerCase().includes(w)));
+        const number = /^[\d*#]+x*$/i.test(text) ? `<div><h4>Extension</h4>${item(TOOLS.find((t) => t.id === 'usage'), `Where is ${text} used?`, 'Every queue, ring group, menu, forwarding rule, number and phone key that points to it', text)}</div>` : '';
+        q('tx-body').querySelector('.tx-home').innerHTML = number + TOOL_GROUPS.map((g) => [g, hits.filter((t) => t.group === g)]).filter(([, l]) => l.length)
+          .map(([g, l]) => `<div><h4>${esc(g)}</h4>${l.map((t) => item(t)).join('')}</div>`).join('') || '<div class="tx-empty">No tool matches.</div>';
+      };
+      q('tx-find').oninput = draw;
+      q('tx-find').onkeydown = (e) => { if (e.key === 'Enter') q('tx-body').querySelector('.tx-item')?.click(); };
+      draw();
+      if (overlay.style.display === 'flex') q('tx-find').focus();
     }
 
-    function openTool(id) {
-      const tool = TOOLS.find((t) => t.id === id);
-      if (!tool || !leaveOk()) return;
-      leaveTool();
+    const listOf = (entry) => entry.view.querySelector('.tx-scroll');
+    function show(entry) {
+      current = entry;
       q('tx-modal').classList.remove('home');
       q('tx-back').style.display = '';
-      const setTitle = (t) => { q('tx-title').textContent = t; };
-      setTitle(tool.title);
+      q('tx-back').textContent = `‹ ${trail.length ? trail[trail.length - 1].tool.title : 'Menu'}`;
+      q('tx-back').title = trail.length ? 'Back to where you were' : 'Back to the menu';
+      q('tx-title').textContent = entry.title;
+      q('tx-body').replaceChildren(entry.view);
+      if (entry.scroll) listOf(entry).scrollTop = entry.scroll;
+    }
+
+    // params: { filters, ... } for the tool; linked: opened from the tool that is open now, which stays as it is
+    async function openTool(id, params = {}, linked = false) {
+      const tool = TOOLS.find((t) => t.id === id);
+      if (!tool) return;
+      if (linked && current) {
+        current.scroll = listOf(current)?.scrollTop; // taking the tool out of the page would lose it
+        trail.push(current);
+      } else {
+        if (!(await canLeave([current, ...trail]))) return;
+        stopAll();
+      }
       // Fresh container per tool: late responses of a closed tool cannot touch the new one
-      const view = document.createElement('div');
-      view.className = 'tx-view';
-      q('tx-body').replaceChildren(view);
-      current = { tool, handle: tool.mount(view, { openTool, setTitle }) };
+      const entry = { tool, title: tool.title, view: document.createElement('div'), handle: null };
+      entry.view.className = 'tx-view';
+      show(entry);
+      entry.handle = tool.mount(entry.view, {
+        id, params,
+        openTool: (next, p) => openTool(next, p, true),
+        setTitle: (t) => { entry.title = t; if (current === entry) q('tx-title').textContent = t; },
+      });
     }
 
     q('tx-body').addEventListener('click', (e) => {
       const c = e.target.closest('.tx-item[data-tool]');
-      if (c) openTool(c.dataset.tool);
+      if (c) openTool(c.dataset.tool, c.dataset.number ? { filters: { search: c.dataset.number } } : {});
     });
-    q('tx-back').onclick = () => { if (leaveOk()) showHome(); };
+    q('tx-back').onclick = async () => {
+      if (!(await canLeave([current]))) return;
+      if (!trail.length) return showHome();
+      stop(current);
+      show(trail.pop());
+      current.handle?.resume?.();
+    };
 
     const open = () => {
       applyTheme();
       overlay.style.display = 'flex';
-      if (!q('tx-body').childElementCount) showHome();
+      if (!q('tx-body').childElementCount) showHome(); else q('tx-find')?.focus();
     };
-    const close = () => {
-      if (!leaveOk()) return;
+    const close = async () => {
+      if (!(await canLeave([current, ...trail]))) return;
       overlay.style.display = 'none';
       showHome(); // start fresh next time, so data is reloaded
     };
     btn.onclick = open;
     q('tx-close').onclick = close;
-    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay && !dialogs.length) close(); });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && overlay.style.display === 'flex') close();
+      if (e.key !== 'Escape' || overlay.style.display !== 'flex') return;
+      if (dialogs.length) dialogs[dialogs.length - 1].cancel(); else close();
     });
   }
 
