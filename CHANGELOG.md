@@ -2,6 +2,13 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.1.0 – 2026-12-23
+
+### Added
+- **Audio files**: upload many files at once. The preview shows the format of each file, and warns when it isn't what 3CX asks for (WAV, PCM, 8 kHz, 16 bit, mono). A file with a name that exists can replace the old one.
+- **Audio files**: download the ticked files in one ZIP file.
+- **Audio files**: rename files. 3CX can't rename a file, so the tool downloads it, uploads it under the new name, points every place that uses it to that name, and deletes the old file. **Undo last change** puts it all back.
+
 ## 4.0.0 – 2026-12-23
 
 Every tool now works the same way, and there are four new tools. The major version changed because every tool's buttons and confirmations changed.
