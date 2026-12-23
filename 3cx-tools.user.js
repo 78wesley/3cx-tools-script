@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.9.0
+// @version      3.9.1
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.9.0';
+  const VERSION = '3.9.1';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -422,6 +422,8 @@
     /* Phone RPS */
     .tx-list .tx-r.tx-off{color:var(--tx-faint)}
     .tx-warn{color:var(--tx-warn)}
+    .tx-foot .tx-wait{display:flex;align-items:center;gap:6px;margin:0;font-weight:400;font-size:13px;color:var(--tx-muted);white-space:nowrap}
+    #tx-overlay .tx-wait select{height:30px;padding:4px 6px}
 
     /* BLF keys */
     .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}
@@ -2598,6 +2600,7 @@
   // provisioning link. That entry expires (Registrar.RpsExpirationUTC). POST Users(<id>)/Pbx.ResendRps {mac}
   // registers the phone again, as the 3CX console does. SipDevices has a row per phone and extension, and
   // RpsCapable says whether 3CX can use RPS for the phone. <id> is the extension's DN.Id, which is the user's Id.
+  // The RPS server refuses requests that come too fast ("too many requests"), so the tool waits between requests.
   const SIP_DEVICES = ((base, dept) => [
     `${base}&$select=Id,Online,Registrar&$expand=DN($select=Id,Number,Name;$expand=${dept})`,
     `${base}&$select=Id,Online,Registrar&$expand=DN($expand=${dept})`,
@@ -2606,6 +2609,11 @@
   ])("/SipDevices?$filter=DN/Type eq 'Extension'&$orderby=DN/Number", 'MemberOf($filter=IsPrimary eq true)');
   const RPS_SOON = 7; // days: an entry that expires sooner is marked
   const DAY = 864e5;
+  const RPS_WAITS = [[0, 'None'], [1, '1 s'], [2, '2 s'], [5, '5 s'], [10, '10 s'], [15, '15 s'], [30, '30 s'], [60, '1 min'], [120, '2 min']];
+  const RPS_WAIT_KEY = 'tx-rps-wait'; // the last choice, per PBX like the theme
+  const RPS_WAIT_DEFAULT = '5';
+  // Only the reply after " -> " counts: the path holds ids that could look like 429
+  const tooManyRequests = (error) => /\b429\b|too many requests|rate.?limit/i.test(String(error).split(' -> ').slice(1).join(' -> '));
 
   function sipDevice(x, i) {
     const r = x.Registrar || {}, dn = x.DN || {};
@@ -2661,7 +2669,11 @@
       <div class="tx-scroll tx-list" data-r="list"></div>
       <div class="tx-foot">
         <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <label class="tx-wait" title="The RPS server refuses requests that come too fast. You can change this while Resend RPS runs.">Wait between phones
+          <select data-r="wait">${RPS_WAITS.map(([s, t]) => `<option value="${s}">${t}</option>`).join('')}</select>
+        </label>
         <button data-r="reload">Reload</button>
+        <button data-r="stop" style="display:none">Stop</button>
         <button data-r="send" class="tx-primary" disabled>Resend RPS</button>
       </div>`;
     const $ = refs(root);
@@ -2673,6 +2685,21 @@
     let lastIdx = null;
     let sortKey = 'Number';
     let busy = false;
+    let stopping = false;     // Stop was clicked: Resend RPS ends after the current request
+    let closed = false;       // the tool was closed: a run stops and shows nothing more
+
+    $('wait').value = lsGet(RPS_WAIT_KEY, RPS_WAIT_DEFAULT);
+    if ($('wait').selectedIndex < 0) $('wait').value = RPS_WAIT_DEFAULT;
+    $('wait').onchange = () => lsSet(RPS_WAIT_KEY, $('wait').value);
+    const waitTime = (s) => RPS_WAITS.find(([x]) => x === s)?.[1] || `${s} s`;
+    const duration = (s) => (s < 90 ? `${s} seconds` : `${Math.round(s / 60)} minutes`);
+    // Wait with a countdown; read the choice at the start of each wait, so a change during a run counts from the next one
+    async function pause(label) {
+      for (let left = Number($('wait').value) || 0; left > 0 && !stopping; left--) {
+        status(label(left));
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
 
     const deptName = (d) => d.depts.map((g) => g.name).join(', ');
     const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
@@ -2792,45 +2819,66 @@
       $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
       $('send').textContent = n ? `Resend RPS for ${plural(n, 'phone')}` : 'Resend RPS';
       $('send').disabled = !n || busy;
+      $('stop').style.display = busy ? '' : 'none';
+      $('stop').disabled = stopping;
       for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
     }
 
-    // --- Resend RPS: one request per phone, then read the list again and report what 3CX shows ---
+    // --- Resend RPS: one request per phone with a wait in between, then read the list again and report what 3CX shows ---
     $('send').onclick = async () => {
       const todo = selPhones();
       if (!todo.length || busy) return;
+      const wait = Number($('wait').value) || 0;
       if (!confirm(`Resend RPS for ${plural(todo.length, 'phone')}?\n\n3CX registers each phone again with the RPS server of its maker, so the phone finds this PBX ` +
-        `when it starts without a configuration (new, or after a factory reset).\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac}`)}`)) return;
+        'when it starts without a configuration (new, or after a factory reset).' +
+        (wait && todo.length > 1 ? `\n\nWith ${waitTime(wait)} between phones this takes at least ${duration((todo.length - 1) * wait)}. You can stop it at any time.` : '') +
+        `\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac}`)}`)) return;
       const before = new Map(todo.map((d) => [d.mac, d.expires ?? -Infinity]));
       busy = true;
+      stopping = false;
       results = new Map();
       render();
-      for (let i = 0; i < todo.length; i++) {
-        const d = todo[i];
-        status(`Sending ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`);
-        let error = '';
+      let requests = 0, failed = 0, limited = 0;
+      for (let i = 0; i < todo.length && !stopping; i++) {
+        const d = todo[i], what = `phone ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`;
+        const tally = failed ? ` · ${failed} failed${limited ? `, ${limited} with too many requests` : ''}` : '';
+        let error = null; // null: not sent
         for (const id of d.ids) {
+          // A wait before every request but the first, also before trying the phone's next extension
+          if (requests++) await pause((s) => `Waiting ${s} s before ${what}${tally}`);
+          if (stopping) break;
+          status(`Sending ${what}${tally}`);
           try { await api(`/Users(${id})/Pbx.ResendRps`, { method: 'POST', body: JSON.stringify({ mac: d.mac }) }); error = ''; break; }
-          catch (e) { error = e.message; }
+          catch (e) { error = e.message; if (tooManyRequests(error)) break; } // another extension won't help against that
         }
+        if (error === null) break; // stopped before this phone
         results.set(d.mac, error);
+        if (error) { failed++; if (tooManyRequests(error)) limited++; }
+        render(); // the Result column follows the run
       }
+      const stopped = stopping;
       busy = false;
-      // Only the phones that failed stay selected, so Resend RPS tries those again
-      selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac)));
+      stopping = false;
+      if (closed) return;
+      // The phones 3CX did not accept, or that were not sent, stay selected, so Resend RPS goes on with those
+      selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac) !== ''));
       status('Checking...');
       let readError = '';
       try { await refresh(); } catch (e) { readError = e.message; render(); }
       const ok = todo.filter((d) => results.get(d.mac) === '');
-      const failed = todo.filter((d) => results.get(d.mac));
+      const bad = todo.filter((d) => results.get(d.mac));
+      const notSent = todo.length - ok.length - bad.length;
       // Report what 3CX now returns, not what was sent
       const later = ok.filter((d) => (devices.find((x) => x.mac === d.mac)?.expires ?? -Infinity) > before.get(d.mac)).length;
-      status(`3CX accepted the RPS request for ${ok.length} of ${plural(todo.length, 'phone')}.` +
+      status((stopped ? 'Stopped. ' : '') + `3CX accepted the RPS request for ${ok.length} of ${plural(todo.length, 'phone')}.` +
         (readError ? `\nThe list could not be read again (${readError}): Reload to see the new expiry dates.`
           : ok.length ? ` ${later} of them now ${later === 1 ? 'has' : 'have'} a later expiry date in 3CX${later < ok.length ? ', the others show no change' : ''}.` : '') +
-        (failed.length ? `\nThe ${plural(failed.length, 'phone')} that failed stay${failed.length === 1 ? 's' : ''} selected: Resend RPS tries again.\n` +
-          lines(failed, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
+        (bad.length || notSent ? `\n${[bad.length && `${bad.length} failed`, notSent && `${notSent} not sent`].filter(Boolean).join(' and ')}: ` +
+          `${bad.length + notSent === 1 ? 'it stays' : 'they stay'} selected, so Resend RPS tries again.` : '') +
+        (limited ? `\n"Too many requests" for ${plural(limited, 'phone')}: choose a longer wait between phones.` : '') +
+        (bad.length ? '\n' + lines(bad, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
     };
+    $('stop').onclick = () => { stopping = true; render(); status('Stopping...'); };
 
     // --- Interaction ---
     $('list').addEventListener('click', (e) => {
@@ -2852,7 +2900,8 @@
     $('reload').onclick = () => { results = new Map(); load(); };
 
     load();
-    return { isDirty: () => busy };
+    // Closing the tool stops a run, so no requests go on without a window
+    return { isDirty: () => busy, destroy: () => { closed = true; stopping = true; } };
   }
 
   // =====================================================================
