@@ -2,6 +2,11 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.6.1 – 2026-12-23
+
+### Fixed
+- **Renumber** and **Duplicate** check that a new number has as many digits as the extensions of this PBX (3CX's extension number length), before anything is created. 3CX refuses other lengths ("Number: WARNINGS.INVALID").
+
 ## 4.6.0 – 2026-12-23
 
 ### Changed

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.6.0
+// @version      4.6.1
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.6.0';
+  const VERSION = '4.6.1';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -6905,11 +6905,22 @@
   };
 
 
-  // Why a new number cannot be used, or ''. map: old number -> new number; peers: every number in 3CX now
-  function planProblem(map, peers, old) {
+  // The number of digits of an extension on this PBX (Extension Number Length, a system setting); null when 3CX does not
+  // tell. 3CX refuses a user, queue, ring group or digital receptionist with another length ("Number: WARNINGS.INVALID").
+  let extensionDigits;
+  async function extensionLength() {
+    if (extensionDigits === undefined) {
+      try { extensionDigits = Number(stripOdata(await api('/Defs/Pbx.GetSystemParameters()'))?.ENL) || null; } catch { extensionDigits = null; }
+    }
+    return extensionDigits;
+  }
+  // Why a new number cannot be used, or ''. map: old number -> new number; peers: every number in 3CX now; len: the number
+  // of digits an extension must have, if known
+  function planProblem(map, peers, old, len = null) {
     const to = map.get(old);
     if (!to) return 'no new number';
     if (!/^\d+$/.test(to)) return 'not a number';
+    if (len && to.length !== len) return `${to.length} digits: extensions on this PBX have ${len}`;
     if (to === old) return 'the same number';
     const twice = [...map].find(([o, n]) => n === to && o !== old);
     if (twice) return `also planned for ${twice[0]}`;
@@ -6926,11 +6937,11 @@
   async function renumberPanel(kit, kind, ticked, all, after = () => {}) {
     const K = RENUMBER_KINDS[kind], user = kind === 'user';
     kit.status('Checking the numbers...');
-    let peers;
-    try { peers = await loadPeers(); } catch (e) { return kit.status('Error: ' + errorText(e)); }
+    let peers, len;
+    try { [peers, len] = await Promise.all([loadPeers(), extensionLength()]); } catch (e) { return kit.status('Error: ' + errorText(e)); }
     kit.status('');
     const P = kit.panel(`
-      <div class="tx-panel-h">Renumber ${K.label.toLowerCase()}</div>
+      <div class="tx-panel-h">Renumber ${K.label.toLowerCase()}${len ? ` <span class="tx-muted">(extensions on this PBX have ${len} digits)</span>` : ''}</div>
       <div class="tx-prow">
         <label>New numbers<select data-p="how"><option value="prefix">Other first digits (1xx becomes 2xx)</option><option value="add">Add or subtract</option><option value="list">A list: old and new number per line</option></select></label>
         <label data-p="w-prefix">First digits<span class="tx-dest"><input data-p="from" placeholder="1" style="width:70px"> become <input data-p="to" placeholder="2" style="width:70px"></span></label>
@@ -6954,7 +6965,7 @@
     };
     const plan = () => {
       const p = pairs(), map = new Map(p.filter(([e]) => e.id != null).map(([e, n]) => [e.number, n]));
-      return { p, map, bad: p.map(([e, n]) => [e, n, e.id == null ? `not a ${K.one} here` : planProblem(map, peers, e.number)]).filter(([, , w]) => w) };
+      return { p, map, bad: p.map(([e, n]) => [e, n, e.id == null ? `not a ${K.one} here` : planProblem(map, peers, e.number, len)]).filter(([, , w]) => w) };
     };
     const sync = () => {
       const how = P('how').value;
@@ -6962,7 +6973,7 @@
       P('w-add').style.display = how === 'add' ? '' : 'none';
       P('list').style.display = how === 'list' ? '' : 'none';
       const { p, map } = plan();
-      P('pairs').innerHTML = p.map(([e, n]) => { const why = e.id == null ? `not a ${K.one} here` : planProblem(map, peers, e.number);
+      P('pairs').innerHTML = p.map(([e, n]) => { const why = e.id == null ? `not a ${K.one} here` : planProblem(map, peers, e.number, len);
         return `<span>${esc(e.number)} → <b>${esc(n || '?')}</b> ${esc(e.name || '')}${why ? ` <span class="tx-no">${esc(why)}</span>` : ''}</span>`; }).join('') ||
         `<span class="tx-faint">${how === 'prefix' ? `Type the first digits${ticked.length ? '' : ', and tick what to renumber'}.` : 'Nothing yet.'}</span>`;
       P('go').disabled = !p.length || plan().bad.length > 0;
@@ -7168,8 +7179,8 @@
   async function duplicatePanel(kit, kind, sel, after = () => {}) {
     const K = RENUMBER_KINDS[kind];
     kit.status('Checking the numbers...');
-    let peers;
-    try { peers = await loadPeers(); } catch (e) { return kit.status('Error: ' + errorText(e)); }
+    let peers, len;
+    try { [peers, len] = await Promise.all([loadPeers(), extensionLength()]); } catch (e) { return kit.status('Error: ' + errorText(e)); }
     kit.status('');
     // The first free number above each one, that no other copy takes
     const taken = new Set(peers.keys()), free = (n) => {
@@ -7193,7 +7204,8 @@
     P('cancel').onclick = kit.hidePanel;
     P('go').onclick = async () => {
       const copies = sel.map((u, i) => ({ from: u, to: P('num' + i).value.trim(), name: P('name' + i).value.trim() }));
-      const why = copies.map((c) => (!/^\d+$/.test(c.to) ? `${c.from.number}: enter a number` : peers.has(c.to) ? `${c.to} exists: ${peerText(peers.get(c.to))}`
+      const why = copies.map((c) => (!/^\d+$/.test(c.to) ? `${c.from.number}: enter a number` : len && c.to.length !== len ? `${c.to}: extensions on this PBX have ${len} digits`
+        : peers.has(c.to) ? `${c.to} exists: ${peerText(peers.get(c.to))}`
         : copies.filter((x) => x.to === c.to).length > 1 ? `${c.to}: twice` : !c.name ? `${c.from.number}: enter a name` : '')).filter(Boolean);
       if (why.length) { P('err').textContent = why.join('; '); return; }
       const members = P('members') ? P('members').checked : true;
