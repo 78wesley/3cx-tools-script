@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.8.1
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, BLF key editor and copier, outbound rules manager and tester, department holidays
+// @version      3.9.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.8.1';
+  const VERSION = '3.9.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -276,6 +276,7 @@
     calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
     grid: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
     phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -417,6 +418,10 @@
     /* Phone settings (wider than the window: the list scrolls sideways) */
     .tx-list.tx-hs .tx-r{min-width:1560px}
     .tx-list .tx-r > div.tx-chg{background:var(--tx-add);color:var(--tx-new-fg);font-weight:600}
+
+    /* Phone RPS */
+    .tx-list .tx-r.tx-off{color:var(--tx-faint)}
+    .tx-warn{color:var(--tx-warn)}
 
     /* BLF keys */
     .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}
@@ -2586,6 +2591,271 @@
   }
 
   // =====================================================================
+  // Tool: Phone RPS (register phones again with the RPS server of their maker)
+  // =====================================================================
+  // With RPS, 3CX registers a phone's MAC address with the redirection server of its maker (such as Yealink RPS),
+  // so a phone that starts without a configuration, new or after a factory reset, is sent to this PBX for its
+  // provisioning link. That entry expires (Registrar.RpsExpirationUTC). POST Users(<id>)/Pbx.ResendRps {mac}
+  // registers the phone again, as the 3CX console does. SipDevices has a row per phone and extension, and
+  // RpsCapable says whether 3CX can use RPS for the phone. <id> is the extension's DN.Id, which is the user's Id.
+  const SIP_DEVICES = ((base, dept) => [
+    `${base}&$select=Id,Online,Registrar&$expand=DN($select=Id,Number,Name;$expand=${dept})`,
+    `${base}&$select=Id,Online,Registrar&$expand=DN($expand=${dept})`,
+    `${base}&$expand=DN($expand=${dept})`, // what the 3CX console asks for
+    `${base}&$expand=DN`,
+  ])("/SipDevices?$filter=DN/Type eq 'Extension'&$orderby=DN/Number", 'MemberOf($filter=IsPrimary eq true)');
+  const RPS_SOON = 7; // days: an entry that expires sooner is marked
+  const DAY = 864e5;
+
+  function sipDevice(x, i) {
+    const r = x.Registrar || {}, dn = x.DN || {};
+    const sbc = r.SbcDisplayName || r.SbcName;
+    const t = Date.parse(r.RpsExpirationUTC || '');
+    return {
+      key: String(x.Id ?? r.Id ?? 'i' + i),
+      userId: dn.Id,
+      number: String(dn.Number ?? ''),
+      name: dn.Name || '',
+      depts: (dn.MemberOf || []).filter((g) => g.IsPrimary !== false && g.Name && !isHiddenDept(g.Name))
+        .map((g) => ({ id: String(g.GroupID ?? g.Name), name: g.Name })),
+      model: [r.Vendor, r.Model].filter(Boolean).join(' ') || r.UserAgent || 'Phone',
+      agent: r.UserAgent || '',
+      mac: String(r.MAC || ''),
+      online: x.Online,
+      prov: r.ProvType === 'SBC' && sbc ? `SBC: ${sbc}` : r.ProvType || '',
+      capable: r.RpsCapable === true,
+      expires: t > Date.UTC(2000, 0, 1) ? t : null, // earlier is an empty date (.NET writes 0001-01-01)
+    };
+  }
+  const rpsSendable = (d) => d.capable && !!d.mac && d.userId != null;
+
+  function mountRps(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="number, name, model, MAC" style="width:220px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Model<select data-r="model" style="max-width:220px"><option value="">All models</option></select></label>
+        <label>Online
+          <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
+        </label>
+        <label>RPS
+          <select data-r="rps">
+            <option value="">All phones</option>
+            <option value="capable" selected>RPS capable</option>
+            <option value="expired">Expired or no date</option>
+            <option value="soon">Expired or within ${RPS_SOON} days</option>
+            <option value="no">Not RPS capable</option>
+          </select>
+        </label>
+        <label>Show
+          <select data-r="filter"><option value="all">All</option><option value="sel">Selected only</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="selall">Check visible</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-muted" style="margin-left:6px">Tip: shift-click selects a range</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+        <button data-r="send" class="tx-primary" disabled>Resend RPS</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let devices = [];         // one row per phone and extension, from sipDevice
+    let selected = new Set(); // device keys
+    let results = new Map();  // MAC -> '' when 3CX accepted the last Resend RPS, else the error
+    let shown = [];
+    let lastIdx = null;
+    let sortKey = 'Number';
+    let busy = false;
+
+    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
+    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+    const phoneCount = (list) => new Set(list.map((d) => d.mac || d.key)).size;
+    // The selected phones, one per MAC. A phone with lines for several extensions has a row for each; ids lists those
+    // extensions, so when 3CX refuses the request for one of them, Resend RPS tries the next.
+    const selPhones = () => {
+      const rows = new Map(); // MAC -> rows of that phone
+      for (const d of devices) if (rpsSendable(d)) rows.set(d.mac, [...(rows.get(d.mac) || []), d]);
+      return [...new Set(devices.filter((d) => selected.has(d.key) && rpsSendable(d)).map((d) => d.mac))]
+        .map((mac) => ({ ...rows.get(mac)[0], ids: [...new Set(rows.get(mac).map((d) => d.userId))] }));
+    };
+
+    // Read the phones from 3CX and show them; throws when 3CX can't be read
+    async function refresh() {
+      const data = await firstWorking(SIP_DEVICES);
+      devices = data.map(sipDevice);
+      const feats = {
+        registrar: data.some((x) => x.Registrar),
+        depts: data.some((x) => Array.isArray(x.DN?.MemberOf)),
+        online: data.some((x) => typeof x.Online === 'boolean'),
+      };
+      selected = new Set([...selected].filter((k) => devices.some((d) => d.key === k && rpsSendable(d))));
+      lastIdx = null; // the list may have changed, so the shift-click anchor is no longer valid
+      const fill = (el, opts, all) => {
+        const v = $(el).value;
+        $(el).innerHTML = `<option value="">${all}</option>` + opts.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+        $(el).value = v;
+        if ($(el).selectedIndex < 0) $(el).selectedIndex = 0;
+      };
+      fill('dept', [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))].sort((a, b) => cmp(a[1], b[1])), 'All departments');
+      fill('model', [...new Set(devices.map((d) => d.model))].sort(cmp).map((m) => [m, m]), 'All models');
+      for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
+        $(el).disabled = !feats[k];
+        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
+      }
+      const note = data.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so RPS cannot be used from here.' : '';
+      $('note').textContent = note;
+      $('note').style.display = note ? 'block' : 'none';
+      render();
+    }
+
+    async function load() {
+      status('Loading phones...');
+      try {
+        await refresh();
+        const ok = devices.filter(rpsSendable);
+        status(`${plural(phoneCount(devices), 'phone')}, ${phoneCount(ok)} with RPS. Tick phones and click Resend RPS.`);
+      } catch (e) {
+        status('Error: ' + e.message);
+      }
+    }
+
+    function visible() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+      const dept = $('dept').value, model = $('model').value, online = $('online').value, rps = $('rps').value, f = $('filter').value;
+      const now = Date.now();
+      const due = (d, days) => d.capable && (d.expires == null || d.expires < now + days * DAY);
+      const val = (d) => (sortKey === 'Name' ? d.name : sortKey === 'Dept' ? deptName(d) : sortKey === 'Model' ? d.model
+        : sortKey === 'MAC' ? d.mac : sortKey === 'Prov' ? d.prov : d.number);
+      const exp = (d) => (!d.capable ? Infinity : d.expires ?? -Infinity); // no date first, phones without RPS last
+      return devices.filter((d) => {
+        if (q) {
+          if (prefix !== null) { if (!d.number.startsWith(prefix)) return false; }
+          else {
+            const hay = [d.number, d.name, deptName(d), d.model, d.agent, d.mac, d.prov].join(' ').toLowerCase();
+            if (!q.split(/\s+/).every((w) => hay.includes(w))) return false;
+          }
+        }
+        if (dept && !d.depts.some((g) => g.id === dept)) return false;
+        if (model && d.model !== model) return false;
+        if (online && d.online !== (online === 'on')) return false;
+        if (rps === 'capable' && !d.capable) return false;
+        if (rps === 'no' && d.capable) return false;
+        if (rps === 'expired' && !due(d, 0)) return false;
+        if (rps === 'soon' && !due(d, RPS_SOON)) return false;
+        return f !== 'sel' || selected.has(d.key);
+      }).sort((a, b) => {
+        if (sortKey === 'Expiry') return (exp(a) - exp(b)) || cmp(a.number, b.number); // NaN (both the same end) -> by number
+        const x = val(a), y = val(b);
+        return (!x - !y) || cmp(x, y) || cmp(a.number, b.number); // empty values last
+      });
+    }
+
+    function expiryCell(d) {
+      if (!d.capable) return '<div class="tx-faint">Not RPS capable</div>';
+      if (d.expires == null) return '<div class="tx-warn" title="3CX has no RPS expiry date for this phone">No date</div>';
+      const left = (d.expires - Date.now()) / DAY, t = new Date(d.expires);
+      const date = `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())}`;
+      const rel = left < 0 ? 'expired' : left < 1 ? '< 1 day' : plural(Math.floor(left), 'day');
+      return `<div class="${left < 0 ? 'tx-no' : left < RPS_SOON ? 'tx-warn' : ''}" title="${esc(`${left < 0 ? 'Expired' : 'Expires'} ${t.toLocaleString()}`)}">${date} (${rel})</div>`;
+    }
+
+    function render() {
+      shown = visible();
+      const arrow = (k) => (sortKey === k ? ' ▲' : '');
+      const head = (k, label) => `<div data-sort="${k}">${label}${arrow(k)}</div>`;
+      const rows = shown.map((d) => {
+        const ok = rpsSendable(d), s = selected.has(d.key), dept = deptName(d), res = results.get(d.mac);
+        const why = ok ? '' : ` title="${!d.capable ? '3CX cannot use RPS for this phone' : !d.mac ? 'No MAC address in 3CX' : 'No extension'}"`;
+        const dot = typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '';
+        const badge = !ok || res === undefined ? '' : res === '' ? '<span class="tx-badge new" title="3CX accepted the RPS request">sent</span>'
+          : `<span class="tx-badge rem" title="${esc(res)}">failed</span>`;
+        return `<div class="tx-r ${ok ? 'tx-row' : 'tx-off'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"${why}>
+          <div>${ok ? `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>` : ''}</div><div>${dot}<b>${esc(d.number)}</b></div>
+          <div title="${esc(d.name)}">${esc(d.name)}</div><div title="${esc(dept)}">${esc(dept)}</div>
+          <div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div>
+          <div title="${esc(d.prov)}">${esc(d.prov)}</div>${expiryCell(d)}<div>${badge}</div></div>`;
+      }).join('');
+      const list = $('list');
+      list.style.setProperty('--cols', '38px 80px minmax(130px,1fr) minmax(110px,.8fr) minmax(120px,.8fr) 125px minmax(90px,.7fr) 170px 76px');
+      list.innerHTML = `<div class="tx-r tx-h"><div></div>${head('Number', 'Number')}${head('Name', 'Name')}${head('Dept', 'Department')}${head('Model', 'Phone')}` +
+        `${head('MAC', 'MAC address')}${head('Prov', 'Provisioning')}${head('Expiry', 'RPS expires')}<div>Result</div></div>` +
+        (rows || `<div class="tx-empty">${devices.length ? 'No phones match the filters.' : 'No phones found.'}</div>`);
+      const n = selPhones().length;
+      $('counts').textContent = `${shown.length} visible · ${selected.size} selected`;
+      $('send').textContent = n ? `Resend RPS for ${plural(n, 'phone')}` : 'Resend RPS';
+      $('send').disabled = !n || busy;
+      for (const r of ['reload', 'selall', 'selnone']) $(r).disabled = busy;
+    }
+
+    // --- Resend RPS: one request per phone, then read the list again and report what 3CX shows ---
+    $('send').onclick = async () => {
+      const todo = selPhones();
+      if (!todo.length || busy) return;
+      if (!confirm(`Resend RPS for ${plural(todo.length, 'phone')}?\n\n3CX registers each phone again with the RPS server of its maker, so the phone finds this PBX ` +
+        `when it starts without a configuration (new, or after a factory reset).\n\n${lines(todo, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac}`)}`)) return;
+      const before = new Map(todo.map((d) => [d.mac, d.expires ?? -Infinity]));
+      busy = true;
+      results = new Map();
+      render();
+      for (let i = 0; i < todo.length; i++) {
+        const d = todo[i];
+        status(`Sending ${i + 1}/${todo.length}: ${d.number} ${d.model} (${d.mac})`);
+        let error = '';
+        for (const id of d.ids) {
+          try { await api(`/Users(${id})/Pbx.ResendRps`, { method: 'POST', body: JSON.stringify({ mac: d.mac }) }); error = ''; break; }
+          catch (e) { error = e.message; }
+        }
+        results.set(d.mac, error);
+      }
+      busy = false;
+      // Only the phones that failed stay selected, so Resend RPS tries those again
+      selected = new Set([...selected].filter((k) => results.get(devices.find((d) => d.key === k)?.mac)));
+      status('Checking...');
+      let readError = '';
+      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      const ok = todo.filter((d) => results.get(d.mac) === '');
+      const failed = todo.filter((d) => results.get(d.mac));
+      // Report what 3CX now returns, not what was sent
+      const later = ok.filter((d) => (devices.find((x) => x.mac === d.mac)?.expires ?? -Infinity) > before.get(d.mac)).length;
+      status(`3CX accepted the RPS request for ${ok.length} of ${plural(todo.length, 'phone')}.` +
+        (readError ? `\nThe list could not be read again (${readError}): Reload to see the new expiry dates.`
+          : ok.length ? ` ${later} of them now ${later === 1 ? 'has' : 'have'} a later expiry date in 3CX${later < ok.length ? ', the others show no change' : ''}.` : '') +
+        (failed.length ? `\nThe ${plural(failed.length, 'phone')} that failed stay${failed.length === 1 ? 's' : ''} selected: Resend RPS tries again.\n` +
+          lines(failed, (d) => `${d.number} ${d.model} (${d.mac}): ${results.get(d.mac)}`) : ''));
+    };
+
+    // --- Interaction ---
+    $('list').addEventListener('click', (e) => {
+      const th = e.target.closest('[data-sort]');
+      if (th) { sortKey = th.dataset.sort; lastIdx = null; return render(); }
+      const row = e.target.closest('.tx-row');
+      if (!row || busy) return;
+      const idx = shown.findIndex((d) => d.key === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shown.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) if (rpsSendable(shown[i])) on ? selected.add(shown[i].key) : selected.delete(shown[i].key);
+      lastIdx = idx;
+      render();
+    });
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'model', 'online', 'rps', 'filter']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('selall').onclick = () => { shown.filter(rpsSendable).forEach((d) => selected.add(d.key)); render(); };
+    $('selnone').onclick = () => { selected.clear(); render(); };
+    $('reload').onclick = () => { results = new Map(); load(); };
+
+    load();
+    return { isDirty: () => busy };
+  }
+
+  // =====================================================================
   // Tool: BLF keys (editor + copier)
   // =====================================================================
   // 3CX keeps a user's whole key layout as one XML text in Users.Blfs, for example:
@@ -3049,6 +3319,7 @@
     { id: 'members', icon: 'users', title: 'Queue & ring group members', mount: mountMembers },
     { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
     { id: 'phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
+    { id: 'rps', icon: 'refresh', title: 'Phone RPS', mount: mountRps },
     { id: 'blf', icon: 'grid', title: 'BLF keys', mount: mountBlf },
     { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
     { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
