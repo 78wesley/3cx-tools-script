@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.9.1
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, BLF key editor and copier, outbound rules manager and tester, department holidays
+// @version      3.10.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, phones per router phone, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.9.1';
+  const VERSION = '3.10.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -276,6 +276,7 @@
     calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
     grid: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>',
     phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+    share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>',
     refresh: '<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>',
   };
   const icon = (name, size = 20) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -424,6 +425,14 @@
     .tx-warn{color:var(--tx-warn)}
     .tx-foot .tx-wait{display:flex;align-items:center;gap:6px;margin:0;font-weight:400;font-size:13px;color:var(--tx-muted);white-space:nowrap}
     #tx-overlay .tx-wait select{height:30px;padding:4px 6px}
+
+    /* Router phones (a header row per router, its phones below) */
+    .tx-list .tx-r.tx-grp{background:var(--tx-bg-alt);cursor:pointer;user-select:none;border-top:1px solid var(--tx-border)}
+    .tx-list .tx-r.tx-grp:hover{background:var(--tx-hover)}
+    .tx-list .tx-r.tx-grp > div{grid-column:1/-1;display:flex!important;gap:10px;align-items:center}
+    .tx-grp .tx-tw{width:12px;color:var(--tx-muted);flex:none}
+    .tx-grp .tx-gr{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--tx-muted)}
+    .tx-grp .tx-gn{flex:none;color:var(--tx-muted)}
 
     /* BLF keys */
     .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}
@@ -2631,6 +2640,10 @@
       mac: String(r.MAC || ''),
       online: x.Online,
       prov: r.ProvType === 'SBC' && sbc ? `SBC: ${sbc}` : r.ProvType || '',
+      provType: r.ProvType || '',
+      sbcName: r.SbcName || '',
+      sbcLabel: sbc || '',
+      router: r.IsRouter === true,
       capable: r.RpsCapable === true,
       expires: t > Date.UTC(2000, 0, 1) ? t : null, // earlier is an empty date (.NET writes 0001-01-01)
     };
@@ -2902,6 +2915,146 @@
     load();
     // Closing the tool stops a run, so no requests go on without a window
     return { isDirty: () => busy, destroy: () => { closed = true; stopping = true; } };
+  }
+
+  // =====================================================================
+  // Tool: Router phones (which phones are behind which router phone or SBC; read only)
+  // =====================================================================
+  // From SipDevices, like Phone RPS. A phone behind a router phone or an SBC has ProvType SBC, and the SbcName and
+  // SbcDisplayName of that router; for a router phone the display name reads "<model> (<extension>)". The router
+  // phone itself has IsRouter. It goes to the group with its own SbcName, else to the group whose display name ends in
+  // its extension, else to the group of another row of the same phone. A group without a router phone is an SBC that
+  // is not a phone, or a router phone that could not be matched.
+  function routerGroups(devices) {
+    const groups = new Map(); // key -> { key, label, routers, phones }
+    const group = (key, label) => groups.get(key) || groups.set(key, { key, label, routers: [], phones: [] }).get(key);
+    for (const d of devices) if (d.provType === 'SBC' && !d.router) group(d.sbcName || d.sbcLabel || '?', d.sbcLabel || 'Unknown router').phones.push(d);
+    for (const d of devices.filter((x) => x.router)) {
+      const all = [...groups.values()];
+      (all.find((g) => d.sbcName && g.key === d.sbcName)
+        || all.find((g) => /\((\d+)\)\s*$/.exec(g.label)?.[1] === d.number)
+        || all.find((g) => d.mac && g.routers.some((r) => r.mac === d.mac))
+        || group('router:' + d.key, `${d.model} (${d.number})`)).routers.push(d);
+    }
+    const inGroup = new Set([...groups.values()].flatMap((g) => [...g.routers, ...g.phones]));
+    return { groups: [...groups.values()].sort((a, b) => cmp(a.label, b.label)), rest: devices.filter((d) => !inGroup.has(d)) };
+  }
+
+  function mountRouters(root) {
+    root.innerHTML = `
+      <div class="tx-top">
+        <label>Search<input data-r="search" placeholder="router, number, name, model, MAC" style="width:250px"></label>
+        <label>Department<select data-r="dept"><option value="">All departments</option></select></label>
+        <label>Online
+          <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
+        </label>
+        <label>Show
+          <select data-r="show"><option value="routers">Routers and their phones</option><option value="all">Also phones not behind a router</option></select>
+        </label>
+      </div>
+      <div class="tx-tools">
+        <button data-r="expand">Expand all</button>
+        <button data-r="collapse">Collapse all</button>
+        <span class="tx-muted" style="margin-left:6px">Click a router to show or hide its phones</span>
+        <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
+      </div>
+      <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-scroll tx-list" data-r="list"></div>
+      <div class="tx-foot">
+        <span data-r="status" class="tx-status"></span><span class="sp"></span>
+        <button data-r="reload">Reload</button>
+      </div>`;
+    const $ = refs(root);
+    const status = (m) => { $('status').textContent = m; };
+    let data = { groups: [], rest: [] };
+    let feats = {};
+    let collapsed = new Set(); // group keys; '' is the group of phones not behind a router
+
+    const deptName = (d) => d.depts.map((g) => g.name).join(', ');
+    const text = (d) => [d.number, d.name, deptName(d), d.model, d.agent, d.mac].join(' ').toLowerCase();
+    const dot = (d) => (typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '');
+
+    async function load() {
+      status('Loading phones...');
+      try {
+        const rows = await firstWorking(SIP_DEVICES);
+        const devices = rows.map(sipDevice);
+        data = routerGroups(devices);
+        feats = {
+          registrar: rows.some((x) => x.Registrar),
+          depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)),
+          online: rows.some((x) => typeof x.Online === 'boolean'),
+        };
+        const keep = $('dept').value;
+        $('dept').innerHTML = '<option value="">All departments</option>' + [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))]
+          .sort((a, b) => cmp(a[1], b[1])).map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+        $('dept').value = keep;
+        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+        for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
+          $(el).disabled = !feats[k];
+          $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
+        }
+        const note = rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '';
+        $('note').textContent = note;
+        $('note').style.display = note ? 'block' : 'none';
+        render();
+        const behind = data.groups.reduce((n, g) => n + g.phones.length, 0);
+        status(`${plural(data.groups.length, 'router')} with ${plural(behind, 'phone')} behind them. ${plural(data.rest.length, 'phone')} not behind a router.`);
+      } catch (e) {
+        status('Error: ' + e.message);
+      }
+    }
+
+    function render() {
+      const q = $('search').value.trim().toLowerCase();
+      const prefix = /^\d+x+$/i.test(q) ? q.replace(/x/gi, '') : null; // "1xx" => number prefix
+      const dept = $('dept').value, online = $('online').value;
+      const hit = (d) => (prefix !== null ? d.number.startsWith(prefix) : q.split(/\s+/).every((w) => text(d).includes(w)));
+      const keep = (d) => (!dept || d.depts.some((g) => g.id === dept)) && (!online || d.online === (online === 'on'));
+      const list = [...data.groups];
+      if ($('show').value === 'all' && data.rest.length) list.push({ key: '', label: 'Not behind a router', routers: [], phones: data.rest, rest: true });
+      let html = '', groupsShown = 0, phonesShown = 0;
+      for (const g of list) {
+        // Searching for a router shows all its phones; otherwise only the phones that match
+        const groupHit = !q || (!g.rest && (g.routers.some(hit) || (prefix === null && q.split(/\s+/).every((w) => g.label.toLowerCase().includes(w)))));
+        const phones = g.phones.filter((d) => keep(d) && (groupHit || hit(d))).sort((a, b) => cmp(a.number, b.number));
+        if (!phones.length && !(groupHit && !dept && !online)) continue;
+        groupsShown += g.rest ? 0 : 1;
+        phonesShown += phones.length;
+        const open = !collapsed.has(g.key);
+        const on = g.phones.filter((d) => d.online === true).length;
+        const router = g.routers.map((r) => `${dot(r)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
+        const about = g.rest ? '' : router ? `Router phone: ${router}`
+          : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
+        html += `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div>
+            <span class="tx-tw">${open ? '▾' : '▸'}</span><b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
+            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${phones.length < g.phones.length ? ` · ${phones.length} shown` : ''}</span></div></div>`;
+        if (!open) continue;
+        html += phones.map((d) => `<div class="tx-r"><div></div><div>${dot(d)}<b>${esc(d.number)}</b></div><div title="${esc(d.name)}">${esc(d.name)}</div>
+          <div title="${esc(deptName(d))}">${esc(deptName(d))}</div><div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div></div>`).join('')
+          || `<div class="tx-empty" style="padding:6px 10px 6px 38px">${g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.'}</div>`;
+      }
+      const el = $('list');
+      el.style.setProperty('--cols', '28px 80px minmax(150px,1.2fr) minmax(110px,.8fr) minmax(130px,1fr) 125px');
+      el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Phone</div><div>MAC address</div></div>' +
+        (html || `<div class="tx-empty">${data.groups.length ? 'No routers match the filters.' : 'No router phones, and no phones behind a router or SBC.'}</div>`);
+      $('counts').textContent = `${plural(groupsShown, 'router')} · ${plural(phonesShown, 'phone')} shown`;
+    }
+
+    $('list').addEventListener('click', (e) => {
+      const g = e.target.closest('.tx-grp');
+      if (!g) return;
+      collapsed.has(g.dataset.g) ? collapsed.delete(g.dataset.g) : collapsed.add(g.dataset.g);
+      render();
+    });
+    $('search').oninput = render;
+    for (const r of ['dept', 'online', 'show']) $(r).onchange = render;
+    $('expand').onclick = () => { collapsed.clear(); render(); };
+    $('collapse').onclick = () => { collapsed = new Set(['', ...data.groups.map((g) => g.key)]); render(); };
+    $('reload').onclick = load;
+
+    load();
+    return { isDirty: () => false };
   }
 
   // =====================================================================
@@ -3369,6 +3522,7 @@
     { id: 'memberships', icon: 'list', title: 'User memberships', mount: mountMemberships },
     { id: 'phones', icon: 'phone', title: 'Phone settings', mount: mountPhones },
     { id: 'rps', icon: 'refresh', title: 'Phone RPS', mount: mountRps },
+    { id: 'routers', icon: 'share', title: 'Router phones', mount: mountRouters },
     { id: 'blf', icon: 'grid', title: 'BLF keys', mount: mountBlf },
     { id: 'outbound', icon: 'out', title: 'Outbound rules', mount: mountOutbound },
     { id: 'tester', icon: 'check', title: 'Outbound rule tester', mount: mountTester },
