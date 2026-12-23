@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      3.10.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, phones per router phone, BLF key editor and copier, outbound rules manager and tester, department holidays
+// @version      3.11.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, phone settings, bulk RPS resend, phones per router phone with moving them to another router, BLF key editor and copier, outbound rules manager and tester, department holidays
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '3.10.0';
+  const VERSION = '3.11.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -2918,23 +2918,35 @@
   }
 
   // =====================================================================
-  // Tool: Router phones (which phones are behind which router phone or SBC; read only)
+  // Tool: Router phones (which phones are behind which router phone or SBC; move phones to another router)
   // =====================================================================
   // From SipDevices, like Phone RPS. A phone behind a router phone or an SBC has ProvType SBC, and the SbcName and
   // SbcDisplayName of that router; for a router phone the display name reads "<model> (<extension>)". The router
   // phone itself has IsRouter. It goes to the group with its own SbcName, else to the group whose display name ends in
   // its extension, else to the group of another row of the same phone. A group without a router phone is an SBC that
-  // is not a phone, or a router phone that could not be matched.
-  function routerGroups(devices) {
-    const groups = new Map(); // key -> { key, label, routers, phones }
-    const group = (key, label) => groups.get(key) || groups.set(key, { key, label, routers: [], phones: [] }).get(key);
-    for (const d of devices) if (d.provType === 'SBC' && !d.router) group(d.sbcName || d.sbcLabel || '?', d.sbcLabel || 'Unknown router').phones.push(d);
+  // is not a phone, or a router phone that could not be matched. Sbcs (only Name and DisplayName), if this 3CX has
+  // it, adds the routers that no phone is behind yet.
+  // Moving a phone sets Settings.SbcName of the phone in Users.Phones to the SbcName of the new router. As in Phone
+  // settings, the user's whole phone list goes back; then the tool reads it again to check that 3CX kept the change.
+  const SBC_QUERY = '/Sbcs?$select=Name,DisplayName';
+  const macKey = (m) => String(m || '').replace(/[^0-9a-f]/gi, '').toUpperCase();
+
+  function routerGroups(devices, sbcs = []) {
+    const groups = new Map(); // key -> { key, label, sbc: its SbcName or '', routers, phones }
+    const group = (key, label, sbc) => {
+      if (!groups.has(key)) groups.set(key, { key, label, sbc: '', routers: [], phones: [] });
+      const g = groups.get(key);
+      g.sbc = g.sbc || sbc || '';
+      return g;
+    };
+    for (const s of sbcs) if (s.Name) group(s.Name, s.DisplayName || s.Name, s.Name);
+    for (const d of devices) if (d.provType === 'SBC' && !d.router) group(d.sbcName || d.sbcLabel || '?', d.sbcLabel || 'Unknown router', d.sbcName).phones.push(d);
     for (const d of devices.filter((x) => x.router)) {
       const all = [...groups.values()];
       (all.find((g) => d.sbcName && g.key === d.sbcName)
         || all.find((g) => /\((\d+)\)\s*$/.exec(g.label)?.[1] === d.number)
         || all.find((g) => d.mac && g.routers.some((r) => r.mac === d.mac))
-        || group('router:' + d.key, `${d.model} (${d.number})`)).routers.push(d);
+        || group(d.sbcName || 'router:' + d.key, `${d.model} (${d.number})`, d.sbcName)).routers.push(d);
     }
     const inGroup = new Set([...groups.values()].flatMap((g) => [...g.routers, ...g.phones]));
     return { groups: [...groups.values()].sort((a, b) => cmp(a.label, b.label)), rest: devices.filter((d) => !inGroup.has(d)) };
@@ -2955,10 +2967,14 @@
       <div class="tx-tools">
         <button data-r="expand">Expand all</button>
         <button data-r="collapse">Collapse all</button>
-        <span class="tx-muted" style="margin-left:6px">Click a router to show or hide its phones</span>
+        <span class="tx-sep"></span>
+        <button data-r="move">Move to router</button>
+        <button data-r="selnone">Uncheck all</button>
+        <span class="tx-muted" style="margin-left:6px">Click a router to fold it, tick phones to move them</span>
         <span class="sp"></span><span data-r="counts" class="tx-muted"></span>
       </div>
       <div class="tx-note" data-r="note" style="display:none"></div>
+      <div class="tx-panel" data-r="panel" style="display:none"></div>
       <div class="tx-scroll tx-list" data-r="list"></div>
       <div class="tx-foot">
         <span data-r="status" class="tx-status"></span><span class="sp"></span>
@@ -2966,38 +2982,55 @@
       </div>`;
     const $ = refs(root);
     const status = (m) => { $('status').textContent = m; };
+    let devices = [];
     let data = { groups: [], rest: [] };
     let feats = {};
-    let collapsed = new Set(); // group keys; '' is the group of phones not behind a router
+    let collapsed = new Set();  // group keys; '' is the group of phones not behind a router
+    let selected = new Set();   // device keys of phones behind a router
+    let shownPhones = [];       // phones with a checkbox, in screen order (for shift-click)
+    let shownByGroup = new Map();
+    let lastIdx = null;
+    let busy = false;
+    let closed = false;
 
     const deptName = (d) => d.depts.map((g) => g.name).join(', ');
     const text = (d) => [d.number, d.name, deptName(d), d.model, d.agent, d.mac].join(' ').toLowerCase();
     const dot = (d) => (typeof d.online === 'boolean' ? `<span class="tx-dot ${d.online ? 'on' : ''}" title="${d.online ? 'Online' : 'Offline'}"></span>` : '');
+    const lines = (items, line, max = 15) => items.slice(0, max).map(line).join('\n') + (items.length > max ? `\n…and ${items.length - max} more` : '');
+    const movable = () => data.groups.flatMap((g) => g.phones);
+    const selPhones = () => movable().filter((d) => selected.has(d.key));
+
+    // Read the phones from 3CX and show them; throws when 3CX can't be read
+    async function refresh() {
+      const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), getAll(SBC_QUERY).catch(() => [])]);
+      devices = rows.map(sipDevice);
+      data = routerGroups(devices, sbcs);
+      feats = {
+        registrar: rows.some((x) => x.Registrar),
+        depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)),
+        online: rows.some((x) => typeof x.Online === 'boolean'),
+      };
+      selected = new Set([...selected].filter((k) => movable().some((d) => d.key === k)));
+      lastIdx = null;
+      const keep = $('dept').value;
+      $('dept').innerHTML = '<option value="">All departments</option>' + [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))]
+        .sort((a, b) => cmp(a[1], b[1])).map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
+      $('dept').value = keep;
+      if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
+      for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
+        $(el).disabled = !feats[k];
+        $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
+      }
+      const note = rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '';
+      $('note').textContent = note;
+      $('note').style.display = note ? 'block' : 'none';
+      render();
+    }
 
     async function load() {
       status('Loading phones...');
       try {
-        const rows = await firstWorking(SIP_DEVICES);
-        const devices = rows.map(sipDevice);
-        data = routerGroups(devices);
-        feats = {
-          registrar: rows.some((x) => x.Registrar),
-          depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)),
-          online: rows.some((x) => typeof x.Online === 'boolean'),
-        };
-        const keep = $('dept').value;
-        $('dept').innerHTML = '<option value="">All departments</option>' + [...new Map(devices.flatMap((d) => d.depts).map((g) => [g.id, g.name]))]
-          .sort((a, b) => cmp(a[1], b[1])).map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
-        $('dept').value = keep;
-        if ($('dept').selectedIndex < 0) $('dept').selectedIndex = 0;
-        for (const [k, el] of [['depts', 'dept'], ['online', 'online']]) {
-          $(el).disabled = !feats[k];
-          $(el).title = feats[k] ? '' : 'Not available on this 3CX version';
-        }
-        const note = rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '';
-        $('note').textContent = note;
-        $('note').style.display = note ? 'block' : 'none';
-        render();
+        await refresh();
         const behind = data.groups.reduce((n, g) => n + g.phones.length, 0);
         status(`${plural(data.groups.length, 'router')} with ${plural(behind, 'phone')} behind them. ${plural(data.rest.length, 'phone')} not behind a router.`);
       } catch (e) {
@@ -3014,6 +3047,8 @@
       const list = [...data.groups];
       if ($('show').value === 'all' && data.rest.length) list.push({ key: '', label: 'Not behind a router', routers: [], phones: data.rest, rest: true });
       let html = '', groupsShown = 0, phonesShown = 0;
+      shownPhones = [];
+      shownByGroup = new Map();
       for (const g of list) {
         // Searching for a router shows all its phones; otherwise only the phones that match
         const groupHit = !q || (!g.rest && (g.routers.some(hit) || (prefix === null && q.split(/\s+/).every((w) => g.label.toLowerCase().includes(w)))));
@@ -3021,40 +3056,182 @@
         if (!phones.length && !(groupHit && !dept && !online)) continue;
         groupsShown += g.rest ? 0 : 1;
         phonesShown += phones.length;
+        if (!g.rest) shownByGroup.set(g.key, phones);
         const open = !collapsed.has(g.key);
         const on = g.phones.filter((d) => d.online === true).length;
+        const nsel = phones.filter((d) => selected.has(d.key)).length;
+        const box = !g.rest && phones.length ? `<input type="checkbox" data-gsel="${esc(g.key)}" title="Tick all shown phones of this router" ${nsel === phones.length ? 'checked' : ''}${nsel && nsel < phones.length ? ' data-some' : ''}>` : '';
         const router = g.routers.map((r) => `${dot(r)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
         const about = g.rest ? '' : router ? `Router phone: ${router}`
           : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
         html += `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div>
-            <span class="tx-tw">${open ? '▾' : '▸'}</span><b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
+            <span class="tx-tw">${open ? '▾' : '▸'}</span>${box}<b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
             <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${phones.length < g.phones.length ? ` · ${phones.length} shown` : ''}</span></div></div>`;
         if (!open) continue;
-        html += phones.map((d) => `<div class="tx-r"><div></div><div>${dot(d)}<b>${esc(d.number)}</b></div><div title="${esc(d.name)}">${esc(d.name)}</div>
-          <div title="${esc(deptName(d))}">${esc(deptName(d))}</div><div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div></div>`).join('')
-          || `<div class="tx-empty" style="padding:6px 10px 6px 38px">${g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.'}</div>`;
+        if (!g.rest) shownPhones.push(...phones);
+        html += phones.map((d) => {
+          const s = !g.rest && selected.has(d.key);
+          return `<div class="tx-r ${g.rest ? '' : 'tx-row'} ${s ? 'sel' : ''}" data-k="${esc(d.key)}"><div>${g.rest ? '' : `<input type="checkbox" tabindex="-1" ${s ? 'checked' : ''}>`}</div>
+            <div>${dot(d)}<b>${esc(d.number)}</b></div><div title="${esc(d.name)}">${esc(d.name)}</div>
+            <div title="${esc(deptName(d))}">${esc(deptName(d))}</div><div title="${esc(d.agent || d.model)}">${esc(d.model)}</div><div>${esc(d.mac)}</div></div>`;
+        }).join('') || `<div class="tx-empty" style="padding:6px 10px 6px 38px">${g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.'}</div>`;
       }
       const el = $('list');
-      el.style.setProperty('--cols', '28px 80px minmax(150px,1.2fr) minmax(110px,.8fr) minmax(130px,1fr) 125px');
+      el.style.setProperty('--cols', '38px 80px minmax(150px,1.2fr) minmax(110px,.8fr) minmax(130px,1fr) 125px');
       el.innerHTML = '<div class="tx-r tx-h"><div></div><div>Number</div><div>Name</div><div>Department</div><div>Phone</div><div>MAC address</div></div>' +
         (html || `<div class="tx-empty">${data.groups.length ? 'No routers match the filters.' : 'No router phones, and no phones behind a router or SBC.'}</div>`);
-      $('counts').textContent = `${plural(groupsShown, 'router')} · ${plural(phonesShown, 'phone')} shown`;
+      el.querySelectorAll('[data-some]').forEach((x) => { x.indeterminate = true; });
+      const n = selPhones().length;
+      $('counts').textContent = `${plural(groupsShown, 'router')} · ${plural(phonesShown, 'phone')} shown · ${n} selected`;
+      $('move').textContent = n ? `Move ${plural(n, 'phone')} to router` : 'Move to router';
+      $('move').disabled = !n || busy;
+      for (const r of ['selnone', 'reload', 'expand', 'collapse']) $(r).disabled = busy;
     }
 
+    // --- Move phones to another router ---
+    function showPanel(html) {
+      const p = $('panel');
+      p.innerHTML = html;
+      p.style.display = 'block';
+      return (name) => p.querySelector(`[data-p="${name}"]`);
+    }
+    const hidePanel = () => { $('panel').style.display = 'none'; $('panel').innerHTML = ''; };
+
+    function openMove() {
+      const sel = selPhones();
+      if (!sel.length || busy) return;
+      const targets = data.groups.filter((g) => g.sbc); // routers whose SbcName is known
+      const from = new Set(sel.map((d) => d.sbcName));
+      const P = showPanel(`
+        <div class="tx-panel-h">Move ${plural(sel.length, 'phone')} to another router</div>
+        <div class="tx-prow"><label>New router
+          <select data-p="target" class="tx-wide">${targets.map((g) => `<option value="${esc(g.sbc)}">${esc(g.label)}${g.routers[0] ? ` – ${esc(g.routers[0].name)}` : ''}${from.has(g.sbc) ? (from.size === 1 ? ' (their router now)' : ' (router of some of them now)') : ''}</option>`).join('')
+            || '<option value="">No router with a known name</option>'}</select></label></div>
+        <label class="tx-inline"><input type="checkbox" data-p="reprov"> Reprovision the phones afterwards, so they use the new router right away. Phones may restart, which ends calls in progress.</label>
+        <div class="tx-muted" style="margin-top:8px">A phone reaches 3CX through the router phone on its own network, so move phones only to the router of the network they are on.</div>
+        <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary" ${targets.length ? '' : 'disabled'}>Move</button><button data-p="cancel">Cancel</button></div>`);
+      const other = targets.find((g) => !from.has(g.sbc));
+      if (other) P('target').value = other.sbc;
+      P('cancel').onclick = hidePanel;
+      P('go').onclick = () => move(sel, targets.find((g) => g.sbc === P('target').value), P('reprov').checked);
+    }
+
+    async function move(sel, tg, reprov) {
+      if (!tg) return;
+      // One entry per phone; ids: the extensions it has a row for, the selected one first
+      const todo = [...new Map(sel.map((d) => [macKey(d.mac) || d.key, d])).values()].map((d) => ({
+        ...d, ids: [...new Set([d.userId, ...devices.filter((x) => macKey(x.mac) && macKey(x.mac) === macKey(d.mac)).map((x) => x.userId)])].filter((x) => x != null),
+      }));
+      const already = todo.filter((d) => d.sbcName === tg.sbc);
+      const go = todo.filter((d) => d.sbcName !== tg.sbc);
+      if (!go.length) return alert(`${already.length === 1 ? 'This phone is' : 'These phones are'} already behind ${tg.label}.`);
+      if (!confirm(`Move ${plural(go.length, 'phone')} to ${tg.label}?\n\n` + lines(go, (d) => `${d.number} ${d.name}, ${d.model}, ${d.mac} (now: ${d.sbcLabel || d.sbcName})`) +
+        (already.length ? `\n\n${plural(already.length, 'phone')} already behind it ${already.length === 1 ? 'is' : 'are'} left as ${already.length === 1 ? 'it is' : 'they are'}.` : '') +
+        (reprov ? '\n\nAfterwards the phones are reprovisioned. Some restart, which ends calls in progress.' : ''))) return;
+      busy = true;
+      hidePanel();
+      render();
+      const moved = [], errors = [];
+      for (let i = 0; i < go.length && !closed; i++) {
+        const d = go[i];
+        status(`Moving ${i + 1}/${go.length}: ${d.number} ${d.model} (${d.mac})`);
+        let error = `not found among the phones of ${d.ids.length > 1 ? 'its extensions' : 'extension ' + d.number} in 3CX`;
+        for (const id of d.ids) {
+          try {
+            // Read again, so changes made elsewhere in the meantime are kept
+            const fresh = stripOdata(await api(`/Users(${id})?$select=Id&$expand=Phones`));
+            const p = (fresh?.Phones || []).find((x) => macKey(x.MacAddress) === macKey(d.mac));
+            if (!p) continue;
+            const s = p.Settings;
+            if (!s || !('SbcName' in s)) error = '3CX did not return the router of this phone (Settings.SbcName), so it was left alone';
+            else if ('ProvisionType' in s && String(s.ProvisionType).toUpperCase() !== 'SBC') error = `3CX provisions this phone with "${s.ProvisionType}", not through a router, so it was left alone`;
+            else {
+              s.SbcName = tg.sbc;
+              // The user's whole phone list goes back: a phone left out could be removed from the user
+              await api(`/Users(${id})`, { method: 'PATCH', body: JSON.stringify({ Id: id, Phones: fresh.Phones }) });
+              moved.push({ d, id, mac: p.MacAddress || d.mac });
+              error = '';
+            }
+          } catch (e) { error = e.message; }
+          break;
+        }
+        if (error) errors.push(`${d.number} ${d.model} (${d.mac}): ${error}`);
+      }
+      // Check what 3CX has now, not what was sent
+      const kept = [];
+      for (const m of moved) {
+        if (closed) break;
+        status(`Checking ${m.d.number} ${m.d.model}...`);
+        try {
+          const fresh = stripOdata(await api(`/Users(${m.id})?$select=Id&$expand=Phones`));
+          if ((fresh?.Phones || []).find((x) => macKey(x.MacAddress) === macKey(m.d.mac))?.Settings?.SbcName === tg.sbc) kept.push(m);
+          else errors.push(`${m.d.number} ${m.d.model} (${m.d.mac}): 3CX did not keep the new router`);
+        } catch (e) { errors.push(`${m.d.number} ${m.d.model} (${m.d.mac}): ${e.message}`); }
+      }
+      let reprovOk = 0;
+      if (reprov) {
+        for (const m of kept) {
+          if (closed) break;
+          status(`Reprovisioning ${m.d.number} ${m.d.model}...`);
+          try { await api('/Users/Pbx.ReprovisionPhone', { method: 'POST', body: JSON.stringify({ mac: m.mac }) }); reprovOk++; }
+          catch (e) { errors.push(`${m.d.number} ${m.d.model}: reprovision failed: ${e.message}`); }
+        }
+      }
+      busy = false;
+      if (closed) return;
+      // The phones that moved are done; the others stay selected
+      const done = new Set(kept.map((m) => macKey(m.d.mac)));
+      selected = new Set([...selected].filter((k) => !done.has(macKey(devices.find((d) => d.key === k)?.mac))));
+      status('Loading phones...');
+      let readError = '';
+      try { await refresh(); } catch (e) { readError = e.message; render(); }
+      const listed = kept.filter((m) => devices.some((d) => macKey(d.mac) === macKey(m.d.mac) && d.sbcName === tg.sbc)).length;
+      status(`${kept.length} of ${plural(go.length, 'phone')} now have ${tg.label} as their router in 3CX.` +
+        (already.length ? ` ${plural(already.length, 'phone')} already had it.` : '') +
+        (!kept.length ? '' : reprov ? ` Reprovisioned ${reprovOk} of them.` : ' The phones use it after they are provisioned again: use Reprovision in Phone settings to do that now.') +
+        (readError ? `\nThe list could not be read again (${readError}): Reload to see the phones under their new router.`
+          : listed < kept.length ? `\n${plural(kept.length - listed, 'phone')} still ${kept.length - listed === 1 ? 'shows' : 'show'} under the old router in the list. Reload later.` : '') +
+        (errors.length ? '\n' + errors.join('\n') : ''));
+    }
+
+    // --- Interaction ---
     $('list').addEventListener('click', (e) => {
+      if (busy) return;
+      const gs = e.target.closest('[data-gsel]');
+      if (gs) {
+        const list = shownByGroup.get(gs.dataset.gsel) || [];
+        const on = !list.every((d) => selected.has(d.key));
+        list.forEach((d) => (on ? selected.add(d.key) : selected.delete(d.key)));
+        lastIdx = null;
+        hidePanel(); // an open form belongs to the previous selection
+        return render();
+      }
       const g = e.target.closest('.tx-grp');
-      if (!g) return;
-      collapsed.has(g.dataset.g) ? collapsed.delete(g.dataset.g) : collapsed.add(g.dataset.g);
+      if (g) {
+        collapsed.has(g.dataset.g) ? collapsed.delete(g.dataset.g) : collapsed.add(g.dataset.g);
+        lastIdx = null;
+        return render();
+      }
+      const row = e.target.closest('.tx-row');
+      if (!row) return;
+      const idx = shownPhones.findIndex((d) => d.key === row.dataset.k);
+      const on = !selected.has(row.dataset.k);
+      const [a, b] = e.shiftKey && lastIdx !== null && lastIdx < shownPhones.length ? [Math.min(lastIdx, idx), Math.max(lastIdx, idx)] : [idx, idx];
+      for (let i = a; i <= b; i++) on ? selected.add(shownPhones[i].key) : selected.delete(shownPhones[i].key);
+      lastIdx = idx;
+      hidePanel();
       render();
     });
-    $('search').oninput = render;
-    for (const r of ['dept', 'online', 'show']) $(r).onchange = render;
-    $('expand').onclick = () => { collapsed.clear(); render(); };
-    $('collapse').onclick = () => { collapsed = new Set(['', ...data.groups.map((g) => g.key)]); render(); };
-    $('reload').onclick = load;
+    $('search').oninput = () => { lastIdx = null; render(); };
+    for (const r of ['dept', 'online', 'show']) $(r).onchange = () => { lastIdx = null; render(); };
+    $('expand').onclick = () => { collapsed.clear(); lastIdx = null; render(); };
+    $('collapse').onclick = () => { collapsed = new Set(['', ...data.groups.map((g) => g.key)]); lastIdx = null; render(); };
+    $('move').onclick = openMove;
+    $('selnone').onclick = () => { selected.clear(); hidePanel(); render(); };
+    $('reload').onclick = () => { hidePanel(); load(); };
 
     load();
-    return { isDirty: () => false };
+    return { isDirty: () => busy, destroy: () => { closed = true; } };
   }
 
   // =====================================================================
