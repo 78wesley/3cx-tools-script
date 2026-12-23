@@ -2,6 +2,15 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.6.0 – 2026-12-23
+
+### Changed
+- The tools are grouped per thing, with every action on its page:
+  - **Users** (was Edit users) also has **Renumber** and **Delete unused**.
+  - **Call handling** (was Queue & ring group settings) has queues, ring groups and now digital receptionists, with **Change setting**, **Copy settings**, **Duplicate**, **Renumber** and **Delete unused**. The agents or members count opens them in Queue & ring group members.
+  - **Renumber extensions** is no longer a separate tool, and **Where is it used** is back to finding places and **Replace**.
+- **Renumber** asks for the new numbers in one form that shows each old and new number and any problem, instead of a plan column in the list.
+
 ## 4.5.0 – 2026-12-23
 
 ### Added
