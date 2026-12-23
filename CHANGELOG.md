@@ -2,6 +2,15 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.4.0 – 2026-12-23
+
+### Added
+- **Renumber extensions**: also queues, ring groups and digital receptionists, picked under **Type**. It works the same way as for users: a new one is created with the settings, agents, members or keys of the old one, every place is pointed to it, and the old one is deleted last.
+- **Renumber extensions**: duplicate queues, ring groups and digital receptionists with a new number and name, with or without their agents or members. **Undo last change** deletes the copy again.
+
+### Changed
+- **Renumber extensions** asks before you leave it with a plan that hasn't run.
+
 ## 4.3.0 – 2026-12-23
 
 ### Added

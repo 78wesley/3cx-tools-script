@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.3.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.4.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.3.0';
+  const VERSION = '4.4.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -6785,6 +6785,8 @@
   // gone and they cannot clash. Creating first means that nothing is lost when a step fails: the old user is still there.
   // There is no undo: to go back, renumber again. Users are done in an order that frees a number before it is taken
   // again (101 → 102 after 102 → 103); a circle (101 ↔ 102) needs a free number in between.
+  // Queues, ring groups and digital receptionists go the same way, without phones and logins (POST and DELETE of
+  // Queues, RingGroups, Receptionists). They can also be duplicated: a copy with a new number and name.
   const RENUMBER_FORMAT = '3cx-tools/renumber-backup';
   // Fields a new user does not get from the old one at first: lists that are set later, and logins that must be unique
   const RENUMBER_LATER = ['Id', 'Phones', 'ForwardingProfiles', 'ForwardingExceptions', 'Blfs', 'EmailAddress', 'AccessPassword', 'AuthID', 'AuthPassword',
@@ -6823,21 +6825,76 @@
     }
     throw last;
   }
-  // POST Users; a field 3CX refuses (named in a 400) is left out and the request sent again. Resolves the fields left out
-  async function createUser(body) {
+  // POST to an entity set; a field 3CX refuses (named in a 400) is left out and the request sent again, unless it is one of
+  // keep. Resolves the fields left out
+  async function createEntity(set, body, keep) {
     const dropped = [];
     for (let i = 0; i <= 20; i++) {
-      try { await api('/Users', { method: 'POST', body: JSON.stringify(body) }); return dropped; } catch (e) {
+      try { await api(`/${set}`, { method: 'POST', body: JSON.stringify(body) }); return dropped; } catch (e) {
         const reply = String(e.message).split(' -> ').slice(1).join(' -> ');
         if (!/^400/.test(reply)) throw e;
-        const quoted = [...reply.matchAll(/['"]([A-Za-z0-9_]+)['"]/g)].map((m) => m[1]), keys = Object.keys(body).filter((k) => !MUST_KEEP.includes(k));
+        const quoted = [...reply.matchAll(/['"]([A-Za-z0-9_]+)['"]/g)].map((m) => m[1]), keys = Object.keys(body).filter((k) => !keep.includes(k));
         const bad = keys.find((k) => quoted.includes(k)) || keys.find((k) => new RegExp(`\\b${k}\\b`).test(reply));
         if (!bad) throw e;
         delete body[bad];
         dropped.push(bad);
       }
     }
-    throw new Error('3CX refused the new user');
+    throw new Error(`3CX refused the new ${set === 'Users' ? 'user' : 'one'}`);
+  }
+  async function createUser(body) { return createEntity('Users', body, MUST_KEEP); }
+
+  // Queues, ring groups and digital receptionists. lists: the lists in it, and how each item is sent back; src: the
+  // source of the references engine; peer: its type among the extensions
+  const RENUMBER_KINDS = {
+    user: { label: 'Users', one: 'user', Kind: 'User' },
+    queue: { label: 'Queues', one: 'queue', Kind: 'Queue', set: 'Queues', src: 'queues', peer: 'Queue', count: 'Agents', listQuery: 'Agents($select=Number)',
+      lists: { Agents: (m) => ({ Number: m.Number, SkillGroup: m.SkillGroup || '1' }), Managers: (m) => ({ Number: m.Number }) }, members: ['Agents', 'Managers'] },
+    ringgroup: { label: 'Ring groups', one: 'ring group', Kind: 'Ring group', set: 'RingGroups', src: 'ringGroups', peer: 'RingGroup', count: 'Members', listQuery: 'Members($select=Number)',
+      lists: { Members: (m) => ({ Number: m.Number }) }, members: ['Members'] },
+    ivr: { label: 'Digital receptionists', one: 'digital receptionist', Kind: 'Digital receptionist', set: 'Receptionists', src: 'ivrs', peer: 'IVR', count: 'Forwards', listQuery: 'Forwards',
+      lists: { Forwards: ({ Id, ...f }) => f }, members: [] },
+  };
+  const ENTITY_KEEP = ['Number', 'Name'];
+  const entityByNumber = async (set, n) => (await getAll(`/${set}?$filter=Number eq '${String(n).replace(/'/g, "''")}'&$select=Id,Number,Name`)).map(stripOdata)[0] || null;
+  // The whole queue, ring group or digital receptionist, with its lists and departments
+  async function readFullEntity(K, id) {
+    const lists = Object.keys(K.lists).join(',');
+    let last;
+    for (const ex of [`${lists},Groups`, lists, '']) {
+      try { return stripOdata(await api(`/${K.set}(${id})${ex ? `?$expand=${ex}` : ''}`)); } catch (e) { last = e; if (!/-> 400/.test(e.message)) throw e; }
+    }
+    throw last;
+  }
+  // Every number in a queue, ring group or digital receptionist that is in the map becomes the new one: destinations, and
+  // the keys and timeouts of a digital receptionist
+  function mapEntity(o, map, peers) {
+    const out = mapNumbers(o, map, peers);
+    const n = (v) => (map.has(String(v ?? '')) ? map.get(String(v)) : v);
+    if (Array.isArray(out.Forwards)) out.Forwards = out.Forwards.map((f) => (IVR_NUMBERED.has(f.ForwardType) ? { ...f, ForwardDN: n(f.ForwardDN) } : f));
+    for (const k of ['TimeoutForwardDN', 'InvalidKeyForwardDN']) if (k in out) out[k] = n(out[k]);
+    return out;
+  }
+  // The body to create a copy of it: without its id, the lists as 3CX takes them, the departments as roles. members: also
+  // the agents or members
+  function entityBody(K, full, number, members = true) {
+    const body = Object.fromEntries(Object.entries(full).filter(([k]) => k !== 'Id' && !k.includes('@odata')));
+    body.Number = number;
+    for (const [f, clean] of Object.entries(K.lists)) {
+      if (!members && K.members.includes(f)) delete body[f];
+      else if (Array.isArray(full[f])) body[f] = full[f].map(clean);
+    }
+    if (Array.isArray(full.Groups)) body.Groups = full.Groups.filter((g) => !isHiddenDept(g.Name)).map((g) => ({ GroupId: g.GroupId, ...(g.Rights?.RoleName ? { Rights: { RoleName: g.Rights.RoleName } } : {}) }));
+    return body;
+  }
+  // Create it; a list 3CX left out of the new one is sent again. Resolves { id, dropped }
+  async function createCopy(K, body) {
+    const dropped = await createEntity(K.set, { ...body }, ENTITY_KEEP);
+    const made = await entityByNumber(K.set, body.Number);
+    if (!made) throw new Error(`3CX accepted it, but ${body.Number} was not found afterwards`);
+    const again = Object.keys(K.lists).filter((f) => dropped.includes(f) && Array.isArray(body[f]));
+    if (again.length) await api(`/${K.set}(${made.Id})`, patchOf(made.Id, Object.fromEntries(again.map((f) => [f, body[f]]))));
+    return { id: made.Id, dropped: dropped.filter((f) => !again.includes(f)) };
   }
   // The order to do the users in: a user whose new number is another user's old number comes after that user
   function renumberOrder(items) {
@@ -6852,19 +6909,26 @@
   function mountRenumber(root, ctx) {
     const kit = toolKit(root, ctx, {
       ticks: true, filters: ['search', 'dept', 'filter'],
-      top: `${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}`,
-      tools: '<button data-r="numbers">New numbers</button><button data-r="unplan">Leave out of the plan</button>',
+      top: `<label>Type<select data-r="kind">${options(Object.entries(RENUMBER_KINDS).map(([k, x]) => [k, x.label]))}</select></label>
+        ${SEARCH_FILTER('number, name, 1xx')}${DEPT_FILTER}${SHOW_FILTER()}`,
+      tools: '<button data-r="numbers">New numbers</button><button data-r="unplan">Leave out of the plan</button><span class="tx-sep" data-r="dupsep"></span><button data-r="dup">Duplicate</button>',
       foot: '<button data-r="run" class="tx-primary">Renumber</button>',
-      render: () => render(), load: (fresh) => load(fresh),
+      render: () => render(), load: (fresh) => load(fresh), dirty: () => plan.size > 0,
       buttons: () => {
         $('numbers').disabled = !selected.size;
         $('unplan').disabled = ![...selected].some((k) => plan.has(users.find((u) => u.key === k)?.Number));
         $('run').disabled = !plan.size;
-        $('run').textContent = plan.size ? `Renumber ${plural(plan.size, 'user')}` : 'Renumber';
+        $('run').textContent = plan.size ? `Renumber ${plural(plan.size, K().one)}` : 'Renumber';
+        $('dup').style.display = $('dupsep').style.display = kind === 'user' ? 'none' : '';
+        $('dup').disabled = !selected.size;
+        kit.able('dept', kind === 'user');
       },
     });
     const { $, status } = kit;
-    let users = [], peers = new Map();
+    let kind = RENUMBER_KINDS[kit.stored('kind')] ? kit.stored('kind') : 'user';
+    $('kind').value = kind;
+    const K = () => RENUMBER_KINDS[kind];
+    let users = [], peers = new Map(); // users: the users, or the queues, ring groups or digital receptionists
     let plan = new Map();      // old number -> new number
     let selected = new Set();
 
@@ -6884,31 +6948,42 @@
       return '';
     }
 
-    const L = kit.list({
-      selected: () => selected, key: (u) => u.key, csv: 'renumber', empty: 'No users match the filters.',
-      cols: [
-        { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
-        { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (u) => u.name },
-        { id: 'Dept', label: 'Department', w: 'minmax(120px,1fr)', val: deptNames },
-        { id: 'New', label: 'New number', w: '110px', val: (u) => plan.get(u.Number) || '', cls: (u) => (plan.has(u.Number) ? 'tx-chg' : '') },
-        { id: 'Problem', label: 'Problem', w: 'minmax(200px,1.4fr)', val: (u) => planProblem(u.Number), cls: () => 'tx-no' },
-      ],
-    });
+    const L = kit.list({ selected: () => selected, key: (u) => u.key, csv: 'renumber', empty: () => `No ${K().label.toLowerCase()} match the filters.`, cols: [] });
+    const columns = () => [
+      { id: 'Number', label: 'Number', w: '80px', val: (u) => u.Number, html: (u) => `<b>${esc(u.Number)}</b>` },
+      { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (u) => u.name },
+      kind === 'user' ? { id: 'Dept', label: 'Department', w: 'minmax(120px,1fr)', val: deptNames }
+        : { id: 'Members', label: { queue: 'Agents', ringgroup: 'Members', ivr: 'Keys' }[kind], w: '90px', val: (u) => u.members },
+      { id: 'New', label: 'New number', w: '110px', val: (u) => plan.get(u.Number) || '', cls: (u) => (plan.has(u.Number) ? 'tx-chg' : '') },
+      { id: 'Problem', label: 'Problem', w: 'minmax(200px,1.4fr)', val: (u) => planProblem(u.Number), cls: () => 'tx-no' },
+    ];
+    L.cols = columns();
 
     async function load(fresh = false) {
       kit.hidePanel();
-      status('Loading users...');
+      const want = kind, k = K();
+      status(`Loading ${k.label.toLowerCase()}...`);
       try {
-        const [list, p] = await Promise.all([loadUserList(userQueries('Id')), loadPeers()]);
-        if (kit.closed) return '';
-        users = list.users.map((u) => ({ ...u, key: String(u.id) }));
-        peers = p;
-        kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
+        if (want === 'user') {
+          const [list, p] = await Promise.all([loadUserList(userQueries('Id')), loadPeers()]);
+          if (kit.closed || kind !== want) return '';
+          users = list.users.map((u) => ({ ...u, key: String(u.id) }));
+          peers = p;
+          kit.fill('dept', options(list.depts.map((d) => [d.id, d.name]), 'All departments'));
+        } else {
+          const q = (ex) => `/${k.set}?$select=Id,Number,Name${ex ? `&$expand=${ex}` : ''}&$orderby=Number`;
+          const [list, p] = await Promise.all([firstWorking([q(k.listQuery), q('')]), loadPeers()]);
+          if (kit.closed || kind !== want) return '';
+          users = list.map((x) => ({ key: String(x.Id), id: x.Id, Number: String(x.Number ?? ''), name: x.Name || '', members: (x[k.count] || []).length, depts: [] }));
+          peers = p;
+        }
         if (fresh) plan = new Map();
         for (const o of [...plan.keys()]) if (!users.some((u) => u.Number === o)) plan.delete(o);
-        selected = new Set([...selected].filter((k) => users.some((u) => u.key === k)));
+        selected = new Set([...selected].filter((x) => users.some((u) => u.key === x)));
+        L.cols = columns();
         render();
-        status('Tick the users to renumber and click New numbers. Then click Renumber.');
+        status(want === 'user' ? 'Tick the users to renumber and click New numbers. Then click Renumber.'
+          : `Tick the ${k.label.toLowerCase()} to renumber and click New numbers, then Renumber. Or tick some and click Duplicate.`);
         return '';
       } catch (e) {
         status('Error: ' + errorText(e));
@@ -6917,14 +6992,14 @@
     }
 
     function render() {
-      const match = kit.matcher($('search').value), f = $('filter').value, dept = $('dept').value;
+      const match = kit.matcher($('search').value), f = $('filter').value, dept = kind === 'user' ? $('dept').value : '';
       L.draw(users.filter((u) => match(u.Number, () => `${u.Number} ${u.name}`) && (!dept || u.depts.some((d) => d.id === dept)) && (f !== 'sel' || selected.has(u.key))), users.length);
     }
 
     $('numbers').onclick = () => {
       const sel = users.filter((u) => selected.has(u.key));
       const P = kit.panel(`
-        <div class="tx-panel-h">New numbers for ${plural(sel.length, 'user')}</div>
+        <div class="tx-panel-h">New numbers for ${plural(sel.length, K().one)}</div>
         <div class="tx-prow">
           <label>How<select data-p="how"><option value="prefix">Other first digits (1xx becomes 2xx)</option><option value="add">Add or subtract</option><option value="list">A list: old and new number per line</option></select></label>
           <label data-p="w-prefix">First digits<span class="tx-dest"><input data-p="from" placeholder="1" style="width:70px"> become <input data-p="to" placeholder="2" style="width:70px"></span></label>
@@ -6947,8 +7022,8 @@
         P('w-add').style.display = how === 'add' ? '' : 'none';
         P('list').style.display = how === 'list' ? '' : 'none';
         const p = pairs(), unknown = p.filter(([o]) => !users.some((u) => u.Number === o));
-        P('info').textContent = `${plural(p.length - unknown.length, 'user')}${p[0] ? `, such as ${p[0][0]} → ${p[0][1] || '?'}` : ''}.${unknown.length ? ` Not a user: ${unknown.map(([o]) => o).slice(0, 8).join(', ')}.` : ''}` +
-          (how === 'prefix' && sel.some((u) => !u.Number.startsWith(P('from').value.trim())) ? ' Ticked users whose number does not start with these digits are left out.' : '');
+        P('info').textContent = `${plural(p.length - unknown.length, K().one)}${p[0] ? `, such as ${p[0][0]} → ${p[0][1] || '?'}` : ''}.${unknown.length ? ` Not a ${K().one}: ${unknown.map(([o]) => o).slice(0, 8).join(', ')}.` : ''}` +
+          (how === 'prefix' && sel.some((u) => !u.Number.startsWith(P('from').value.trim())) ? ` Ticked ${K().label.toLowerCase()} whose number does not start with these digits are left out.` : '');
       };
       for (const n of ['how', 'from', 'to', 'add', 'list']) P(n).addEventListener('input', sync);
       P('how').onchange = sync;
@@ -6959,7 +7034,7 @@
         kit.hidePanel();
         render();
         const bad = [...plan.keys()].filter(planProblem);
-        status(`${plural(plan.size, 'user')} in the plan.${bad.length ? ` ${plural(bad.length, 'problem')} to solve first: see the Problem column.` : ' Click Renumber next.'}`);
+        status(`${plural(plan.size, K().one)} in the plan.${bad.length ? ` ${plural(bad.length, 'problem')} to solve first: see the Problem column.` : ' Click Renumber next.'}`);
       };
       sync();
     };
@@ -6969,6 +7044,7 @@
       const bad = [...plan.keys()].filter(planProblem);
       if (bad.length) return tell('Solve the problems first', bad.map((o) => `${o} → ${plan.get(o)}: ${planProblem(o)}`).join('\n'));
       if (!plan.size || kit.busy) return;
+      if (kind !== 'user') return runEntities();
       const P = kit.panel(`
         <div class="tx-panel-h">Renumber ${plural(plan.size, 'user')}</div>
         <label class="tx-inline"><input type="checkbox" data-p="keep" checked> Keep the same logins: phones and the 3CX app keep working with the same passwords</label>
@@ -7115,6 +7191,159 @@
       return notes.length ? { state: 'warn', text: `${text}. ${notes.join('; ')}` } : { text };
     }
 
+    // --- Type: users, queues, ring groups or digital receptionists ---
+    $('kind').onchange = async () => {
+      if (plan.size && !(await kit.discardOk())) { $('kind').value = kind; return; }
+      kind = $('kind').value;
+      kit.store({ kind });
+      plan = new Map();
+      selected = new Set();
+      users = [];
+      kit.hideResults();
+      load(true);
+    };
+
+    // --- Renumber queues, ring groups or digital receptionists: create the new one, move the places, delete the old ---
+    async function runEntities() {
+      const k = K(), map = new Map(plan);
+      kit.begin();
+      status(`Reading the ${k.label.toLowerCase()} and every place that points to them...`);
+      let refs, items;
+      try {
+        refs = await loadRefs();
+        const ids = new Set(users.filter((u) => map.has(u.Number)).map((u) => u.id));
+        items = [];
+        for (const u of users.filter((x) => map.has(x.Number))) {
+          const old = u.Number, full = await readFullEntity(k, u.id);
+          const all = refs.places.filter((p) => p.number === old && p.kind !== 'cover');
+          // A place inside one that is renumbered too is in its copy already
+          items.push({ id: u.id, old, new: map.get(old), name: u.name, full, info: all.filter((p) => p.kind === 'info'),
+            places: all.filter((p) => p.kind !== 'info' && !(p.src === k.src && ids.has(p.id))) });
+        }
+      } catch (e) {
+        kit.end();
+        return status('Error: ' + errorText(e));
+      }
+      kit.end();
+      if (kit.closed) return;
+      items = renumberOrder(items);
+      status('Check every change in the preview.');
+      const info = items.flatMap((x) => x.info.map((p) => `${p.owner} · ${p.what} (${p.why})`));
+      const rows = items.flatMap((x) => {
+        const L1 = `${x.old} → ${x.new}`;
+        return [[L1, `${k.Kind} ${x.new} ${x.name}`, `New ${k.one}`, '', `created with the settings of ${x.old}`],
+          ...x.places.map((p) => [L1, p.owner, p.what, x.old, x.new]),
+          [L1, `${k.Kind} ${x.old} ${x.name}`, `Old ${k.one}`, 'exists', 'deleted']];
+      });
+      if (!(await preview({
+        title: `Renumber ${plural(items.length, k.one)}`, head: ['Number', 'Place', 'What', 'Now', 'New'], action: 'Renumber', danger: true, file: 'renumber', rows,
+        warn: ['Undo is not possible: to go back, renumber again from the new to the old numbers.',
+          `Statistics and call history stay with the old ${k.one}${kind === 'queue' ? ', and the agents are logged in to the new queue as they are to all queues' : ''}.`,
+          info.length && `Not changed: ${info.join('; ')}.`],
+      }))) return status('Nothing was renumbered.');
+      const made = []; // copies made in this run, to point them to the numbers that are done later
+      await kit.batch({
+        title: 'Renumber', items, noun: k.one, verb: 'Renumbering', done: 'renumbered', rest: 'The others were left as they are; see the results.',
+        label: (it) => `${it.old} → ${it.new} ${it.name}`, key: (it) => String(it.id),
+        fn: (it) => renumberEntity(k, it, items, refs, made),
+        after: (results) => results.forEach((r) => { if (r.item.deleted) plan.delete(r.item.old); }),
+      });
+    }
+
+    async function renumberEntity(k, it, items, refs, made) {
+      const { old, full } = it, to = it.new, say = (m) => status(`${old} → ${to}: ${m}`), notes = [];
+      // Numbers of the plan that exist already: the ones done, and this one itself
+      const done = new Map([[old, to], ...items.filter((x) => x.made).map((x) => [x.old, x.new])]);
+      // 1. The new one (or the one an earlier run made)
+      say(`creating the new ${k.one}...`);
+      let id, dropped = [];
+      const there = await entityByNumber(k.set, to);
+      if (there && there.Name !== full.Name) throw new Error(`${to} exists`);
+      if (there) id = there.Id;
+      else ({ id, dropped } = await createCopy(k, mapEntity(entityBody(k, full, to), done, refs.cx.peers)));
+      it.made = true;
+      refs.cx.peers.set(to, { id, number: to, name: it.name, type: k.peer });
+      // Copies made before point to this one's old number: now to the new one
+      for (const m of made) {
+        try {
+          const cur = await readFullEntity(k, m.id), next = mapEntity(cur, new Map([[old, to]]), refs.cx.peers);
+          const fields = Object.keys(next).filter((f) => f !== 'Groups' && JSON.stringify(next[f]) !== JSON.stringify(cur[f]));
+          const body = Object.fromEntries(fields.map((f) => [f, k.lists[f] && Array.isArray(next[f]) ? next[f].map(k.lists[f]) : next[f]]));
+          if (fields.length) await api(`/${k.set}(${m.id})`, patchOf(m.id, body));
+        } catch (e) { notes.push(`${m.number} still points to ${old}: ${errorText(e)}`); }
+      }
+      made.push({ id, number: to });
+      // 2. Every place that points to the old number
+      say(`moving ${plural(it.places.length, 'place')}...`);
+      let placesDone = 0, placesBad = 0;
+      for (const item of refItems(it.places.map((p) => ({ place: p, from: old, to })))) {
+        try {
+          const r = await refRun(item, { add() {} }, refs.cx, null);
+          if (r.state && r.state !== 'ok') { placesBad++; notes.push(`${item.label}: ${r.text}`); } else placesDone += item.changes.length;
+        } catch (e) { placesBad++; notes.push(`${item.label}: ${errorText(e)}`); }
+      }
+      // 3. The old one, only when all went well
+      if (placesBad) return { state: 'warn', text: `${old} is still there, because ${plural(placesBad, 'place')} did not change. ${notes.join('; ')}` };
+      say(`deleting ${old}...`);
+      try { await api(`/${k.set}(${it.id})`, { method: 'DELETE' }); } catch (e) { return { state: 'warn', text: `${old} is still there: 3CX did not delete it (${errorText(e)}). ${notes.join('; ')}`.trim() }; }
+      it.deleted = true;
+      const text = `${to} created, ${plural(placesDone, 'place')}, ${old} deleted${dropped.length ? `; left out: ${dropped.join(', ')}` : ''}`;
+      return notes.length ? { state: 'warn', text: `${text}. ${notes.join('; ')}` } : { text };
+    }
+
+    // --- Duplicate queues, ring groups or digital receptionists: a copy with a new number and name ---
+    $('dup').onclick = () => {
+      const k = K(), sel = users.filter((u) => selected.has(u.key));
+      if (!sel.length || kind === 'user') return;
+      // The first free number above each one, that no other copy takes
+      const taken = new Set(peers.keys()), free = (n) => {
+        let x = Number(n);
+        do x++; while (taken.has(String(x).padStart(n.length, '0')));
+        const v = String(x).padStart(n.length, '0');
+        taken.add(v);
+        return v;
+      };
+      const P = kit.panel(`
+        <div class="tx-panel-h">Duplicate ${plural(sel.length, k.one)}</div>
+        <div class="tx-me" style="grid-template-columns:minmax(200px,auto) 120px minmax(220px,1fr);max-width:820px">
+          <span class="tx-muted">Copy of</span><span class="tx-muted">New number</span><span class="tx-muted">New name</span>
+          ${sel.map((u, i) => `<span>${esc(u.Number)} ${esc(u.name)}</span><input data-p="num${i}" value="${esc(/^\d+$/.test(u.Number) ? free(u.Number) : '')}"><input data-p="name${i}" value="${esc(`${u.name} (copy)`)}">`).join('')}
+        </div>
+        ${k.members.length ? `<label class="tx-inline" style="margin-top:8px"><input type="checkbox" data-p="members" checked> Also copy the ${kind === 'queue' ? 'agents and managers' : 'members'}</label>`
+          : '<div class="tx-muted" style="margin-top:8px">The keys of the menu are copied too.</div>'}
+        <div class="tx-muted" style="margin-top:4px">All other settings are copied as they are. Nothing points to the copies yet.</div>
+        <div class="tx-no" data-p="err" style="margin:6px 0"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Duplicate</button><button data-p="cancel">Cancel</button></div>`);
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = async () => {
+        const copies = sel.map((u, i) => ({ from: u, to: P('num' + i).value.trim(), name: P('name' + i).value.trim() }));
+        const why = copies.map((c) => (!/^\d+$/.test(c.to) ? `${c.from.Number}: enter a number` : peers.has(c.to) ? `${c.to} exists: ${peerText(peers.get(c.to))}`
+          : copies.filter((x) => x.to === c.to).length > 1 ? `${c.to}: twice` : !c.name ? `${c.from.Number}: enter a name` : '')).filter(Boolean);
+        if (why.length) { P('err').textContent = why.join('; '); return; }
+        const members = P('members') ? P('members').checked : true;
+        if (!(await preview({
+          title: `Duplicate ${plural(copies.length, k.one)}`, head: ['Number', 'Name', 'New number', 'New name'], action: 'Duplicate', file: 'duplicate',
+          note: `All settings are copied${k.members.length ? (members ? `, with the ${kind === 'queue' ? 'agents and managers' : 'members'}` : `, without the ${kind === 'queue' ? 'agents and managers' : 'members'}`) : ', with the keys'}.`,
+          rows: copies.map((c) => [c.from.Number, c.from.name, c.to, c.name]),
+        }))) return;
+        await kit.batch({
+          title: `Duplicate ${k.label.toLowerCase()}`, items: copies, noun: k.one, verb: 'Copying', done: 'created', label: (c) => `${c.from.Number} ${c.from.name} → ${c.to}`, key: (c) => c.from.key,
+          fn: async (c, undo) => {
+            const full = await readFullEntity(k, c.from.id), body = entityBody(k, full, c.to, members);
+            body.Name = c.name;
+            const { id, dropped } = await createCopy(k, body);
+            undo.add({ key: c.from.key, label: `${c.to} ${c.name}`, rows: [[`${k.Kind} ${c.to}`, 'created', 'deleted']], fn: async () => {
+              const now = await entityByNumber(k.set, c.to);
+              if (!now || now.Id !== id) throw new Error('changed in 3CX after this run, so it is left as it is');
+              await api(`/${k.set}(${id})`, { method: 'DELETE' });
+            } });
+            return { text: `${c.to} ${c.name} created${dropped.length ? `; left out: ${dropped.join(', ')}` : ''}` };
+          },
+          after: () => selected.clear(),
+        });
+      };
+    };
+
     load();
     return kit.handle();
   }
@@ -7137,7 +7366,7 @@
     { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf,
       about: 'Edit the phone keys of a user, or copy them to others', words: 'buttons speed dial parking' },
     { id: 'renumber', group: 'Users', icon: 'shuffle', title: 'Renumber extensions', mount: mountRenumber,
-      about: 'Give users new numbers, and move everything that points to them', words: 'change number migrate move' },
+      about: 'New numbers for users, queues, ring groups and menus; copy queues, ring groups and menus', words: 'change number migrate move duplicate copy clone queue ring group receptionist' },
     { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones,
       about: 'Language, time zone, ring tone and more; reprovision', words: 'transfer screensaver backlight led date format' },
     { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware,
