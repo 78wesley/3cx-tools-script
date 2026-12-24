@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.10.0
+// @version      4.10.1
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules and emergency numbers manager, outbound rule tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
@@ -27,7 +27,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.10.0';
+  const VERSION = '4.10.1';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -3086,14 +3086,6 @@
   // Only the reply after " -> " counts: the path holds ids that could look like 429
   const tooManyRequests = (error) => /\b429\b|too many requests|rate.?limit/i.test(String(error).split(' -> ').slice(1).join(' -> '));
 
-  // The address of a phone on its own network. 3CX gives IpAddress, and InterfaceLink to the web page of the phone. For a
-  // phone that 3CX sees from outside, IpAddress may be a public address: then a private one in the link is the better answer.
-  const isPrivateIp = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(ip);
-  function phoneIp(r) {
-    const found = [r.IpAddress, r.InterfaceLink].map((v) => /\b\d{1,3}(?:\.\d{1,3}){3}\b/.exec(v || '')?.[0]).filter((ip) => ip && !/^(127\.|0\.)/.test(ip));
-    const v6 = String(r.IpAddress || '').trim();
-    return found.find(isPrivateIp) || found[0] || (/^[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*$/i.test(v6) && !/^::1?$/.test(v6) ? v6 : '');
-  }
   function sipDevice(x, i) {
     const r = x.Registrar || {}, dn = x.DN || {};
     const sbc = r.SbcDisplayName || r.SbcName;
@@ -3108,7 +3100,6 @@
       model: [r.Vendor, r.Model].filter(Boolean).join(' ') || r.UserAgent || 'Phone',
       agent: r.UserAgent || '',
       mac: String(r.MAC || ''),
-      ip: phoneIp(r),
       online: x.Online,
       prov: r.ProvType === 'SBC' && sbc ? `SBC: ${sbc}` : r.ProvType || '',
       provType: r.ProvType || '',
@@ -3360,9 +3351,42 @@
   const PROV_LABELS = { LOCALLAN: 'Local LAN', REMOTEEXT: 'Remote (STUN)', REMOTESTUN: 'Remote (STUN)', SBC: 'Router / SBC' };
   const provLabel = (v) => PROV_LABELS[String(v || '').toUpperCase()] || v || '';
 
-  // The local address of a router: what its SBC reports, else that of the router phone
-  const routerIp = (g) => g.info?.LocalIPv4 || [...new Set(g.routers.map((r) => r.ip).filter(Boolean))].join(', ');
+  // --- Local addresses ---
+  // Registrar has IpAddress and InterfaceLink, but for a phone behind an SBC both are 127.0.0.1: the end of the tunnel. What
+  // 3CX saw when it detected the phone (DeviceInfos, one or more per MAC address) has its own address then: NetworkPath is
+  // "10.0.0.95:5059 via SBC <name>", and Parameters has "contact=sip:...@10.0.0.95:5059; fw_ver=...; sbc_ip=10.0.0.37:5060",
+  // where sbc_ip is the router on that network. Only those two parts of Parameters are read: a firmware version such as
+  // 124.87.0.20 looks like an address too.
+  const DEVICE_INFOS = ['$select=MAC,SbcName,NetworkAddress,NetworkPath,InterfaceLink,Parameters,DetectedAt&', ''].map((x) => `/DeviceInfos?${x}$orderby=DetectedAt desc`);
+  const IPV4 = '\\d{1,3}(?:\\.\\d{1,3}){3}';
+  const isPrivateIp = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(ip);
   const PUBLIC_IP = 'Not a private address, so probably the public address 3CX sees';
+  // The first address in a text, unless it is this computer itself (127.x) or empty (0.0.0.0)
+  const ipIn = (text, re = new RegExp(`\\b(${IPV4})\\b`)) => { const ip = re.exec(String(text ?? ''))?.[1] || ''; return /^(127|0)\./.test(ip) ? '' : ip; };
+  const contactIp = (x) => ipIn(x.Parameters, new RegExp(`\\bcontact="?<?sips?:(?:[^;@]*@)?(${IPV4})`, 'i'));
+  const sbcIp = (x) => ipIn(x.Parameters, new RegExp(`\\bsbc_ip=(${IPV4})`, 'i'));
+  const seenIps = (x) => [contactIp(x), ipIn(String(x.NetworkPath ?? '').split(/\svia\s/i)[0]), ipIn(x.NetworkAddress), ipIn(x.InterfaceLink)].filter(Boolean);
+  // The newest of DeviceInfos that has an address: phones by MAC address, and routers (sbc_ip) by SbcName
+  function seenDevices(infos) {
+    const phones = new Map(), routers = new Map();
+    for (const x of [...infos].sort((a, b) => (Date.parse(b.DetectedAt) || 0) - (Date.parse(a.DetectedAt) || 0))) {
+      const mac = macKey(x.MAC), router = sbcIp(x);
+      if (mac && !phones.has(mac) && seenIps(x).length) phones.set(mac, x);
+      if (router && x.SbcName && !routers.has(x.SbcName)) routers.set(x.SbcName, router);
+    }
+    return { phones, routers };
+  }
+  // The address of a phone on its own network, and when 3CX saw it if it does not come from the registration. A private
+  // address goes first: for a phone that 3CX sees from outside, the others may be its public one.
+  function phoneIp(r, seen) {
+    const now = [ipIn(r.IpAddress), ipIn(r.InterfaceLink)].filter(Boolean), then = seen ? seenIps(seen) : [];
+    const ip = now.find(isPrivateIp) || then.find(isPrivateIp) || now[0] || then[0];
+    if (ip) return { ip, ipSeen: now.includes(ip) ? null : seen.DetectedAt || null };
+    const v6 = String(r.IpAddress || '').trim();
+    return { ip: /^[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*$/i.test(v6) && !/^::1?$/.test(v6) ? v6 : '', ipSeen: null };
+  }
+  // The local address of a router: what its SBC reports, else what its phones connect to, else that of the router phone
+  const routerIp = (g) => ipIn(g.info?.LocalIPv4) || g.sbcIp || [...new Set(g.routers.map((r) => r.ip).filter(Boolean))].join(', ');
 
   function routerGroups(devices, sbcs = []) {
     const groups = new Map(); // key -> { key, label, sbc: its SbcName or '', routers, phones }
@@ -3415,6 +3439,7 @@
 
     const text = (d) => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, d.ip, provLabel(d.provType)].join(' ');
     const isPublic = (ip) => !!ip && !ip.split(', ').some(isPrivateIp);
+    const ipTitle = (ip, seen) => (!ip ? '' : [ip, isPublic(ip) && PUBLIC_IP, seen && `Seen by 3CX on ${new Date(seen).toLocaleString()}`].filter(Boolean).join('. '));
     const ipHtml = (ip) => (isPublic(ip) ? `<span class="tx-faint">${esc(ip)} (public)</span>` : esc(ip));
     // Phones not behind a router can be moved too, but only while they are shown
     const movable = () => [...data.groups.flatMap((g) => g.phones), ...($('show').value === 'all' ? data.rest : [])].filter(canMove);
@@ -3436,7 +3461,7 @@
         { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
         { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
         { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
-        { id: 'Ip', label: 'Local IP', w: 'minmax(125px,.6fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => (isPublic(d.ip) ? `${d.ip}. ${PUBLIC_IP}` : d.ip) },
+        { id: 'Ip', label: 'Local IP', w: 'minmax(125px,.6fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => ipTitle(d.ip, d.ipSeen) },
         { id: 'Prov', label: 'Provisioning', w: '110px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
       ],
     });
@@ -3444,15 +3469,18 @@
     async function load() {
       status('Loading phones...');
       try {
-        const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), firstWorking(SBC_QUERIES).catch(() => [])]);
-        devices = rows.map(sipDevice);
+        const [rows, sbcs, infos] = await Promise.all([firstWorking(SIP_DEVICES), firstWorking(SBC_QUERIES).catch(() => []), firstWorking(DEVICE_INFOS).catch(() => null)]);
+        const seen = seenDevices(infos || []);
+        devices = rows.map((x, i) => { const d = sipDevice(x, i); return { ...d, ...phoneIp(x.Registrar || {}, seen.phones.get(macKey(d.mac))) }; });
         data = routerGroups(devices, sbcs);
+        for (const g of data.groups) g.sbcIp = seen.routers.get(g.sbc) || '';
         feats = { registrar: rows.some((x) => x.Registrar), depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)), online: rows.some((x) => typeof x.Online === 'boolean') };
         selected = new Set([...selected].filter((k) => movable().some((d) => d.key === k)));
         kit.fill('dept', deptOptions(devices));
         kit.able('dept', feats.depts);
         kit.able('online', feats.online);
-        kit.note(rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '');
+        kit.note(rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.'
+          : !infos && devices.some((d) => !d.ip) ? '3CX did not give the detected phones (DeviceInfos), so the local IP of phones behind a router may be missing.' : '');
         render();
         const behind = data.groups.reduce((n, g) => n + g.phones.length, 0), known = data.groups.filter((g) => sbcUp(g.info) !== null);
         const down = known.filter((g) => !sbcUp(g.info)).length;
@@ -3488,7 +3516,7 @@
         const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info), ip = g.rest ? '' : routerIp(g);
         const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
         groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
-          cell: { id: 'Ip', html: ipHtml(ip), title: !ip ? '' : isPublic(ip) ? `${ip}. ${PUBLIC_IP}` : `Local IP of the router: ${ip}` },
+          cell: { id: 'Ip', html: ipHtml(ip), title: ip && `Router: ${ipTitle(ip)}` },
           html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
             <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
             ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
@@ -3516,7 +3544,7 @@
         ['Calls now', c.Calls],
         ['CPU', c.Cpu], ['Memory', c.Memory], ['Disk', c.Disk],
         ['UDP', typeof c.UdpActive === 'boolean' ? (c.UdpActive ? 'Active' : 'Not active') : ''],
-        ['Public IP', s.PublicIP], ['Local IP', s.LocalIPv4 || routerIp(g)], ['Version', s.Version],
+        ['Public IP', s.PublicIP], ['Local IP', routerIp({ ...g, info: s })], ['Version', s.Version],
         ['Router phone', g.routers.map((r) => `${r.number} ${r.name} · ${r.model} · ${r.mac}`).join('\n')],
         ['Name in 3CX', s.Name],
         ['Provisioning link', s.ProvisionLink, 'copy'],
