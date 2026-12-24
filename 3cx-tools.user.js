@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.9.0
+// @version      4.10.0
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules and emergency numbers manager, outbound rule tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
@@ -27,7 +27,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.9.0';
+  const VERSION = '4.10.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -874,13 +874,16 @@
       const groupHtml = (g) => {
         const open = !folded.has(g.key), ticks = selected ? g.rows.filter(can) : [], on = ticks.filter((r) => selected().has(String(key(r)))).length;
         const box = ticks.length ? `<input type="checkbox" data-gsel title="Tick all shown rows below" ${on === ticks.length ? 'checked' : ''}${on && on < ticks.length ? ' data-some' : ''}>` : '';
-        return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div></div>` +
+        // The grid line where the column of g.cell starts: the header text ends there, and the cell runs to the end of the row
+        const line = g.cell ? L.cols.findIndex((c) => c.id === g.cell.id) + (selected ? 2 : 1) : 0;
+        return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div${line ? ` style="grid-column:1/${line}"` : ''}><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div>` +
+          `${line ? `<div style="grid-column:${line}/-1" title="${esc(g.cell.title || '')}">${g.cell.html}</div>` : ''}</div>` +
           (open ? g.rows.map(rowHtml).join('') || `<div class="tx-empty tx-in">${esc(g.empty || 'Nothing here.')}</div>` : '');
       };
       const L = kit.L = {
         cols, minWidth, shown: [], // shown: the rows on screen, in order
-        // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty }], to
-        // show the rows under a header that folds
+        // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty, cell }],
+        // to show the rows under a header that folds; cell: { id, html, title } is what the header has in the column with that id
         draw(rows, count = rows.length, inGroups = null) {
           const first = L.cols[0], col = L.cols.find((c) => c.id === by && c.sort !== false) || first, d = col.id === by ? dir : 1;
           const at = new Map(rows.map((r) => [r, [col.val(r), first.val(r)]]));
@@ -3083,6 +3086,14 @@
   // Only the reply after " -> " counts: the path holds ids that could look like 429
   const tooManyRequests = (error) => /\b429\b|too many requests|rate.?limit/i.test(String(error).split(' -> ').slice(1).join(' -> '));
 
+  // The address of a phone on its own network. 3CX gives IpAddress, and InterfaceLink to the web page of the phone. For a
+  // phone that 3CX sees from outside, IpAddress may be a public address: then a private one in the link is the better answer.
+  const isPrivateIp = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(ip);
+  function phoneIp(r) {
+    const found = [r.IpAddress, r.InterfaceLink].map((v) => /\b\d{1,3}(?:\.\d{1,3}){3}\b/.exec(v || '')?.[0]).filter((ip) => ip && !/^(127\.|0\.)/.test(ip));
+    const v6 = String(r.IpAddress || '').trim();
+    return found.find(isPrivateIp) || found[0] || (/^[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*$/i.test(v6) && !/^::1?$/.test(v6) ? v6 : '');
+  }
   function sipDevice(x, i) {
     const r = x.Registrar || {}, dn = x.DN || {};
     const sbc = r.SbcDisplayName || r.SbcName;
@@ -3097,6 +3108,7 @@
       model: [r.Vendor, r.Model].filter(Boolean).join(' ') || r.UserAgent || 'Phone',
       agent: r.UserAgent || '',
       mac: String(r.MAC || ''),
+      ip: phoneIp(r),
       online: x.Online,
       prov: r.ProvType === 'SBC' && sbc ? `SBC: ${sbc}` : r.ProvType || '',
       provType: r.ProvType || '',
@@ -3348,6 +3360,10 @@
   const PROV_LABELS = { LOCALLAN: 'Local LAN', REMOTEEXT: 'Remote (STUN)', REMOTESTUN: 'Remote (STUN)', SBC: 'Router / SBC' };
   const provLabel = (v) => PROV_LABELS[String(v || '').toUpperCase()] || v || '';
 
+  // The local address of a router: what its SBC reports, else that of the router phone
+  const routerIp = (g) => g.info?.LocalIPv4 || [...new Set(g.routers.map((r) => r.ip).filter(Boolean))].join(', ');
+  const PUBLIC_IP = 'Not a private address, so probably the public address 3CX sees';
+
   function routerGroups(devices, sbcs = []) {
     const groups = new Map(); // key -> { key, label, sbc: its SbcName or '', routers, phones }
     const group = (key, label, sbc) => {
@@ -3373,7 +3389,7 @@
   function mountRouters(root, ctx) {
     const kit = toolKit(root, ctx, {
       filters: ['search', 'dept', 'online', 'show', 'filter'],
-      top: `${SEARCH_FILTER('router, number, name, model, MAC')}${DEPT_FILTER}
+      top: `${SEARCH_FILTER('router, number, name, model, MAC, IP')}${DEPT_FILTER}
         <label>Online
           <select data-r="online"><option value="">Any</option><option value="on">Online</option><option value="off">Offline</option></select>
         </label>
@@ -3397,7 +3413,9 @@
     let selected = new Set();   // device keys of phones to move (canMove)
     let shownRouters = 0;
 
-    const text = (d) => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, provLabel(d.provType)].join(' ');
+    const text = (d) => [d.number, d.name, deptNames(d), d.model, d.agent, d.mac, d.ip, provLabel(d.provType)].join(' ');
+    const isPublic = (ip) => !!ip && !ip.split(', ').some(isPrivateIp);
+    const ipHtml = (ip) => (isPublic(ip) ? `<span class="tx-faint">${esc(ip)} (public)</span>` : esc(ip));
     // Phones not behind a router can be moved too, but only while they are shown
     const movable = () => [...data.groups.flatMap((g) => g.phones), ...($('show').value === 'all' ? data.rest : [])].filter(canMove);
     const selPhones = () => movable().filter((d) => selected.has(d.key));
@@ -3410,13 +3428,15 @@
       why: (d) => (d.router ? 'A router phone' : 'No MAC address: 3CX does not provision this phone, so it cannot get a router'),
       empty: () => (data.groups.length ? 'No routers match the filters.' : 'No router phones, and no phones behind a router or SBC.'),
       counts: () => `${plural(shownRouters, 'router')} · ${plural(L.shown.length, 'phone')} shown · ${selPhones().length} selected`,
-      csvCols: [{ label: 'Router', text: (d) => (behindRouter(d) ? d.sbcLabel || d.sbcName : d.router ? 'is a router' : '') }],
+      csvCols: [{ label: 'Router', text: (d) => (behindRouter(d) ? d.sbcLabel || d.sbcName : d.router ? 'is a router' : '') },
+        { label: 'Router local IP', text: (d) => { const g = data.groups.find((x) => x.phones.includes(d)); return g ? routerIp(g) : ''; } }],
       cols: [
         { id: 'Number', label: 'Number', w: '80px', val: (d) => d.number, html: (d) => `${onlineDot(d.online)}<b>${esc(d.number)}</b>` },
         { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (d) => d.name },
         { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
         { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
         { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
+        { id: 'Ip', label: 'Local IP', w: 'minmax(125px,.6fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => (isPublic(d.ip) ? `${d.ip}. ${PUBLIC_IP}` : d.ip) },
         { id: 'Prov', label: 'Provisioning', w: '110px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
       ],
     });
@@ -3458,16 +3478,17 @@
       shownRouters = 0;
       for (const g of list) {
         // Searching for a router shows all its phones; otherwise only the phones that match
-        const groupHit = !q || (!g.rest && (g.routers.some(hit) || match('', () => g.label)));
+        const groupHit = !q || (!g.rest && (g.routers.some(hit) || match('', () => `${g.label} ${routerIp(g)}`)));
         const rows = g.phones.filter((d) => keep(d) && (groupHit || hit(d)));
         if (!rows.length && !(groupHit && !dept && !online && !onlySel)) continue;
         if (!g.rest) shownRouters++;
         const router = g.routers.map((r) => `${onlineDot(r.online)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
         const about = g.rest ? '' : router ? `Router phone: ${router}`
           : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
-        const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info);
+        const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info), ip = g.rest ? '' : routerIp(g);
         const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
         groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
+          cell: { id: 'Ip', html: ipHtml(ip), title: !ip ? '' : isPublic(ip) ? `${ip}. ${PUBLIC_IP}` : `Local IP of the router: ${ip}` },
           html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
             <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
             ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
@@ -3495,7 +3516,7 @@
         ['Calls now', c.Calls],
         ['CPU', c.Cpu], ['Memory', c.Memory], ['Disk', c.Disk],
         ['UDP', typeof c.UdpActive === 'boolean' ? (c.UdpActive ? 'Active' : 'Not active') : ''],
-        ['Public IP', s.PublicIP], ['Local IP', s.LocalIPv4], ['Version', s.Version],
+        ['Public IP', s.PublicIP], ['Local IP', s.LocalIPv4 || routerIp(g)], ['Version', s.Version],
         ['Router phone', g.routers.map((r) => `${r.number} ${r.name} · ${r.model} · ${r.mac}`).join('\n')],
         ['Name in 3CX', s.Name],
         ['Provisioning link', s.ProvisionLink, 'copy'],

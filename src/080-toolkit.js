@@ -154,13 +154,16 @@ function toolKit(root, ctx, { top = '', tools = '', foot = '', ticks = false, fi
     const groupHtml = (g) => {
       const open = !folded.has(g.key), ticks = selected ? g.rows.filter(can) : [], on = ticks.filter((r) => selected().has(String(key(r)))).length;
       const box = ticks.length ? `<input type="checkbox" data-gsel title="Tick all shown rows below" ${on === ticks.length ? 'checked' : ''}${on && on < ticks.length ? ' data-some' : ''}>` : '';
-      return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div></div>` +
+      // The grid line where the column of g.cell starts: the header text ends there, and the cell runs to the end of the row
+      const line = g.cell ? L.cols.findIndex((c) => c.id === g.cell.id) + (selected ? 2 : 1) : 0;
+      return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div${line ? ` style="grid-column:1/${line}"` : ''}><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div>` +
+        `${line ? `<div style="grid-column:${line}/-1" title="${esc(g.cell.title || '')}">${g.cell.html}</div>` : ''}</div>` +
         (open ? g.rows.map(rowHtml).join('') || `<div class="tx-empty tx-in">${esc(g.empty || 'Nothing here.')}</div>` : '');
     };
     const L = kit.L = {
       cols, minWidth, shown: [], // shown: the rows on screen, in order
-      // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty }], to
-      // show the rows under a header that folds
+      // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty, cell }],
+      // to show the rows under a header that folds; cell: { id, html, title } is what the header has in the column with that id
       draw(rows, count = rows.length, inGroups = null) {
         const first = L.cols[0], col = L.cols.find((c) => c.id === by && c.sort !== false) || first, d = col.id === by ? dir : 1;
         const at = new Map(rows.map((r) => [r, [col.val(r), first.val(r)]]));

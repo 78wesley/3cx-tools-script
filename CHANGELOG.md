@@ -2,6 +2,11 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.10.0 – 2026-12-24
+
+### Added
+- **Router phones**: a **Local IP** column with the address of each phone, and in the same column that of the router (phone) itself, also when its phones are folded. You can sort on it, search for an address, and export it. An address that is not a private one is marked *(public)*.
+
 ## 4.9.0 – 2026-12-24
 
 ### Added

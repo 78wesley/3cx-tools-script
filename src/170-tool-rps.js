@@ -21,6 +21,14 @@ const RPS_WAIT_DEFAULT = '5';
 // Only the reply after " -> " counts: the path holds ids that could look like 429
 const tooManyRequests = (error) => /\b429\b|too many requests|rate.?limit/i.test(String(error).split(' -> ').slice(1).join(' -> '));
 
+// The address of a phone on its own network. 3CX gives IpAddress, and InterfaceLink to the web page of the phone. For a
+// phone that 3CX sees from outside, IpAddress may be a public address: then a private one in the link is the better answer.
+const isPrivateIp = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe80:)/i.test(ip);
+function phoneIp(r) {
+  const found = [r.IpAddress, r.InterfaceLink].map((v) => /\b\d{1,3}(?:\.\d{1,3}){3}\b/.exec(v || '')?.[0]).filter((ip) => ip && !/^(127\.|0\.)/.test(ip));
+  const v6 = String(r.IpAddress || '').trim();
+  return found.find(isPrivateIp) || found[0] || (/^[0-9a-f]*:[0-9a-f:]*:[0-9a-f:.]*$/i.test(v6) && !/^::1?$/.test(v6) ? v6 : '');
+}
 function sipDevice(x, i) {
   const r = x.Registrar || {}, dn = x.DN || {};
   const sbc = r.SbcDisplayName || r.SbcName;
@@ -35,6 +43,7 @@ function sipDevice(x, i) {
     model: [r.Vendor, r.Model].filter(Boolean).join(' ') || r.UserAgent || 'Phone',
     agent: r.UserAgent || '',
     mac: String(r.MAC || ''),
+    ip: phoneIp(r),
     online: x.Online,
     prov: r.ProvType === 'SBC' && sbc ? `SBC: ${sbc}` : r.ProvType || '',
     provType: r.ProvType || '',
