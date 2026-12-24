@@ -2,6 +2,12 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.7.0 – 2026-12-24
+
+### Added
+- **DID numbers**: give numbers a name without going to each destination in 3CX. The **Name** column (was Rule) can be edited in place, and a column of names copied from Excel can be pasted into it. **Set name** names the ticked numbers at once, with one name or a pattern such as `{dest}` (the name of the user, queue or other destination the number goes to), `{ext}` and `{number}`. **Paste names** takes a list of numbers and names from Excel or a CSV. **Save names** shows a preview, changes only the name of each number's inbound rule, reads it back, and can be undone. A number needs a route before it can have a name.
+- **DID numbers**: **Show: Changed names**, and search also finds names.
+
 ## 4.6.1 – 2026-12-23
 
 ### Fixed

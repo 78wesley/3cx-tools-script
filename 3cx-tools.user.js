@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.6.1
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges and routing, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.7.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -25,7 +25,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.6.1';
+  const VERSION = '4.7.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -5181,13 +5181,16 @@
   }
 
   // =====================================================================
-  // Tool: DID numbers (add many numbers to a trunk, route many numbers at once)
+  // Tool: DID numbers (add many numbers to a trunk, route and name many numbers at once)
   // =====================================================================
   // A trunk lists its numbers in Trunks.DidNumbers; adding numbers sends the trunk's whole list back with the new ones
   // (PATCH Trunks). Each number is routed by an inbound rule (InboundRules: Data = the number, a destination for
   // office hours, out of office hours and holidays); DidNumbers lists every number with its rule (RoutingRule).
   // The web meeting bridge trunk is left out (see isWebMeetingTrunk).
   // Routing a number changes its rule (PATCH) or creates one (POST), shaped like the PBX's other DID rules.
+  // The name of a number is the name of its rule (RuleName). The 3CX console sets it with the pencil at the number on its
+  // destination (Pbx.SetRoutes sends it as DisplayName), and RuleName is the only field 3CX has for it, so the tool writes
+  // that (PATCH InboundRules). A number without a route has no rule, so it can only get a name once it is routed.
   // After each change the tool reads 3CX again and reports what it has.
   const TRUNK_DIDS = ['Id,Number,DidNumbers,Tags,Gateway($select=Name,TemplateFilename)', 'Id,Number,DidNumbers,Gateway($select=Name,TemplateFilename)',
     'Id,Number,DidNumbers,Gateway($select=Name)', 'Id,Number,DidNumbers,Gateway'].map((x) => '/Trunks?$select=' + x);
@@ -5223,23 +5226,39 @@
   const setTrunkDids = (id, list) => api(`/Trunks(${id})`, patchOf(id, { DidNumbers: list }));
   // The rules that route a number, as 3CX has them now
   const rulesFor = async (number) => (await getAll(`/InboundRules?$select=Id,Data&$filter=Data eq '${String(number).replace(/'/g, "''")}'`)).map(stripOdata);
+  const ruleName = (id) => entityFields(`/InboundRules(${id})`, id, '?$select=Id,RuleName');
+  // A pasted number is found by its digits: Excel drops the leading 0 of 0201234567 and the + of +31201234567
+  const didDigits = (s) => String(s ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  // Column titles of a pasted list of names, in English and Dutch (Export CSV has Number and Name)
+  const DID_HEADERS = {
+    number: ['number', 'did', 'did number', 'ddi', 'ddi number', 'phone number', 'nummer', 'did nummer', 'telefoonnummer', 'number of the did'],
+    name: ['name', 'display name', 'description', 'label', 'rule', 'rule name', 'naam', 'weergavenaam', 'omschrijving', 'beschrijving'],
+  };
+  // The first items of a list, for a line of text
+  const few = (list, n = 10) => list.slice(0, n).join(', ') + (list.length > n ? ', …' : '');
 
   function mountDids(root, ctx) {
     const kit = toolKit(root, ctx, {
       ticks: true, filters: ['search', 'trunk', 'filter'],
-      top: `${SEARCH_FILTER('number, destination')}
+      top: `${SEARCH_FILTER('number, name, destination')}
         <label>Trunk<select data-r="trunk"><option value="">All trunks</option></select></label>
         <label>Show
-          <select data-r="filter"><option value="">All numbers</option><option value="free">Without a route</option><option value="routed">With a route</option><option value="sel">Selected only</option></select>
+          <select data-r="filter"><option value="">All numbers</option><option value="free">Without a route</option><option value="routed">With a route</option><option value="changed">Changed names</option><option value="sel">Selected only</option></select>
         </label>`,
-      tools: '<button data-r="add">Add numbers</button><span class="tx-sep"></span><button data-r="assign">Route</button><button data-r="unroute">Remove route</button>',
-      render: () => render(), load,
+      tools: `<button data-r="add">Add numbers</button><span class="tx-sep"></span><button data-r="assign">Route</button><button data-r="unroute">Remove route</button>
+        <span class="tx-sep"></span><button data-r="name">Set name</button><button data-r="paste">Paste names</button><button data-r="revert">Discard changes</button>`,
+      foot: '<button data-r="save" class="tx-primary">Save names</button>',
+      render: () => render(), load: (fresh) => load(fresh), dirty: () => pending.size > 0,
       buttons: () => {
         const n = selected.size, routed = rows.filter((x) => selected.has(x.key) && x.rule?.Id != null).length;
         $('assign').textContent = n ? `Route ${plural(n, 'number')}` : 'Route';
         $('assign').disabled = !n;
         $('unroute').disabled = !routed;
+        $('name').disabled = !routed;
+        $('name').textContent = routed ? `Name ${plural(routed, 'number')}` : 'Set name';
         $('add').disabled = !trunks.length;
+        $('revert').disabled = $('save').disabled = !pending.size;
+        $('save').textContent = pending.size ? `Save ${plural(pending.size, 'name')}` : 'Save names';
       },
     });
     const { $, status } = kit;
@@ -5248,6 +5267,8 @@
     let rules = [];
     let peers = new Map();
     let selected = new Set(); // row keys
+    let pending = new Map();  // row key -> the new name, not saved yet
+    let cur = null;           // { k, edit, typed }: the row whose name has the focus; edit: typing in it
 
     const dest = (row) => destText(row.rule?.OfficeHoursDestination, peers);
     const ooo = (row) => {
@@ -5255,19 +5276,59 @@
       if (!r || !r.OutOfOfficeHoursDestination || destKey(r.OutOfOfficeHoursDestination) === destKey(r.OfficeHoursDestination)) return '';
       return destText(r.OutOfOfficeHoursDestination, peers);
     };
+
+    // --- Names ---
+    const origName = (x) => String(x.rule?.RuleName ?? '');
+    const nameOf = (x) => (pending.has(x.key) ? pending.get(x.key) : origName(x));
+    const nameLock = (x) => (x.rule?.Id == null ? 'no route yet: route it first, then it can get a name' : '');
+    const nameBad = (x) => (pending.has(x.key) && !pending.get(x.key) ? 'a name is needed' : '');
+    // Mark a new name; the name 3CX has removes the mark. Returns '' or why it can't
+    function stage(x, v) {
+      v = String(v ?? '').replace(/\s+/g, ' ').trim();
+      if (nameLock(x)) return nameLock(x);
+      if (v === origName(x)) pending.delete(x.key); else pending.set(x.key, v);
+      return '';
+    }
+    // What the destination of a number is called, for {dest}: the name of the user, queue, ..., or the external number
+    function destName(d) {
+      if (!d?.To) return '';
+      if (d.To === 'External') return String(d.External || d.Number || '');
+      if (!DEST_NUMBERED.has(d.To)) return DEST_LABEL[d.To] || d.To;
+      const n = String(d.Number ?? '');
+      return peers.get(n)?.name || d.Name || n;
+    }
+    // A name from a pattern: {dest} the name of where the number goes, {ext} its extension number, {number} the number
+    const fillName = (pattern, x) => {
+      const d = x.rule?.OfficeHoursDestination;
+      const part = { dest: destName(d), ext: DEST_NUMBERED.has(d?.To) ? String(d.Number ?? '') : '', number: x.number };
+      return String(pattern).replace(/\{(dest|ext|number)\}/gi, (_, t) => part[t.toLowerCase()]).replace(/\s+/g, ' ').trim();
+    };
+    const nameCell = (x) => {
+      if (cur?.edit && cur.k === x.key) return `<input class="tx-in" data-in="name" value="${esc(nameOf(x))}" aria-label="Name of ${esc(x.number)}">`;
+      const why = nameLock(x) || nameBad(x);
+      return `<span class="tx-cell${nameBad(x) ? ' tx-no' : ''}${cur?.k === x.key ? ' tx-cur' : ''}" data-f="name" tabindex="-1"${why ? ` title="${esc(why)}"` : ''}>${esc(nameOf(x)) || '&nbsp;'}</span>`;
+    };
+
     const L = kit.list({
-      selected: () => selected, key: (x) => x.key, csv: 'dids', onTick: kit.hidePanel,
+      selected: () => selected, key: (x) => x.key, csv: 'dids', onTick: kit.hidePanel, extra: () => (pending.size ? ` · ${pending.size} changed` : ''),
       empty: () => (rows.length ? 'No numbers match the filters.' : 'No DID numbers. Use Add numbers to add them to a trunk.'),
       cols: [
         { id: 'Number', label: 'Number', w: 'minmax(130px,.8fr)', val: (x) => x.number, html: (x) => `<b>${esc(x.number)}</b>` },
+        { id: 'Name', label: 'Name', w: 'minmax(150px,1fr)', val: nameOf, html: (x) => nameCell(x), title: () => '',
+          cls: (x) => `tx-ed${pending.has(x.key) ? ' tx-chg' : ''}${nameLock(x) ? ' tx-faint' : ''}` },
         { id: 'Trunk', label: 'Trunk', w: 'minmax(120px,.8fr)', val: (x) => x.trunk?.name || '' },
         { id: 'Dest', label: 'Goes to', w: 'minmax(180px,1.3fr)', val: (x) => (x.rule ? dest(x) : ''), html: (x) => (x.rule ? esc(dest(x)) : '<span class="tx-faint">No route</span>') },
         { id: 'Ooo', label: 'Out of office hours', w: 'minmax(150px,1fr)', val: ooo },
-        { id: 'Rule', label: 'Rule', w: 'minmax(120px,.8fr)', val: (x) => x.rule?.RuleName || '' },
       ],
+      onClick: (e, x) => {
+        const c = e.target.closest('[data-f], [data-in]');
+        if (!c || (c.dataset.f && nameLock(x))) return false; // a number without a route: the click ticks it
+        if (c.dataset.f) go(x.key, true);
+        return true;
+      },
     });
 
-    async function load() {
+    async function load(fresh = false) {
       status('Loading numbers...');
       try {
         const [t, dids, r, p] = await Promise.all([
@@ -5301,9 +5362,14 @@
         }
         rows = [...byKey.values()];
         selected = new Set([...selected].filter((k) => byKey.has(k)));
+        // Names not saved yet stay marked, unless 3CX has them by now (Reload starts afresh)
+        const keep = fresh ? [] : [...pending];
+        pending = new Map();
+        for (const [k, v] of keep) if (byKey.has(k)) stage(byKey.get(k), v);
+        if (cur && !byKey.has(cur.k)) cur = null;
         kit.fill('trunk', options(trunks.map((x) => [x.id, `${x.name} (${x.dids.length})`]), 'All trunks'));
         render();
-        status(`${plural(rows.length, 'number')} on ${plural(trunks.length, 'trunk')}, ${rows.filter((x) => !x.rule).length} without a route.`);
+        status(`${plural(rows.length, 'number')} on ${plural(trunks.length, 'trunk')}, ${rows.filter((x) => !x.rule).length} without a route. Click a name to change it.`);
         return '';
       } catch (e) {
         status('Error: ' + errorText(e));
@@ -5317,10 +5383,223 @@
         if (tr && String(x.trunk?.id) !== tr) return false;
         if (f === 'free' && x.rule) return false;
         if (f === 'routed' && !x.rule) return false;
+        if (f === 'changed' && !pending.has(x.key)) return false;
         if (f === 'sel' && !selected.has(x.key)) return false;
-        return match(x.number, () => `${x.number} ${dest(x)} ${ooo(x)} ${x.rule?.RuleName || ''}`);
+        return match(x.number, () => `${x.number} ${nameOf(x)} ${dest(x)} ${ooo(x)}`);
       }), rows.length);
+      focusCur();
     }
+
+    // --- The name with the focus, and typing in it (like the Users sheet, with one column) ---
+    const cellEl = () => cur && $('list').querySelector(`.tx-r[data-k="${cur.k}"] [data-${cur.edit ? 'in' : 'f'}="name"]`);
+    // force: also when the focus is somewhere else, such as in Search (a filter draws the list again while typing there)
+    function focusCur(force = false) {
+      const el = cellEl(), at = document.activeElement;
+      if (!el || (!force && at && at !== document.body && !$('list').contains(at))) return;
+      el.focus();
+      if (el.tagName === 'INPUT' && cur.typed != null) { el.value = cur.typed; cur.typed = null; }
+    }
+    // What was typed in the name being edited is marked
+    function keepTyped() {
+      const el = cur?.edit && cellEl(), x = el && rows.find((r) => r.key === cur.k);
+      if (!x) return;
+      const why = stage(x, el.value);
+      if (why) status(`${x.number}: ${why}`);
+      kit.sync();
+    }
+    function go(k, edit = false, typed = null) {
+      keepTyped();
+      const was = cur?.k;
+      cur = { k, edit, typed };
+      L.refresh([...new Set([was, k].filter(Boolean))]);
+      focusCur(true);
+    }
+    // To the name dr rows further, without typing in it
+    function move(dr) {
+      const list = L.shown, i = list.findIndex((r) => r.key === cur.k), was = cur.k;
+      cur = { k: list[Math.max(0, Math.min(list.length - 1, i + dr))]?.key ?? was, edit: false };
+      L.refresh([...new Set([was, cur.k])]);
+      focusCur(true);
+    }
+    $('list').addEventListener('keydown', (e) => {
+      if (!cur || kit.busy || !e.target.closest('[data-f], [data-in]')) return;
+      const x = rows.find((r) => r.key === cur.k);
+      if (!x) return;
+      if (cur.edit) {
+        if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); keepTyped(); move(e.shiftKey ? -1 : 1); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); move(0); }
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); move(e.key === 'ArrowUp' ? -1 : 1); }
+      else if (nameLock(x)) return;
+      else if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); go(cur.k, true); }
+      else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); go(cur.k, true, ''); }
+      else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); go(cur.k, true, e.key); }
+    });
+    // Leaving a name keeps what was typed, wherever the focus goes
+    $('list').addEventListener('focusout', (e) => {
+      if (!cur?.edit || !e.target.matches('[data-in]') || $('list').contains(e.relatedTarget)) return;
+      setTimeout(() => {
+        if (!cur?.edit || document.activeElement === cellEl()) return;
+        keepTyped();
+        cur.edit = false;
+        L.refresh([cur.k]);
+      }, 0);
+    });
+
+    // A list of numbers with names: two columns, with or without titles (Export CSV with the names filled in works too).
+    // Resolves { marks: [[row, name]], missing: numbers not found } or { error }
+    function readNames(table) {
+      const head = (table[0] || []).map((h) => String(h).toLowerCase().replace(/[_.-]/g, ' ').replace(/\s+/g, ' ').trim());
+      let num = head.findIndex((h) => DID_HEADERS.number.includes(h)), name = head.findIndex((h) => DID_HEADERS.name.includes(h));
+      const known = num >= 0 || name >= 0;
+      if (num < 0) num = name === 0 ? 1 : 0;
+      if (name < 0) name = num === 0 ? 1 : 0;
+      // A first row without digits where the number should be is a row of titles too
+      const titled = known || !/\d/.test(table[0]?.[num] ?? '');
+      const lines = (titled ? table.slice(1) : table).filter((r) => r.some(Boolean));
+      if (!lines.length) return { error: titled && table.length ? 'Only a title row: add the numbers below it.' : '' };
+      if (lines.every((r) => r.length < 2)) return { error: 'Two columns are needed: the number and its name.' };
+      const byDigits = new Map();
+      for (const x of rows) { const d = didDigits(x.number); byDigits.set(d, [...(byDigits.get(d) || []), x]); }
+      const marks = [], missing = [];
+      for (const r of lines) {
+        const d = didDigits(r[num]), found = (d && byDigits.get(d)) || [];
+        if (!found.length) missing.push(r[num] || '(empty)');
+        for (const x of found) marks.push([x, r[name] ?? '']);
+      }
+      return { marks, missing };
+    }
+    // Mark the names of a list; resolves what was not taken over
+    const markNames = (marks) => marks.map(([x, v]) => [x, stage(x, v)]).filter(([, why]) => why).map(([x, why]) => `${x.number} (${why})`);
+
+    // Paste into a name: one column goes down from there; two or more columns are a list of numbers and names
+    $('list').addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      if (!cur || kit.busy || !e.target.closest('[data-f], [data-in]') || (cur.edit && !/[\t\n]/.test(text.replace(/\r?\n$/, '')))) return;
+      e.preventDefault();
+      keepTyped();
+      cur.k = e.target.closest('.tx-r[data-k]')?.dataset.k ?? cur.k; // the name it was pasted into
+      const block = text.includes('\t') ? parseTable(text).rows : text.replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\n').map((l) => [l]);
+      let done, why, missing = [];
+      if (block.some((r) => r.length > 1)) {
+        const x = readNames(block);
+        if (x.error) { status(x.error); return; }
+        why = markNames(x.marks);
+        done = x.marks.length - why.length;
+        missing = x.missing;
+      } else {
+        const r0 = Math.max(0, L.shown.findIndex((r) => r.key === cur.k));
+        const marks = block.map(([v], i) => [L.shown[r0 + i], v]).filter(([x]) => x);
+        why = markNames(marks);
+        done = marks.length - why.length;
+        if (marks.length < block.length) why.push(`${plural(block.length - marks.length, 'name')} (no number below)`);
+      }
+      cur.edit = false;
+      render();
+      status(`${plural(done, 'name')} pasted. Check them and click Save.${why.length ? `\nNot taken over: ${few(why, 8)}` : ''}${missing.length ? `\nNot found: ${few(missing)}` : ''}`);
+    });
+
+    // --- One name, or a pattern, for the ticked numbers ---
+    $('name').onclick = () => {
+      const sel = rows.filter((x) => selected.has(x.key) && !nameLock(x)), skipped = rows.filter((x) => selected.has(x.key) && nameLock(x));
+      if (!sel.length || kit.busy) return;
+      const P = kit.panel(`
+        <div class="tx-panel-h">Name ${plural(sel.length, 'number')}</div>
+        <div class="tx-prow"><label>Name<input data-p="v" value="{dest}" style="width:280px"></label>
+          <span class="tx-muted">Insert:</span><button data-p="t-dest" data-t="{dest}" title="The name of the user, queue, ... the number goes to">Destination name</button>
+          <button data-p="t-ext" data-t="{ext}" title="The extension number the number goes to">Extension</button><button data-p="t-number" data-t="{number}" title="The DID number itself">Number</button></div>
+        <div class="tx-muted"><code>{dest}</code> becomes the name of where each number goes during office hours, <code>{ext}</code> its extension number and
+          <code>{number}</code> the number itself, so <code>{dest}</code> names every number after its user or queue. Without these, every number gets the same name.</div>
+        <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary">Mark changes</button><button data-p="cancel">Cancel</button><span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
+      const plan = () => sel.map((x) => [x, fillName(P('v').value, x)]);
+      const info = () => {
+        const pl = plan(), ok = pl.filter(([, v]) => v), empty = pl.filter(([, v]) => !v);
+        P('info').textContent = (ok.length ? `For example: ${ok.slice(0, 3).map(([x, v]) => `${x.number} → ${v}`).join(', ')}${ok.length > 3 ? ', …' : ''}.` : '') +
+          (empty.length ? ` ${plural(empty.length, 'number')} would get no name and ${empty.length === 1 ? 'is' : 'are'} skipped: ${few(empty.map(([x]) => x.number), 5)}.` : '') +
+          (skipped.length ? ` ${plural(skipped.length, 'ticked number')} without a route ${skipped.length === 1 ? 'is' : 'are'} left out.` : '');
+        P('go').disabled = !ok.length;
+        P('go').textContent = ok.length ? `Mark ${plural(ok.length, 'name')}` : 'Mark changes';
+      };
+      for (const t of ['t-dest', 't-ext', 't-number']) {
+        P(t).onclick = () => {
+          const el = P('v'), at = el.selectionStart ?? el.value.length, end = el.selectionEnd ?? at;
+          el.value = el.value.slice(0, at) + P(t).dataset.t + el.value.slice(end);
+          el.focus();
+          el.setSelectionRange?.(at + P(t).dataset.t.length, at + P(t).dataset.t.length);
+          info();
+        };
+      }
+      P('v').oninput = info;
+      P('v').onkeydown = (e) => { if (e.key === 'Enter' && !P('go').disabled) { e.preventDefault(); P('go').click(); } };
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => {
+        const marks = plan().filter(([, v]) => v);
+        markNames(marks);
+        kit.hidePanel();
+        render();
+        status(`${plural(marks.length, 'name')} marked. Check them and click Save.`);
+      };
+      P('v').focus();
+      P('v').select();
+      info();
+    };
+
+    // --- A list of numbers and names, from Excel or a CSV ---
+    $('paste').onclick = () => {
+      const P = kit.panel(`
+        <div class="tx-panel-h">Paste names</div>
+        <div class="tx-muted" style="margin-bottom:6px">Copy two columns from Excel: the number and its name, with or without titles. A file from Export CSV with the
+          Name column filled in works too. A number is found by its digits, also when Excel dropped its leading 0 or +.</div>
+        <textarea data-p="text" rows="6" placeholder="Number&#9;Name&#10;3100001000&#9;Reception&#10;3100001001&#9;Sales"></textarea>
+        <div class="tx-muted" data-p="info" style="margin:6px 0 10px"></div>
+        <div class="tx-prow" style="margin:0"><button data-p="go" class="tx-primary" disabled>Mark changes</button><button data-p="cancel">Cancel</button><span class="tx-muted">Nothing is saved until you click Save.</span></div>`);
+      const read = () => { const t = parseTable(P('text').value).rows; return t.length ? readNames(t) : { error: '' }; };
+      P('text').oninput = () => {
+        const x = read(), ok = (x.marks || []).filter(([r]) => !nameLock(r)), off = (x.marks || []).filter(([r]) => nameLock(r));
+        P('go').disabled = !!x.error || !ok.length;
+        P('info').className = x.error ? 'tx-no' : 'tx-muted';
+        P('info').textContent = x.error ?? `${plural(ok.length, 'number')} found.` +
+          (off.length ? ` Without a route, so no name yet: ${few(off.map(([r]) => r.number))}.` : '') + (x.missing.length ? ` Not found: ${few(x.missing)}.` : '');
+      };
+      P('cancel').onclick = kit.hidePanel;
+      P('go').onclick = () => {
+        const x = read();
+        if (x.error) return;
+        const why = markNames(x.marks);
+        kit.hidePanel();
+        render();
+        status(`${plural(x.marks.length - why.length, 'name')} marked. Check them and click Save.${why.length ? `\nNot taken over: ${few(why, 8)}` : ''}` +
+          (x.missing.length ? `\nNot found: ${few(x.missing)}` : ''));
+      };
+      P('text').focus();
+    };
+    $('revert').onclick = () => { pending = new Map(); cur = null; render(); kit.sync(); };
+
+    // --- Save the names: one PATCH per rule, read back ---
+    $('save').onclick = async () => {
+      if (cur?.edit) { keepTyped(); cur.edit = false; }
+      const todo = rows.filter((x) => pending.has(x.key) && x.rule?.Id != null);
+      if (!todo.length || kit.busy) return render();
+      const bad = todo.filter(nameBad);
+      if (bad.length) { render(); return tell('Check the red names', `Every number needs a name. Empty now: ${few(bad.map((x) => x.number))}`); }
+      // A rule that routes the number on two trunks is written once, with the name typed last
+      const items = [...new Map(todo.map((x) => [x.rule.Id, x])).values()];
+      if (!(await preview({
+        title: `Name ${plural(items.length, 'number')}`, head: ['Number', 'Goes to', 'Now', 'New'], action: 'Save', file: 'did-names',
+        note: 'The name of a number is the name of its inbound rule. 3CX shows it with the number at its destination.',
+        rows: items.map((x) => [x.number, dest(x), origName(x) || 'empty', nameOf(x)]),
+      }))) return;
+      cur = null;
+      await kit.batch({
+        title: 'Name numbers', items, noun: 'name', done: 'saved', rest: 'What was not saved is still marked in green.',
+        label: (x) => `${x.number}: ${nameOf(x)}`, key: (x) => x.key,
+        fn: (x, undo) => writeFields({ undo, key: x.key, label: x.number, rows: [['Name', nameOf(x), origName(x) || 'empty']], target: ruleName(x.rule.Id),
+          sent: { RuleName: nameOf(x) }, name: () => 'the name' }),
+        after: (results) => results.forEach((r) => { if (r.state === 'ok') pending.delete(r.key); }),
+      });
+    };
 
     // --- Add numbers to a trunk ---
     $('add').onclick = () => {
@@ -7347,7 +7626,7 @@
     { id: 'callhandling', group: 'Call routing', icon: 'sliders', title: 'Call handling', mount: mountQueueSettings,
       about: 'Queues, ring groups and digital receptionists: settings, copy, duplicate, renumber, delete', words: 'queue ring group receptionist menu ivr strategy timeout music recording duplicate copy clone renumber delete settings' },
     { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids,
-      about: 'Add ranges to a trunk, and route many numbers at once', words: 'inbound rules route phone numbers' },
+      about: 'Add ranges to a trunk, route and name many numbers at once', words: 'inbound rules route phone numbers name rename display label description' },
     { id: 'officehours', group: 'Call routing', icon: 'clock', title: 'Office hours', mount: mountOfficeHours,
       about: 'The week of every department side by side', words: 'break times opening hours' },
     { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays,
