@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.10.1
+// @version      4.10.2
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules and emergency numbers manager, outbound rule tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
@@ -27,7 +27,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.10.1';
+  const VERSION = '4.10.2';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -558,6 +558,7 @@
     .tx-grp .tx-tw{width:12px;color:var(--tx-muted);flex:none}
     .tx-grp .tx-gr{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--tx-muted)}
     .tx-grp .tx-gn{flex:none;color:var(--tx-muted)}
+    .tx-grp .tx-gn.tx-fit{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 
     /* BLF keys */
     .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}
@@ -877,13 +878,13 @@
         // The grid line where the column of g.cell starts: the header text ends there, and the cell runs to the end of the row
         const line = g.cell ? L.cols.findIndex((c) => c.id === g.cell.id) + (selected ? 2 : 1) : 0;
         return `<div class="tx-r tx-grp" data-g="${esc(g.key)}"><div${line ? ` style="grid-column:1/${line}"` : ''}><span class="tx-tw">${open ? '▾' : '▸'}</span>${box}${g.html}</div>` +
-          `${line ? `<div style="grid-column:${line}/-1" title="${esc(g.cell.title || '')}">${g.cell.html}</div>` : ''}</div>` +
+          `${line ? `<div style="grid-column:${line}/-1">${g.cell.html}</div>` : ''}</div>` +
           (open ? g.rows.map(rowHtml).join('') || `<div class="tx-empty tx-in">${esc(g.empty || 'Nothing here.')}</div>` : '');
       };
       const L = kit.L = {
         cols, minWidth, shown: [], // shown: the rows on screen, in order
         // rows: those the filters leave; count: how many there are without filters. inGroups: [{ key, html, rows, empty, cell }],
-        // to show the rows under a header that folds; cell: { id, html, title } is what the header has in the column with that id
+        // to show the rows under a header that folds; cell: { id, html } is what the header has from the column with that id on
         draw(rows, count = rows.length, inGroups = null) {
           const first = L.cols[0], col = L.cols.find((c) => c.id === by && c.sort !== false) || first, d = col.id === by ? dir : 1;
           const at = new Map(rows.map((r) => [r, [col.val(r), first.val(r)]]));
@@ -3460,9 +3461,10 @@
         { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (d) => d.name },
         { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
         { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
-        { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
-        { id: 'Ip', label: 'Local IP', w: 'minmax(125px,.6fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => ipTitle(d.ip, d.ipSeen) },
-        { id: 'Prov', label: 'Provisioning', w: '110px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
+        // From here on, the line of a router has its address, the number of phones and Connection information (see render)
+        { id: 'Ip', label: 'Local IP', w: 'minmax(130px,.7fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => ipTitle(d.ip, d.ipSeen) },
+        { id: 'Prov', label: 'Provisioning', w: '120px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
+        { id: 'MAC', label: 'MAC address', w: '140px', val: (d) => d.mac },
       ],
     });
 
@@ -3516,10 +3518,10 @@
         const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info), ip = g.rest ? '' : routerIp(g);
         const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
         groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
-          cell: { id: 'Ip', html: ipHtml(ip), title: ip && `Router: ${ipTitle(ip)}` },
-          html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
-            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
-            ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
+          html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span>`,
+          cell: { id: 'Ip', html: `<span${ip ? ` title="${esc(`Router: ${ipTitle(ip)}`)}"` : ''}>${ipHtml(ip)}</span><span class="sp"></span>
+            <span class="tx-gn tx-fit">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
+            ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` } });
       }
       L.draw(groups.flatMap((g) => g.rows), devices.length, groups);
     }

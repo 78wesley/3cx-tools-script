@@ -229,6 +229,7 @@ const css = `
   .tx-grp .tx-tw{width:12px;color:var(--tx-muted);flex:none}
   .tx-grp .tx-gr{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;color:var(--tx-muted)}
   .tx-grp .tx-gn{flex:none;color:var(--tx-muted)}
+  .tx-grp .tx-gn.tx-fit{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
 
   /* BLF keys */
   .tx-blf{display:grid;grid-template-columns:56px 170px minmax(260px,1fr) 104px;gap:6px 10px;align-items:center}

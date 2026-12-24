@@ -2,6 +2,11 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.10.2 – 2026-12-24
+
+### Changed
+- **Router phones**: the columns end with Local IP, Provisioning, MAC address, and the number of phones and **Connection information** of each router are at the far right of its line.
+
 ## 4.10.1 – 2026-12-24
 
 ### Fixed

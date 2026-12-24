@@ -148,9 +148,10 @@ function mountRouters(root, ctx) {
       { id: 'Name', label: 'Name', w: 'minmax(150px,1.2fr)', val: (d) => d.name },
       { id: 'Dept', label: 'Department', w: 'minmax(110px,.8fr)', val: deptNames },
       { id: 'Model', label: 'Phone', w: 'minmax(130px,1fr)', val: (d) => d.model, title: (d) => d.agent || d.model },
-      { id: 'MAC', label: 'MAC address', w: '125px', val: (d) => d.mac },
-      { id: 'Ip', label: 'Local IP', w: 'minmax(125px,.6fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => ipTitle(d.ip, d.ipSeen) },
-      { id: 'Prov', label: 'Provisioning', w: '110px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
+      // From here on, the line of a router has its address, the number of phones and Connection information (see render)
+      { id: 'Ip', label: 'Local IP', w: 'minmax(130px,.7fr)', val: (d) => d.ip, html: (d) => ipHtml(d.ip), title: (d) => ipTitle(d.ip, d.ipSeen) },
+      { id: 'Prov', label: 'Provisioning', w: '120px', val: (d) => provLabel(d.provType), title: (d) => d.provType },
+      { id: 'MAC', label: 'MAC address', w: '140px', val: (d) => d.mac },
     ],
   });
 
@@ -204,10 +205,10 @@ function mountRouters(root, ctx) {
       const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info), ip = g.rest ? '' : routerIp(g);
       const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
       groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
-        cell: { id: 'Ip', html: ipHtml(ip), title: ip && `Router: ${ipTitle(ip)}` },
-        html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
-          <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
-          ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
+        html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span>`,
+        cell: { id: 'Ip', html: `<span${ip ? ` title="${esc(`Router: ${ipTitle(ip)}`)}"` : ''}>${ipHtml(ip)}</span><span class="sp"></span>
+          <span class="tx-gn tx-fit">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
+          ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` } });
     }
     L.draw(groups.flatMap((g) => g.rows), devices.length, groups);
   }
