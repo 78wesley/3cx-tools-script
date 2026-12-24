@@ -2,6 +2,17 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.8.0 – 2026-12-24
+
+### Added
+- **Outbound rules**: **emergency numbers** (3CX's System › Emergency page), picked with **Rules** at the top. New, Edit (also many at once, such as one trunk or caller ID for all), Duplicate (also one copy per department), Delete, Export and Import work on them as on outbound rules, with a preview, results and undo. The list marks an emergency number that is never used because one for everyone with the same number is above it, and the previews warn before creating one there, before extensions overlap, and before deleting the last emergency number for a number. The number length is set from the number. Their order is left to 3CX.
+
+### Changed
+- For development, the code is split into files in `src/`, which `build.js` puts together into `3cx-tools.user.js` (see [Development](README.md#development)). The installed script and its updates stay the same. `dev/3cx-tools-dev.user.js` runs your local build in Tampermonkey.
+
+### Fixed
+- **Users**: after clicking a cell, typing in **Search** no longer jumps into that cell. Leaving a cell keeps what was typed and leaves the focus where you clicked.
+
 ## 4.7.0 – 2026-12-24
 
 ### Added

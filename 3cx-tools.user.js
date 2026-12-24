@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.7.0
-// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules manager and tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
+// @version      4.8.0
+// @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules and emergency numbers manager, outbound rule tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
 // @homepageURL  https://github.com/78wesley/3cx-tools-script
@@ -20,12 +20,14 @@
 //  - Updates come from GitHub (@updateURL). An update replaces this file, so don't
 //    edit "@match" here: limit the hosts in Tampermonkey instead (script → Settings →
 //    User matches, e.g. https://pbx.example.com/*, and untick "Original matches").
+//  - Built by build.js from the files in src/ (see Development in README.md): change
+//    those, not this file.
 
 (function () {
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.7.0';
+  const VERSION = '4.8.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -273,6 +275,8 @@
   const cmp = (a, b) => collator.compare(String(a), String(b));
   const clone = (o) => (o == null ? o : JSON.parse(JSON.stringify(o)));
   const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  // The first items of a list, for a line of text
+  const few = (list, n = 10) => list.slice(0, n).join(', ') + (list.length > n ? ', …' : '');
   const refs = (root) => (name) => root.querySelector(`[data-r="${name}"]`);
   // <option>s from [value, text] pairs, with an optional first one that has no value
   const options = (pairs, first) => (first == null ? '' : `<option value="">${esc(first)}</option>`) +
@@ -1430,6 +1434,20 @@
     return { depts, rules, trunks };
   }
 
+  // Emergency numbers (System › Emergency in the console) are outbound rules too, with EmergencyRule set; Prefix is the
+  // number, such as 112. 3CX checks them before the outbound rules, from the top: the first one with the number that is
+  // for the caller (its extension or department; neither = everyone) is used, so a rule for everyone belongs at the bottom.
+  // How to write them comes from a customer's working XAPI calls (3CX forum, thread 135770, January 2026): POST
+  // OutboundRules with EmergencyRule true and NumberLengthRanges the length of the number; Priority must be unique (else
+  // 400), and the extensions may not overlap those of another emergency rule.
+  const RULE_FIELDS = 'Id,Name,Prefix,Priority,NumberLengthRanges,DNRanges,GroupIds,GroupNames,Routes';
+  const EMERGENCY_QUERIES = [`?$select=${RULE_FIELDS}&$orderby=Priority`, '']
+    .map((x) => '/OutboundRules/Pbx.GetEmergencyOutboundRules()' + x);
+  const loadEmergency = async () => (await firstWorking(EMERGENCY_QUERIES)).map((r) => ({ ...stripOdata(r), EmergencyRule: true })).sort(byPrio);
+  const forEveryone = (r) => !r.DNRanges?.length && !r.GroupIds?.length;
+  const sameNumber = (a, b) => String(a.Prefix ?? '').trim() === String(b.Prefix ?? '').trim();
+  const isEmergencyNumber = (v) => /^[0-9*#]+$/.test(String(v ?? '').trim());
+
   const trunkName = (x, trunks) => x.TrunkName || trunks.find((t) => t.id === x.TrunkId)?.name || '#' + x.TrunkId;
   const ruleDepts = (r, depts) => {
     const ids = r.GroupIds || [];
@@ -1464,13 +1482,19 @@
   };
   const ruleFields = (id) => entityFields(`/OutboundRules(${id})`, id, `?$select=Id,${RULE_KEYS.join(',')}`);
 
-  const rulePriorities = async () => (await getAll('/OutboundRules?$select=Id,Priority&$orderby=Priority')).sort(byPrio);
-  // Create a rule at the bottom of the list; resolves its Id
+  // The outbound rules in their order. Emergency rules are left out, in case a 3CX version lists them here too
+  const rulePriorities = async () => (await getAll('/OutboundRules?$select=Id,Priority,EmergencyRule&$orderby=Priority')).filter((r) => !r.EmergencyRule).sort(byPrio);
+  // Create a rule at the bottom of the list (of the emergency numbers, for one with EmergencyRule); resolves its Id
   async function createRule(rule, priority) {
     const { Id, GroupNames, ...rest } = rule;
     const made = await api('/OutboundRules', { method: 'POST', body: JSON.stringify({ ...rest, Priority: priority }) });
-    return made?.Id ?? (await rulePriorities()).pop()?.Id;
+    if (made?.Id != null) return made.Id;
+    // Priorities are unique, so a new emergency rule is the one with this priority
+    return rule.EmergencyRule ? (await loadEmergency()).find((r) => Number(r.Priority) === priority)?.Id : (await rulePriorities()).pop()?.Id;
   }
+  // Priorities in use: those of the outbound rules and of the emergency rules, as 3CX has them now
+  const takenPriorities = async () => new Set([...(await getAll('/OutboundRules?$select=Id,Priority')), ...(await loadEmergency().catch(() => []))]
+    .map((r) => Number(r.Priority)).filter(Number.isFinite));
   // Put the rules in this order, one move at a time; progress(i, count, id, up) before each move
   async function applyOrder(want, progress = () => {}) {
     const now = (await rulePriorities()).map((r) => r.Id);
@@ -1488,6 +1512,13 @@
     if (RULE_KEYS.some((k) => !sameRule(rule[k], now[k], k))) throw new Error('changed in 3CX after this run, so it is left as it is');
     await api(`/OutboundRules(${id})`, { method: 'DELETE' });
   };
+  // Undo of deleting an emergency rule: create it again with its priority, so in its old place, unless that is taken now
+  const undoDeleteEmergency = (rule) => async () => {
+    const taken = await takenPriorities(), old = Number(rule.Priority);
+    const free = Number.isFinite(old) && !taken.has(old);
+    await createRule(rule, free ? old : Math.max(0, ...taken) + 1);
+    return free ? '' : 'created again at the bottom of the emergency numbers, because its place was taken';
+  };
   // Undo of deleting a rule: create it again, right below the nearest rule that was above it. above: ids, from the top
   const undoDelete = (rule, above) => async () => {
     const list = await rulePriorities();
@@ -1502,9 +1533,10 @@
     const listView = refs(root)('listview'), editView = refs(root)('editview');
     const kit = toolKit(listView, ctx, {
       ticks: true, filters: ['search', 'filter'],
-      top: `${SEARCH_FILTER('name, prefix, trunk, department')}${SHOW_FILTER()}`,
+      top: `<label>Rules<select data-r="kind"><option value="out">Outbound rules</option><option value="sos">Emergency numbers</option></select></label>
+        ${SEARCH_FILTER('name, number, trunk, department')}${SHOW_FILTER()}`,
       tools: `<button data-r="new">New</button><button data-r="multi">Edit</button><button data-r="dup">Duplicate</button><button data-r="del" class="tx-danger">Delete</button>
-        <span class="tx-sep"></span>
+        <span class="tx-sep" data-r="ordersep"></span>
         <button data-r="up" title="Move selected up" aria-label="Move selected up">↑</button><button data-r="down" title="Move selected down" aria-label="Move selected down">↓</button>
         <span class="tx-sep"></span>
         <button data-r="export" title="To a file that you can import here or in another 3CX">Export</button><button data-r="import">Import</button><button data-r="test">Test</button>`,
@@ -1512,15 +1544,20 @@
       render: () => render(), load, dirty: () => orderDirty() || (editing && editDirty),
       buttons: () => {
         const n = selected.size;
-        $('multi').textContent = n > 1 ? `Edit ${n} rules` : 'Edit';
+        $('multi').textContent = n > 1 ? `Edit ${n} ${sos() ? 'numbers' : 'rules'}` : 'Edit';
         $('export').textContent = n ? 'Export selected' : 'Export all';
         for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n;
+        // Emergency numbers keep the order 3CX has: how its console moves them is not known
+        for (const r of ['up', 'down', 'ordersep']) $(r).style.display = sos() ? 'none' : '';
         for (const r of ['up', 'down']) $(r).disabled = !n || !canMove();
         for (const r of ['resetorder', 'saveorder']) $(r).style.display = orderDirty() ? '' : 'none';
       },
     });
     const { $, status } = kit;
     let rules = [], depts = [], trunks = [];
+    let lists = { out: [], sos: null }; // outbound rules and emergency rules; sos is null when 3CX did not give them
+    let kind = kit.stored('kind') === 'sos' ? 'sos' : 'out'; // the rules the list shows now
+    const sos = () => kind === 'sos';
     let order = [];            // rule ids in displayed order
     let savedOrder = [];       // rule ids in the order stored in 3CX
     let selected = new Set();  // rule ids as text
@@ -1532,32 +1569,56 @@
     const isSel = (id) => selected.has(String(id));
     const selRules = () => order.filter(isSel).map(byId);
     const orderDirty = () => order.join() !== savedOrder.join();
-    // Only the whole list can be put in order
-    const canMove = () => !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
+    // Only the whole list of outbound rules can be put in order
+    const canMove = () => !sos() && !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
+    const label = (n) => plural(n, sos() ? 'emergency number' : 'rule');
+    // An emergency rule 3CX never gets to: one above it has the same number and is for everyone
+    const shadowedBy = (r) => (!r.EmergencyRule ? null
+      : (lists.sos || []).slice(0, (lists.sos || []).findIndex((x) => x.Id === r.Id)).find((x) => sameNumber(x, r) && forEveryone(x)) || null);
+    const shadowText = (x) => `"${x.Name}" above it has the same number and is for everyone, so 3CX never gets to this one. Move it below in 3CX (System › Emergency).`;
+    // What to know before creating emergency rules (plan: the new rules, which come at the bottom)
+    const sosWarnings = (plan) => {
+      const list = plan.filter((c) => c.EmergencyRule), out = [];
+      const below = list.filter((c) => (lists.sos || []).some((x) => sameNumber(x, c) && forEveryone(x)));
+      if (below.length) out.push(`${plural(below.length, 'new emergency number')} (${few(below.map((c) => c.Name), 5)}) ${below.length === 1 ? 'comes' : 'come'} below one for everyone with the same number, so 3CX would never use ${below.length === 1 ? 'it' : 'them'}. Move that one to the bottom in 3CX (System › Emergency) afterwards.`);
+      // Extensions that two emergency rules share (3CX refuses a new one whose extensions overlap those of another, per the forum)
+      const spans = (r) => (r.DNRanges || []).map((x) => [Number(x.From), Number(x.To || x.From)]).filter(([f, t]) => Number.isFinite(f) && Number.isFinite(t));
+      const overlap = (a, b) => spans(a).some(([f1, t1]) => spans(b).some(([f2, t2]) => f1 <= t2 && f2 <= t1));
+      const clash = list.map((c, i) => [c, [...(lists.sos || []), ...list.slice(0, i)].find((x) => overlap(c, x))]).filter(([, x]) => x);
+      if (clash.length) out.push(`The extensions of ${few(clash.map(([c, x]) => `${c.Name} (with ${x.Name})`), 5)} overlap those of another emergency number; 3CX may refuse ${clash.length === 1 ? 'it' : 'them'}.`);
+      if (list.some((c) => !isEmergencyNumber(c.Prefix))) out.push(`Without a number: ${few(list.filter((c) => !isEmergencyNumber(c.Prefix)).map((c) => c.Name), 5)}. 3CX will refuse ${list.length === 1 ? 'it' : 'those'}.`);
+      return out;
+    };
+    // An emergency number is its length too (NumberLengthRanges), in the form the rule had
+    const withLength = (r, number) => ({ ...r, Prefix: number, ...(r.EmergencyRule ? { NumberLengthRanges: textToLength(String(String(number).length), r.NumberLengthRanges) } : {}) });
     const routesOf = (r) => (r.Routes || []).map((x, i) => (routeSet(x) ? `${i + 1}. ${routeText(x, trunks)}` : '')).filter(Boolean);
     const fieldText = (r, k) => (k === 'GroupIds' ? ruleDepts({ GroupIds: r.GroupIds }, depts).join(', ') : k === 'Routes' ? routesOf(r).join('; ')
       : k === 'DNRanges' || k === 'NumberLengthRanges' ? rangesToText(r[k]) : String(r[k] ?? ''));
     // [field, before, after] of a change
     const patchRows = (r, patch) => Object.keys(patch).filter((k) => k !== 'Id').map((k) => [RULE_LABEL[k], fieldText(r, k) || '–', fieldText({ ...r, ...patch }, k) || '–']);
 
+    // Not sorted by column: the order of the rules is what counts. Emergency numbers have no number length column
+    const cols = () => [
+      { id: 'pos', label: '#', w: '48px', val: (r) => order.indexOf(r.Id), text: (r) => order.indexOf(r.Id) + 1,
+        cls: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? 'tx-moved' : 'tx-faint'),
+        title: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? `Was ${savedOrder.indexOf(r.Id) + 1}` : '') },
+      { id: 'Name', label: 'Name', w: 'minmax(150px,1.3fr)', val: (r) => r.Name, title: (r) => (shadowedBy(r) ? shadowText(shadowedBy(r)) : r.Name),
+        html: (r) => `<b>${esc(r.Name)}</b>${shadowedBy(r) ? ' <span class="tx-badge rem">never used</span>' : ''}` },
+      { id: 'Prefix', label: sos() ? 'Number' : 'Prefix', w: '100px', val: (r) => r.Prefix },
+      ...(sos() ? [] : [{ id: 'Length', label: 'Length', w: '70px', val: (r) => rangesToText(r.NumberLengthRanges) }]),
+      { id: 'Ext', label: 'Extensions', w: 'minmax(90px,.7fr)', val: (r) => rangesToText(r.DNRanges), text: (r) => rangesToText(r.DNRanges) || (sos() && forEveryone(r) ? 'everyone' : '') },
+      { id: 'Depts', label: 'Departments', w: 'minmax(110px,.9fr)', wrap: true, val: (r) => ruleDepts(r, depts).join(', ') },
+      { id: 'Routes', label: 'Routes', w: 'minmax(210px,1.7fr)', wrap: true, val: (r) => routesOf(r).join('; '),
+        html: (r) => routesOf(r).map(esc).join('<br>') || '<span class="tx-faint">No trunk</span>' },
+      { id: 'edit', label: '', w: '48px', csv: false, val: () => '', html: () => `<button class="tx-iconbtn" data-edit title="Edit" aria-label="Edit">${icon('pencil', 15)}</button>` },
+    ].map((c) => ({ ...c, sort: false }));
+
     const L = kit.list({
       selected: () => selected, key: (r) => r.Id, csv: 'outbound-rules', onTick: kit.hidePanel, // an open form belongs to the previous selection
-      empty: () => (rules.length ? 'No rules match the filters.' : 'No outbound rules found.'),
+      empty: () => (rules.length ? `No ${sos() ? 'emergency numbers' : 'rules'} match the filters.` : !sos() ? 'No outbound rules found.'
+        : lists.sos ? 'No emergency numbers are set in 3CX. Use New to add one, such as 112.' : 'This 3CX version did not give the emergency numbers.'),
       rowAttr: () => (canMove() ? 'draggable="true"' : ''),
-      // Not sorted by column: the order of the rules is what counts
-      cols: [
-        { id: 'pos', label: '#', w: '48px', val: (r) => order.indexOf(r.Id), text: (r) => order.indexOf(r.Id) + 1,
-          cls: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? 'tx-moved' : 'tx-faint'),
-          title: (r) => (order.indexOf(r.Id) !== savedOrder.indexOf(r.Id) ? `Was ${savedOrder.indexOf(r.Id) + 1}` : '') },
-        { id: 'Name', label: 'Name', w: 'minmax(150px,1.3fr)', val: (r) => r.Name, html: (r) => `<b>${esc(r.Name)}</b>` },
-        { id: 'Prefix', label: 'Prefix', w: '100px', val: (r) => r.Prefix },
-        { id: 'Length', label: 'Length', w: '70px', val: (r) => rangesToText(r.NumberLengthRanges) },
-        { id: 'Ext', label: 'Extensions', w: 'minmax(90px,.7fr)', val: (r) => rangesToText(r.DNRanges) },
-        { id: 'Depts', label: 'Departments', w: 'minmax(110px,.9fr)', wrap: true, val: (r) => ruleDepts(r, depts).join(', ') },
-        { id: 'Routes', label: 'Routes', w: 'minmax(210px,1.7fr)', wrap: true, val: (r) => routesOf(r).join('; '),
-          html: (r) => routesOf(r).map(esc).join('<br>') || '<span class="tx-faint">No trunk</span>' },
-        { id: 'edit', label: '', w: '48px', csv: false, val: () => '', html: () => `<button class="tx-iconbtn" data-edit title="Edit rule" aria-label="Edit rule">${icon('pencil', 15)}</button>` },
-      ].map((c) => ({ ...c, sort: false })),
+      cols: cols(),
       onClick: (e, r) => {
         const pencil = e.target.closest('[data-edit]');
         if (pencil) openEditor(r);
@@ -1568,12 +1629,16 @@
     async function load() {
       try {
         status('Loading outbound rules...');
-        ({ rules, depts, trunks } = await loadOutbound());
-        savedOrder = rules.map((r) => r.Id);
-        order = [...savedOrder];
-        selected = new Set([...selected].filter((id) => rules.some((r) => String(r.Id) === id)));
+        const [data, em] = await Promise.all([loadOutbound(), loadEmergency().catch(() => null)]);
+        ({ depts, trunks } = data);
+        // Some 3CX versions may also list the emergency rules with the outbound rules
+        const mixed = data.rules.filter((r) => r.EmergencyRule);
+        lists = { out: data.rules.filter((r) => !r.EmergencyRule), sos: em || mixed.length ? [...(em || []), ...mixed.filter((r) => !em?.some((e) => e.Id === r.Id))].sort(byPrio) : null };
+        $('kind').querySelector('option[value="sos"]').disabled = !lists.sos;
+        if (sos() && !lists.sos) kind = 'out';
+        useKind();
         render();
-        status(`${plural(rules.length, 'rule')}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
+        loaded();
         return '';
       } catch (e) {
         status('Error: ' + errorText(e));
@@ -1590,8 +1655,36 @@
 
     function render() {
       const match = kit.matcher($('search').value), f = $('filter').value;
+      L.cols = cols();
       L.draw(order.map(byId).filter((r) => (f !== 'sel' || isSel(r.Id)) && match('', () => RULE_KEYS.map((k) => fieldText(r, k)).join(' '))), rules.length);
     }
+
+    // --- Outbound rules or emergency numbers ---
+    function useKind() {
+      rules = (sos() ? lists.sos : lists.out) || [];
+      savedOrder = rules.map((r) => r.Id);
+      order = [...savedOrder];
+      selected = new Set([...selected].filter((id) => rules.some((r) => String(r.Id) === id)));
+      $('kind').value = kind;
+      kit.note(sos() ? 'Emergency numbers are the System › Emergency page of 3CX. 3CX checks them before the outbound rules, from the top: the first one with the ' +
+        'number that is for the caller (extension or department; neither means everyone) is used, so put one for everyone at the bottom. Change their order in 3CX. ' +
+        'After a change, check that emergency calls still go out; ask your provider how to test.' : '');
+    }
+    function loaded() {
+      const hidden = sos() ? rules.filter(shadowedBy).length : 0;
+      status(sos() ? `${label(rules.length)}${hidden ? `, ${hidden} never used` : ''}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Double-click to edit.`
+        : `${label(rules.length)}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
+    }
+    $('kind').onchange = () => {
+      if (!orderOk()) { $('kind').value = kind; return; }
+      kind = $('kind').value === 'sos' ? 'sos' : 'out';
+      kit.store({ kind });
+      kit.hidePanel();
+      selected = new Set();
+      useKind();
+      render();
+      loaded();
+    };
 
     // --- Order ---
     function shift(dir) {
@@ -1669,7 +1762,8 @@
     const newRuleRows = (list) => list.map((r) => [r.Name, ...['Prefix', 'NumberLengthRanges', 'DNRanges', 'GroupIds', 'Routes'].map((k) => fieldText(r, k))]);
     const NEW_RULE_HEAD = ['Rule', 'Prefix', 'Length', 'Extensions', 'Departments', 'Routes'];
 
-    const nextPrio = () => Math.max(0, ...rules.map((r) => Number(r.Priority) || 0)) + 1;
+    // 3CX wants a priority no other rule has (outbound or emergency), and puts the new rule at the bottom of its list
+    const nextPrio = () => Math.max(0, ...[...lists.out, ...(lists.sos || [])].map((r) => Number(r.Priority) || 0)) + 1;
     async function makeRule(rule, priority, undo) {
       const id = await createRule(rule, priority);
       undo.add({ key: id, label: rule.Name, rows: [['Rule', 'created', 'deleted']], fn: undoCreate(id, rule) });
@@ -1678,7 +1772,7 @@
     function createRules(list, title) {
       const start = nextPrio();
       return kit.batch({
-        title, items: list, noun: 'rule', verb: 'Creating', done: 'created, at the bottom of the list', label: (r) => r.Name,
+        title, items: list, noun: 'rule', verb: 'Creating', done: 'created, at the bottom of their list', label: (r) => `${r.EmergencyRule ? 'Emergency number ' : ''}${r.Name}`,
         fn: async (r, undo, i) => ({ key: String(await makeRule(r, start + i, undo)) }),
       });
     }
@@ -1693,7 +1787,8 @@
     function openEditor(rule) {
       if (kit.busy || !orderOk()) return;
       kit.hidePanel();
-      const base = rule ? clone(rule) : { Name: '', Prefix: '', NumberLengthRanges: '', DNRanges: [], GroupIds: [], Routes: [] };
+      const em = rule ? !!rule.EmergencyRule : sos(); // an emergency number: Prefix is the number, and its length is set with it
+      const base = rule ? clone(rule) : { Name: '', Prefix: '', NumberLengthRanges: '', DNRanges: [], GroupIds: [], Routes: [], ...(em ? { EmergencyRule: true } : {}) };
       const routes = clone(base.Routes || []);
       while (routes.length < ROUTE_SLOTS) routes.push(emptyRoute());
       const v = editView;
@@ -1701,10 +1796,11 @@
         <div class="tx-scroll tx-edit">
           <div class="tx-form">
             <label>Name<input data-e="name" value="${esc(base.Name)}"></label>
-            <label>Number starts with (prefix)<input data-e="prefix" value="${esc(base.Prefix)}" placeholder="any"></label>
-            <label>Number length<input data-e="len" value="${esc(rangesToText(base.NumberLengthRanges))}" placeholder="any, e.g. 10"></label>
+            <label>${em ? 'Emergency number' : 'Number starts with (prefix)'}<input data-e="prefix" value="${esc(base.Prefix)}" placeholder="${em ? 'such as 112' : 'any'}"></label>
+            <label${em ? ' style="display:none"' : ''}>Number length<input data-e="len" value="${esc(rangesToText(base.NumberLengthRanges))}" placeholder="any, e.g. 10"></label>
             <label>From extensions<input data-e="dn" value="${esc(rangesToText(base.DNRanges))}" placeholder="any, e.g. 100-199, 205"></label>
           </div>
+          ${em ? '<div class="tx-muted">Without extensions and departments it is for everyone. 3CX checks emergency numbers from the top, so one for everyone belongs at the bottom.</div>' : ''}
           <h3>From departments</h3>
           <div class="tx-chips" data-e="depts">${deptChips(base.GroupIds || []) || '<span class="tx-faint">No departments found</span>'}</div>
           <h3>Routes</h3>
@@ -1720,7 +1816,7 @@
         <div class="tx-foot">
           <span class="tx-status" data-e="msg"></span><span class="sp"></span>
           <button data-e="cancel">Cancel</button>
-          <button data-e="save" class="tx-primary">${rule ? 'Save rule' : 'Create rule'}</button>
+          <button data-e="save" class="tx-primary">${rule ? 'Save' : em ? 'Create emergency number' : 'Create rule'}</button>
         </div>`;
       const E = (n) => v.querySelector(`[data-e="${n}"]`);
       const close = () => {
@@ -1734,7 +1830,7 @@
       editDirty = false;
       listView.style.display = 'none';
       v.style.display = '';
-      ctx.setTitle(rule ? `Edit rule: ${rule.Name}` : 'New outbound rule');
+      ctx.setTitle(rule ? `Edit ${em ? 'emergency number' : 'rule'}: ${rule.Name}` : em ? 'New emergency number' : 'New outbound rule');
       v.querySelector('.tx-edit').oninput = () => { editDirty = true; };
       E('name').focus();
 
@@ -1742,12 +1838,13 @@
       E('save').onclick = async () => {
         const msg = (m) => { E('msg').textContent = m; };
         if (!E('name').value.trim()) return msg('Enter a name.');
+        if (em && !isEmergencyNumber(E('prefix').value)) return msg('Enter the emergency number, such as 112.');
         if (!rangesValid(E('dn').value)) return msg('Extensions must look like 100-199, 205.');
         if (!rangesValid(E('len').value)) return msg('Number length must look like 10 or 9-11.');
         const r = clone(base);
         r.Name = E('name').value.trim();
         r.Prefix = E('prefix').value.trim();
-        r.NumberLengthRanges = textToLength(E('len').value, base.NumberLengthRanges);
+        r.NumberLengthRanges = em ? textToLength(String(r.Prefix.length), base.NumberLengthRanges) : textToLength(E('len').value, base.NumberLengthRanges);
         r.DNRanges = textToDnRanges(E('dn').value, base.DNRanges);
         // Keep department ids that are not shown here (hidden or unknown)
         const hidden = (base.GroupIds || []).filter((id) => !depts.some((d) => d.id === id));
@@ -1785,7 +1882,9 @@
         kit.keep(undo);
         close();
         const problem = await load();
-        status((rule ? `Saved ${r.Name}.` : `Created ${r.Name} at the bottom of the list.`) + (result.state ? ` ${result.text}.` : '') + (problem ? ` The list could not be read again (${problem}).` : ''));
+        const made = !rule && em ? lists.sos?.find((x) => x.Name === r.Name && sameNumber(x, r)) : null, above = made && shadowedBy(made);
+        status((rule ? `Saved ${r.Name}.` : `Created ${r.Name} at the bottom of the ${em ? 'emergency numbers' : 'list'}.`) + (result.state ? ` ${result.text}.` : '') +
+          (above ? ` ${shadowText(above)}` : '') + (problem ? ` The list could not be read again (${problem}).` : ''));
       };
     }
 
@@ -1794,11 +1893,11 @@
       if (!orderOk()) return;
       const cb = (k, label) => `<label class="tx-inline"><input type="checkbox" data-p="c-${k}"> ${label}</label>`;
       const P = kit.panel(`
-        <div class="tx-panel-h">Edit ${src.length} rules</div>
+        <div class="tx-panel-h">Edit ${label(src.length)}</div>
         <div class="tx-muted" style="margin-bottom:8px">Only ticked fields change. A ticked empty field is cleared.</div>
         <div class="tx-mecols"><div class="tx-me">
-          ${cb('prefix', 'Prefix')}<input data-p="prefix" data-for="prefix">
-          ${cb('len', 'Number length')}<input data-p="len" data-for="len" placeholder="e.g. 10">
+          ${cb('prefix', sos() ? 'Number' : 'Prefix')}<input data-p="prefix" data-for="prefix"${sos() ? ' placeholder="such as 112"' : ''}>
+          ${sos() ? '' : `${cb('len', 'Number length')}<input data-p="len" data-for="len" placeholder="e.g. 10">`}
           ${cb('dn', 'Extensions')}<input data-p="dn" data-for="dn" placeholder="e.g. 100-199, 205">
           ${cb('depts', 'Departments')}<div data-for="depts">
             <select data-p="dmode" style="margin-bottom:6px"><option value="add">Add</option><option value="remove">Remove</option><option value="set">Replace with</option></select>
@@ -1810,15 +1909,16 @@
           ${cb('prepend', 'Prepend')}<input data-p="prepend" data-for="prepend">
           ${cb('cid', 'Caller ID')}<input data-p="cid" data-for="cid">
         </div></div>
-        <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary">Apply to ${src.length} rules</button><button data-p="cancel">Cancel</button></div>`);
+        <div class="tx-prow" style="margin:12px 0 0"><button data-p="go" class="tx-primary">Apply to ${label(src.length)}</button><button data-p="cancel">Cancel</button></div>`);
       // Typing in a field ticks it
       $('panel').querySelectorAll('[data-for]').forEach((el) => {
         el.addEventListener('input', () => { P('c-' + el.dataset.for).checked = true; });
       });
       P('cancel').onclick = kit.hidePanel;
       P('go').onclick = async () => {
-        const on = (k) => P('c-' + k).checked;
+        const on = (k) => !!P('c-' + k)?.checked;
         const val = (k) => P(k).value.trim();
+        if (sos() && on('prefix') && !isEmergencyNumber(val('prefix'))) return tell('Check the number', 'An emergency number has only digits, * and #, such as 112.');
         if (on('dn') && !rangesValid(val('dn'))) return tell('Check the extensions', 'They must look like 100-199, 205.');
         if (on('len') && !rangesValid(val('len'))) return tell('Check the number length', 'It must look like 10 or 9-11.');
         const picked = checkedDepts(P('depts')).map((d) => d.id);
@@ -1830,7 +1930,7 @@
         for (const r of src) {
           const patch = { Id: r.Id };
           const put = (k, v) => { if (JSON.stringify(v ?? '') !== JSON.stringify(r[k] ?? '')) patch[k] = v; };
-          if (on('prefix')) put('Prefix', val('prefix'));
+          if (on('prefix')) { put('Prefix', val('prefix')); if (r.EmergencyRule) put('NumberLengthRanges', withLength(r, val('prefix')).NumberLengthRanges); }
           if (on('len')) put('NumberLengthRanges', textToLength(val('len'), r.NumberLengthRanges));
           if (on('dn')) put('DNRanges', textToDnRanges(val('dn'), r.DNRanges));
           if (on('depts')) {
@@ -1841,7 +1941,7 @@
             put('GroupIds', next);
           }
           const limited = (x) => !!(x.GroupIds?.length || x.DNRanges?.length);
-          if (limited(r) && !limited({ ...r, ...patch })) opened.push(r.Name);
+          if (limited(r) && !limited({ ...r, ...patch }) && !r.EmergencyRule) opened.push(r.Name);
           if (['trunk', 'strip', 'prepend', 'cid'].some(on)) {
             const rt = clone(r.Routes || []);
             while (rt.length < ROUTE_SLOTS) rt.push(emptyRoute());
@@ -1857,7 +1957,8 @@
         }
         if (!items.length) return tell('Nothing to change', 'These settings do not change any of the selected rules.');
         if (!(await preview({
-          title: `Change ${plural(items.length, 'rule')}`, warn: [opened.length && `These rules will have no department or extension left, so they apply to everyone: ${opened.join(', ')}`],
+          title: `Change ${label(items.length)}`, warn: [opened.length && `These rules will have no department or extension left, so they apply to everyone: ${opened.join(', ')}`,
+            sos() && items.some(({ patch }) => patch.Routes) && 'Emergency calls go out through these routes: check that each trunk can call emergency numbers.'],
           head: ['Rule', 'Field', 'Now', 'New'], rows: items.flatMap(({ r, patch }) => patchRows(r, patch).map((x) => [r.Name, ...x])), action: 'Save', file: 'outbound-rules',
         }))) return;
         await kit.batch({
@@ -1873,7 +1974,7 @@
       delete c.Id;
       delete c.GroupNames;
       c.Name = name;
-      if (prefix) c.Prefix = prefix;
+      if (prefix) Object.assign(c, withLength(c, prefix));
       if (groupIds) c.GroupIds = groupIds;
       return c;
     }
@@ -1882,10 +1983,10 @@
       if (!src.length || !orderOk()) return;
       const one = src.length === 1;
       const P = kit.panel(`
-        <div class="tx-panel-h">Duplicate ${one ? esc(src[0].Name) : `${src.length} rules`}</div>
+        <div class="tx-panel-h">Duplicate ${one ? esc(src[0].Name) : label(src.length)}</div>
         <div class="tx-prow">
           ${one ? `<label>New name<input data-p="name" value="${esc(src[0].Name)}"></label>` : '<label>Add to names (optional)<input data-p="suffix"></label>'}
-          <label>Prefix<input data-p="prefix" placeholder="same as original"></label>
+          <label>${sos() ? 'Number' : 'Prefix'}<input data-p="prefix" placeholder="same as original"></label>
         </div>
         <div class="tx-prow">
           <label class="tx-inline"><input type="radio" name="tx-dm" value="keep" checked> Same departments</label>
@@ -1901,21 +2002,22 @@
         const chosen = checkedDepts(P('depts'));
         const prefix = P('prefix').value.trim();
         if (mode() !== 'keep' && !chosen.length) return tell('Tick at least one department');
+        if (sos() && prefix && !isEmergencyNumber(prefix)) return tell('Check the number', 'An emergency number has only digits, * and #, such as 112.');
         const plan = src.flatMap((r) => {
           const name = one ? P('name').value.trim() || r.Name : r.Name + P('suffix').value;
           return mode() === 'each'
             ? chosen.map((d) => makeCopy(r, { name: `${name} - ${d.name}`, prefix, groupIds: [d.id] }))
             : [makeCopy(r, { name, prefix, groupIds: mode() === 'set' ? chosen.map((d) => d.id) : null })];
         });
-        if (!(await preview({ title: `Create ${plural(plan.length, 'rule')} at the bottom of the list`, head: NEW_RULE_HEAD, rows: newRuleRows(plan), action: 'Create', file: 'new-rules' }))) return;
-        await createRules(plan, 'Duplicate rules');
+        if (!(await preview({ title: `Create ${label(plan.length)} at the bottom of the list`, warn: sosWarnings(plan), head: NEW_RULE_HEAD, rows: newRuleRows(plan), action: 'Create', file: 'new-rules' }))) return;
+        await createRules(plan, sos() ? 'Duplicate emergency numbers' : 'Duplicate rules');
       };
     };
 
     // --- Export / import (departments and trunks are matched by name) ---
     $('export').onclick = () => {
       const src = selected.size ? selRules() : rules;
-      saveJson(`outbound-rules-${location.hostname}-${today()}.json`, {
+      saveJson(`${sos() ? 'emergency-numbers' : 'outbound-rules'}-${location.hostname}-${today()}.json`, {
         format: '3cx-tools/outbound-rules', version: 1, source: location.host, exported: new Date().toISOString(),
         rules: src.map((r) => {
           const c = clone(r);
@@ -1925,7 +2027,7 @@
           return c;
         }),
       });
-      status(`Exported ${plural(src.length, 'rule')}.`);
+      status(`Exported ${label(src.length)}.`);
     };
 
     $('import').onclick = () => {
@@ -1933,8 +2035,8 @@
       let plan = [];
       let opened = 0;
       const P = kit.panel(`
-        <div class="tx-panel-h">Import outbound rules</div>
-        <div class="tx-prow tx-muted">Choose an export file or paste its contents. Departments and trunks are matched by name.</div>
+        <div class="tx-panel-h">Import outbound rules or emergency numbers</div>
+        <div class="tx-prow tx-muted">Choose an export file or paste its contents. Departments and trunks are matched by name. Emergency numbers in the file become emergency numbers here.</div>
         <div class="tx-prow"><input type="file" accept=".json,application/json" data-p="file"></div>
         <textarea data-p="json" rows="4"></textarea>
         <div class="tx-prow" style="margin-top:8px"><button data-p="check">Check</button><button data-p="go" class="tx-primary" disabled>Import</button><button data-p="cancel">Cancel</button></div>
@@ -1964,7 +2066,9 @@
             const d = depts.find((x) => x.name.toLowerCase() === String(n).toLowerCase());
             d ? c.GroupIds.push(d.id) : warn.push(`department "${n}" not found`);
           });
-          if (limited && !c.GroupIds.length && !c.DNRanges?.length) { opened++; warn.push('no department matched, so this rule would apply to EVERYONE'); }
+          if (limited && !c.GroupIds.length && !c.DNRanges?.length) { opened++; warn.push(`no department matched, so this ${c.EmergencyRule ? 'emergency number' : 'rule'} would apply to EVERYONE`); }
+          if (c.EmergencyRule && !isEmergencyNumber(c.Prefix)) warn.push('an emergency number without a number: 3CX will refuse it');
+          if (c.EmergencyRule && !lists.sos) warn.push('this 3CX version did not give its emergency numbers, so it may refuse this one');
           c.Routes = (c.Routes || []).map((x, i) => {
             const y = { ...x };
             const want = y._trunk || y.TrunkName;
@@ -1977,16 +2081,16 @@
             setRouteTrunk(y, t ? t.id : -1, trunks);
             return y;
           });
-          if (rules.some((r) => r.Name === c.Name)) warn.push('a rule with this name already exists');
+          if ((c.EmergencyRule ? lists.sos || [] : lists.out).some((r) => r.Name === c.Name)) warn.push(`${c.EmergencyRule ? 'an emergency number' : 'a rule'} with this name already exists`);
           plan.push(c);
-          return `${warn.length ? '⚠' : '✓'} ${c.Name}` + warn.map((w) => `\n    ${w}`).join('');
+          return `${warn.length ? '⚠' : '✓'} ${c.EmergencyRule ? 'Emergency number ' : ''}${c.Name}` + warn.map((w) => `\n    ${w}`).join('');
         });
         P('report').textContent = lines.join('\n');
         P('go').disabled = false;
       };
       P('go').onclick = async () => {
         if (!(await preview({
-          title: `Import ${plural(plan.length, 'rule')} at the bottom of the list`, warn: [opened && `${plural(opened, 'rule')} will apply to everyone, because no department matched.`],
+          title: `Import ${plural(plan.length, 'rule')} at the bottom of the list`, warn: [opened && `${plural(opened, 'rule')} will apply to everyone, because no department matched.`, ...sosWarnings(plan)],
           head: NEW_RULE_HEAD, rows: newRuleRows(plan), action: 'Import', file: 'new-rules',
         }))) return;
         await createRules(plan, 'Import rules');
@@ -1997,15 +2101,19 @@
     $('del').onclick = async () => {
       const src = selRules();
       if (!src.length || !orderOk()) return;
+      // Numbers that would have no emergency rule left: calls to them are then no longer emergency calls
+      const left = sos() ? [...new Set(src.map((r) => String(r.Prefix ?? '').trim()))].filter((n) => !rules.some((x) => !isSel(x.Id) && String(x.Prefix ?? '').trim() === n)) : [];
       if (!(await preview({
-        title: `Delete ${plural(src.length, 'rule')}`, note: 'Undo last change can create them again, until you reload the page.', head: NEW_RULE_HEAD, rows: newRuleRows(src), action: 'Delete', danger: true, file: 'deleted-rules',
+        title: `Delete ${label(src.length)}`, note: 'Undo last change can create them again, until you reload the page.', head: NEW_RULE_HEAD, rows: newRuleRows(src), action: 'Delete', danger: true, file: 'deleted-rules',
+        warn: [left.length && `No emergency number is left for ${left.join(', ')}: calls to ${left.length === 1 ? 'it' : 'them'} are then no longer handled as emergency calls.`],
       }))) return;
       const ids = [...savedOrder];
       await kit.batch({
-        title: 'Delete rules', items: src, noun: 'rule', verb: 'Deleting', done: 'deleted', rest: 'The others stay selected.', label: (r) => r.Name,
+        title: sos() ? 'Delete emergency numbers' : 'Delete rules', items: src, noun: sos() ? 'emergency number' : 'rule', verb: 'Deleting', done: 'deleted', rest: 'The others stay selected.', label: (r) => r.Name,
         fn: async (r, undo) => {
           await api(`/OutboundRules(${r.Id})`, { method: 'DELETE' });
-          undo.add({ label: r.Name, rows: [['Rule', 'deleted', 'created again, in its old place']], fn: undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
+          undo.add({ label: r.Name, rows: [[r.EmergencyRule ? 'Emergency number' : 'Rule', 'deleted', 'created again, in its old place']],
+            fn: r.EmergencyRule ? undoDeleteEmergency(r) : undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
         },
       });
     };
@@ -2026,10 +2134,6 @@
   // Tool: Outbound rule tester (simulation only, never places a call)
   // =====================================================================
   const inRanges = (value, ranges) => ranges.some(([a, b]) => Number(value) >= Number(a) && Number(value) <= Number(b));
-
-  const RULE_FIELDS = 'Id,Name,Prefix,Priority,NumberLengthRanges,DNRanges,GroupIds,GroupNames,Routes';
-  const EMERGENCY_QUERIES = [`?$select=${RULE_FIELDS}&$orderby=Priority`, '']
-    .map((x) => '/OutboundRules/Pbx.GetEmergencyOutboundRules()' + x);
 
   // Extensions that are not users. Call flow apps (RoutePoint) are system-wide: never in a department.
   const SYSTEM_KINDS = { RoutePoint: 'call flow app', Queue: 'queue', RingGroup: 'ring group', IVR: 'digital receptionist' };
@@ -4863,9 +4967,10 @@
 
     // --- The cell with the focus, and typing in it ---
     const cellEl = () => cur && $('list').querySelector(`.tx-r[data-k="${cur.k}"] [data-${cur.edit ? 'in' : 'f'}="${cur.f}"]`);
-    function focusCur() {
-      const el = cellEl();
-      if (!el) return;
+    // force: also when the focus is somewhere else. Without it, a list drawn again by a filter (typing in Search) leaves the focus there
+    function focusCur(force = false) {
+      const el = cellEl(), at = document.activeElement;
+      if (!el || (!force && at && at !== document.body && !$('list').contains(at))) return;
       el.focus();
       if (el.tagName === 'SELECT') el.value = value(users.find((u) => u.key === cur.k), cur.f);
       if (el.tagName === 'INPUT' && cur.typed != null) { el.value = cur.typed; cur.typed = null; }
@@ -4877,7 +4982,7 @@
       const was = cur?.k;
       cur = { k, f, edit, typed };
       L.refresh([...new Set([was, k].filter(Boolean))]);
-      focusCur();
+      focusCur(true);
     }
     // Keep what was typed in the cell, and go to another cell (dr rows, dc columns further)
     function commit(dr = 0, dc = 0) {
@@ -4894,7 +4999,7 @@
       const k = cur.k;
       cur = { k: rows[r]?.key ?? k, f: fields[c], edit: false };
       L.refresh([...new Set([k, cur.k])]);
-      focusCur();
+      focusCur(true);
     }
     $('list').addEventListener('keydown', (e) => {
       if (!cur || kit.busy) return;
@@ -4902,19 +5007,26 @@
       if (cur.edit) {
         if (e.key === 'Enter') { e.preventDefault(); commit(e.shiftKey ? -1 : 1, 0); }
         else if (e.key === 'Tab') { e.preventDefault(); commit(0, e.shiftKey ? -1 : 1); }
-        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cur.edit = false; L.refresh([cur.k]); focusCur(); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cur.edit = false; L.refresh([cur.k]); focusCur(true); }
         return;
       }
       const arrows = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1], Tab: [0, e.shiftKey ? -1 : 1] };
       if (arrows[e.key]) { e.preventDefault(); move(...arrows[e.key]); }
       else if ((e.key === 'Enter' || e.key === 'F2') && !lock(u, cur.f)) { e.preventDefault(); go(cur.k, cur.f, true); }
-      else if ((e.key === 'Delete' || e.key === 'Backspace') && cur.f !== 'dept') { e.preventDefault(); stage(u, cur.f, ''); L.refresh([cur.k]); focusCur(); kit.sync(); }
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && cur.f !== 'dept') { e.preventDefault(); stage(u, cur.f, ''); L.refresh([cur.k]); focusCur(true); kit.sync(); }
       else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !lock(u, cur.f) && cur.f !== 'dept') { e.preventDefault(); go(cur.k, cur.f, true, e.key); }
     });
-    // Leaving a cell keeps what was typed
+    // Leaving a cell keeps what was typed, and leaves the focus where it went (such as Search)
     $('list').addEventListener('focusout', (e) => {
       if (!cur?.edit || !e.target.matches('[data-in]') || $('list').contains(e.relatedTarget)) return;
-      setTimeout(() => { if (cur?.edit && document.activeElement !== cellEl()) commit(); }, 0);
+      setTimeout(() => {
+        const el = cellEl(), u = users.find((x) => x.key === cur?.k);
+        if (!cur?.edit || !el || document.activeElement === el) return;
+        if (u) { const why = stage(u, cur.f, el.value); if (why) status(`${person(u)}: ${why}`); }
+        cur.edit = false;
+        L.refresh([cur.k]);
+        kit.sync();
+      }, 0);
     });
     $('list').addEventListener('change', (e) => { if (e.target.matches('select[data-in]')) commit(); });
     // A block of cells from Excel, from the cell with the focus to the right and down
@@ -5234,8 +5346,6 @@
     number: ['number', 'did', 'did number', 'ddi', 'ddi number', 'phone number', 'nummer', 'did nummer', 'telefoonnummer', 'number of the did'],
     name: ['name', 'display name', 'description', 'label', 'rule', 'rule name', 'naam', 'weergavenaam', 'omschrijving', 'beschrijving'],
   };
-  // The first items of a list, for a line of text
-  const few = (list, n = 10) => list.slice(0, n).join(', ') + (list.length > n ? ', …' : '');
 
   function mountDids(root, ctx) {
     const kit = toolKit(root, ctx, {
@@ -7632,7 +7742,7 @@
     { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays,
       about: 'Copy holidays between departments', words: 'closed days' },
     { id: 'outbound', group: 'Call routing', icon: 'out', title: 'Outbound rules', mount: mountOutbound,
-      about: 'Edit, copy, order, export and import rules', words: 'trunk prefix' },
+      about: 'Edit, copy, order, export and import rules and emergency numbers', words: 'trunk prefix emergency 112 911 999 sos' },
     { id: 'tester', group: 'Call routing', icon: 'check', title: 'Outbound rule tester', mount: mountTester,
       about: 'The rule, trunk and caller ID a call would get', words: 'simulate emergency move user department' },
     { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth,

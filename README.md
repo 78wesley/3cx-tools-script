@@ -17,7 +17,7 @@ The menu groups the tools in **Users**, **Phones**, **Call routing** and **Overv
 | **Phone RPS** | See until when each IP phone is registered with the RPS server of its maker (such as Yealink RPS), and register many phones again at once, so they find your PBX when they start without a configuration (new, or after a factory reset). |
 | **Router phones** | See which phones are behind each router phone (a phone that works as SBC for other phones) or SBC, and whether they are online, and move phones to another router. |
 | **BLF keys** | See every user's BLF keys, edit one user's keys, and copy one user's keys to many users, with the option to leave out the key for each user's own extension. |
-| **Outbound rules** | Create, edit, multi edit, duplicate, reorder and delete rules. Export and import them, also between PBXes. |
+| **Outbound rules** | Create, edit, multi edit, duplicate, reorder and delete rules. Export and import them, also between PBXes. The same for **emergency numbers** (3CX's System › Emergency page), switched with **Rules** at the top: change the trunk or caller ID of all of them at once, make one per department, copy them to another PBX. |
 | **Outbound rule tester** | Enter a number and an extension (user, call flow app, queue, ring group or digital receptionist) to see which rule applies, what each trunk dials, which caller ID is used, and why other rules don't match. |
 | **Call handling** | Queues, ring groups and digital receptionists. See their settings side by side (for queues: ring strategy, ring and wait times, maximum callers, wrap-up, SLA, announcements, callback, recording, where unanswered calls go, intro and music on hold), change one setting for many at once, and **Copy settings** from one to others. **Duplicate**, **Renumber** and **Delete unused** work on the ticked ones. The agents or members count opens them in Queue & ring group members. |
 | **DID numbers** | See every DID number with its trunk and where it goes. Add many numbers to a trunk at once with ranges such as `3100001000-999`, route many numbers at once (all to one destination, or each to the extension in its last digits), make them the users' outbound caller ID, and remove routes. Give the numbers a name right in the list, one name or *the name of where it goes* for many at once, or paste a list from Excel, instead of opening each destination in 3CX. |
@@ -91,6 +91,7 @@ The script only starts on pages of the 3CX admin console (URLs with `#/office/..
 - **Health check** only reads. **Audio files** only reads until you upload, rename or delete. A source the tool can't read is named at the top, and the other checks still run. Audio files doesn't look at call flow apps or users' voicemail greetings, so a file used only there shows as not used.
 - **BLF keys**: 3CX keeps a user's whole key layout as one XML text (`Blfs`), so saving writes all keys of a user at once. Before writing, the tool reads the user again and skips users whose keys were changed in 3CX in the meantime; afterwards it reads everything again and reports what 3CX has. A layout the tool can't fully read is left alone, so nothing in it can get lost.
 - **Copying BLF keys** gives each selected user the source's keys on the same buttons and replaces their own keys. A key that watches or dials the user's own extension can be removed with the next keys moving up one button, removed with that button left empty, or kept. In the editor, BLF and speed dial keys point at users only, and shared parking offers the parking spots already used on other phones. Phones show new keys after they are provisioned again; use **Reprovision** in Phone settings if a phone doesn't.
+- **Emergency numbers** are outbound rules to 3CX too (`EmergencyRule`, with the number as prefix), so **Rules: Emergency numbers** in Outbound rules has the same actions. 3CX checks them before the outbound rules, from the top, and uses the first one with the number that is for the caller (an extension or department; neither means everyone). A rule below one for everyone with the same number is never used, so the list marks it **never used**, and the previews warn before such a rule is created. New emergency numbers come at the bottom; their order can't be changed here, so move them in 3CX. Deleting the last emergency number for a number asks first, and **Undo last change** creates a deleted one again in its old place. The number length is set from the number. 3CX refuses an emergency number whose extensions overlap another one; the preview names those. How the tool writes them (`POST OutboundRules` with `EmergencyRule`, a unique `Priority`) comes from a 3CX forum post, not from 3CX documentation. After a change, check that emergency calls still go out.
 - **Rule order** is saved the way the 3CX console does it: rules move one place up or down at a time. The tool reads the order in 3CX first, makes the fewest moves needed, then reloads the rules and tells you if 3CX did not keep the order.
 - **A user's department** is the one where the user has a real role. Departments with only the `observers` role, such as all the others for a system owner, are not counted. If several are left, the main department (`PrimaryGroupId`) is used.
 - **Department** in the tester starts at the user's current one. Pick another to see which rule would apply after a move, next to the current result. This changes nothing in 3CX, unless you click **Move user to …** and confirm. A move keeps the user's role; the tool reads the user again afterwards and tells you if the result is not as expected.
@@ -113,7 +114,7 @@ All calls go to `/xapi/v1` with a token from `POST /connect/token`. Requests use
 | Phone RPS | `SipDevices` (`Registrar`, `DN`) | `POST Users(id)/Pbx.ResendRps` |
 | Router phones | `SipDevices` (`Registrar`, `DN`), `Users` (`Phones`), `Sbcs` (`Name`, `DisplayName`) if available | `PATCH Users` (`Phones`), `POST Users/Pbx.ReprovisionPhone` |
 | BLF keys | `Users` (`Blfs`), `Groups` | `PATCH Users` (`Blfs`) |
-| Outbound rules | `OutboundRules`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules`, `POST OutboundRules/Pbx.MoveUpDown` |
+| Outbound rules | `OutboundRules`, `OutboundRules/Pbx.GetEmergencyOutboundRules()`, `Trunks`, `Groups` | `POST`, `PATCH`, `DELETE OutboundRules` (also emergency numbers), `POST OutboundRules/Pbx.MoveUpDown` |
 | Tester | `OutboundRules`, `OutboundRules/Pbx.GetEmergencyOutboundRules()`, `Trunks`, `Groups`, `Users`, `Peers` (`CallFlowApps` on versions without `Peers`) | `PATCH Users` (`Groups`, `PrimaryGroupId`), only for **Move user** |
 | Holidays | `Groups`, `Holidays` | `PATCH Groups` |
 | Copy from a template user | `Users` (chosen fields, `ForwardingProfiles`), `Groups`, `Peers` | `PATCH Users` |
@@ -130,9 +131,26 @@ All calls go to `/xapi/v1` with a token from `POST /connect/token`. Requests use
 
 A 3CX update can change these fields. If saving returns an error, make the same change in the 3CX console with DevTools open (F12 → Network) and compare the request. Try changes on a test PBX first, and export your outbound rules before bulk changes.
 
+## Development
+
+The code is in `src/`, one file per part, and `build.js` puts it together into `3cx-tools.user.js`, the file Tampermonkey installs and updates from GitHub. Change the files in `src/`, never `3cx-tools.user.js` itself, and commit both. Only Node.js is needed, no packages.
+
+| Command | What it does |
+|---|---|
+| `node build.js` (`npm run build`) | Builds `3cx-tools.user.js` from `src/` |
+| `node build.js --watch` (`npm run watch`) | Builds again whenever a file in `src/` is saved |
+| `node build.js --check` (`npm run check`) | Tells you (exit code 1) when `3cx-tools.user.js` is not what `src/` builds: run it before a commit |
+| `node build.js --copy-to <file>` | Also writes the build there, for example a Windows folder (with `--watch` too) |
+
+- `src/header.js` is the userscript header. Raise `@version` there and `VERSION` in `src/010-api.js` together; the build stops when they differ.
+- `src/NNN-name.js` are the parts, built in the order of their numbers: helpers and styles first (`010` to `080`), then the tools and what they share, then the tool registry (`330`) and the window (`340`). All parts are one script inside one function, so a part can use what any other part declares, and nothing reaches the page. Code that runs while the script loads (not inside a function) can only use what parts with a lower number declare. Numbers go in steps of ten, so a new part fits in between.
+- The build indents each part by two spaces, checks that the result is valid JavaScript (an error names the part and line in `src/`), and only writes the file when it changes.
+
+**Trying a change in Tampermonkey** without pasting the script: install `dev/3cx-tools-dev.user.js` in Tampermonkey. It loads your local build with `@require file:///...`, and the steps are in its comments: allow Tampermonkey to read file URLs on the browser's extensions page, point `@require` at your build, turn off the GitHub version while you use it, and run `node build.js --watch`. Then reload the 3CX console to get your latest changes. When the code is in WSL and the browser in Windows, either point `@require` at `file://wsl.localhost/<distro>/home/...` or copy the build to Windows with `--copy-to /mnt/c/...`.
+
 ## Adding a tool
 
-Add an entry to the `TOOLS` array with `id`, `group` (one of `TOOL_GROUPS`), `icon`, `title`, `about` (the line in the menu) and `mount(container, ctx)`.
+Put the tool in a new file in `src/` (such as `src/265-tool-example.js`) and add an entry to the `TOOLS` array in `src/330-registry.js` with `id`, `group` (one of `TOOL_GROUPS`), `icon`, `title`, `about` (the line in the menu) and `mount(container, ctx)`.
 
 - `icon` is a key of the `ICONS` object. For a new icon, add its SVG paths there (for example from Feather).
 - `ctx` has `id`, `params` (from a link: `filters` and more), `openTool(id, params)` to open another tool on top, with **Back** to return, and `setTitle(text)`.

@@ -1,0 +1,46 @@
+// =====================================================================
+// Tool registry (add new tools here)
+// =====================================================================
+// The menu shows the tools per group, in this order. about: the line under the title; words: more to find it by.
+// mount(root, ctx) draws the tool in root; ctx has id, params, openTool(id, params) for a link, and setTitle(text).
+const TOOL_GROUPS = ['Users', 'Phones', 'Call routing', 'Overview'];
+const TOOLS = [
+  { id: 'usersheet', group: 'Users', icon: 'table', title: 'Users', mount: mountUserSheet,
+    about: 'Names, e-mail, mobile, caller ID and department in one sheet; renumber, delete unused', words: 'edit spreadsheet excel paste bulk outbound mail renumber change number migrate delete remove unused' },
+  { id: 'members', group: 'Users', icon: 'users', title: 'Queue & ring group members', mount: mountMembers,
+    about: 'Tick the users of a queue or ring group', words: 'agents add remove' },
+  { id: 'memberships', group: 'Users', icon: 'list', title: 'User memberships', mount: mountMemberships,
+    about: 'The queues and ring groups of each user, and queue login', words: 'agents log in out logout status' },
+  { id: 'template', group: 'Users', icon: 'copy', title: 'Copy from a template user', mount: mountTemplate,
+    about: 'Forwarding, hours, voicemail and more, to many users', words: 'settings recording language permissions' },
+  { id: 'blf', group: 'Users', icon: 'grid', title: 'BLF keys', mount: mountBlf,
+    about: 'Edit the phone keys of a user, or copy them to others', words: 'buttons speed dial parking' },
+  { id: 'phones', group: 'Phones', icon: 'phone', title: 'Phone settings', mount: mountPhones,
+    about: 'Language, time zone, ring tone and more; reprovision', words: 'transfer screensaver backlight led date format' },
+  { id: 'firmware', group: 'Phones', icon: 'download', title: 'Phone firmware', mount: mountFirmware,
+    about: 'See which phones have an update, and upgrade them', words: 'version update' },
+  { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps,
+    about: 'Register phones again with the RPS server of their maker', words: 'yealink redirect provisioning resend' },
+  { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters,
+    about: 'Which phones are behind which router phone, and move them', words: 'sbc' },
+  { id: 'callhandling', group: 'Call routing', icon: 'sliders', title: 'Call handling', mount: mountQueueSettings,
+    about: 'Queues, ring groups and digital receptionists: settings, copy, duplicate, renumber, delete', words: 'queue ring group receptionist menu ivr strategy timeout music recording duplicate copy clone renumber delete settings' },
+  { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids,
+    about: 'Add ranges to a trunk, route and name many numbers at once', words: 'inbound rules route phone numbers name rename display label description' },
+  { id: 'officehours', group: 'Call routing', icon: 'clock', title: 'Office hours', mount: mountOfficeHours,
+    about: 'The week of every department side by side', words: 'break times opening hours' },
+  { id: 'holidays', group: 'Call routing', icon: 'calendar', title: 'Department holidays', mount: mountHolidays,
+    about: 'Copy holidays between departments', words: 'closed days' },
+  { id: 'outbound', group: 'Call routing', icon: 'out', title: 'Outbound rules', mount: mountOutbound,
+    about: 'Edit, copy, order, export and import rules and emergency numbers', words: 'trunk prefix emergency 112 911 999 sos' },
+  { id: 'tester', group: 'Call routing', icon: 'check', title: 'Outbound rule tester', mount: mountTester,
+    about: 'The rule, trunk and caller ID a call would get', words: 'simulate emergency move user department' },
+  { id: 'health', group: 'Overview', icon: 'activity', title: 'Health check', mount: mountHealth,
+    about: 'What looks wrong, with a link to where you fix it', words: 'offline errors problems' },
+  { id: 'usage', group: 'Overview', icon: 'target', title: 'Where is it used', mount: mountUsage,
+    about: 'Every place that points to an extension, and replace it', words: 'references find replace unused orphan' },
+  { id: 'audio', group: 'Overview', icon: 'music', title: 'Audio files', mount: mountAudio,
+    about: 'Which prompts and music are used; upload, download, rename, delete', words: 'wav mp3 unused prompt upload download zip rename replace delete remove' },
+  { id: 'snapshot', group: 'Overview', icon: 'layers', title: 'Snapshot & compare', mount: mountSnapshot,
+    about: 'Save the configuration, and see what changed', words: 'backup diff difference export json' },
+];

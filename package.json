@@ -1,0 +1,11 @@
+{
+  "name": "3cx-tools-script",
+  "private": true,
+  "description": "3CX Tools userscript: src/ is built into 3cx-tools.user.js by build.js (no dependencies)",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.js",
+    "watch": "node build.js --watch",
+    "check": "node build.js --check"
+  }
+}
