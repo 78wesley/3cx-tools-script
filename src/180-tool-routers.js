@@ -5,13 +5,34 @@
 // SbcDisplayName of that router; for a router phone the display name reads "<model> (<extension>)". The router
 // phone itself has IsRouter. It goes to the group with its own SbcName, else to the group whose display name ends in
 // its extension, else to the group of another row of the same phone. A group without a router phone is an SBC that
-// is not a phone, or a router phone that could not be matched. Sbcs (only Name and DisplayName), if this 3CX has
-// it, adds the routers that no phone is behind yet.
+// is not a phone, or a router phone that could not be matched. Sbcs, if this 3CX has it, adds the routers that no phone
+// is behind yet, matches a router phone by its MAC address (PhoneMAC), and gives each router's connection: Connection is
+// its live state (up, latency, uptime, CPU, memory, disk, registered phones, calls), next to PublicIP, LocalIPv4 and
+// Version. Connection information reads the router again, with its provisioning link and authentication key (Password),
+// which the tool only shows when asked and never puts in a file.
 // Moving a phone sets Settings.SbcName of the phone in Users.Phones to the SbcName of the new router, and
 // Settings.ProvisionType to SBC when the phone was not behind a router yet (LocalLan, for example). A phone whose
 // Settings.IsSBC is set is a router itself and is left alone. As in Phone settings, the user's whole phone list goes
 // back; then the tool reads it again to check that 3CX kept the change.
-const SBC_QUERY = '/Sbcs?$select=Name,DisplayName';
+const SBC_QUERIES = ['Name,DisplayName,PhoneMAC,HasConnection,Connection,PublicIP,LocalIPv4,Version', 'Name,DisplayName,PhoneMAC', 'Name,DisplayName']
+  .map((x) => '/Sbcs?$select=' + x);
+const sbcPath = (name) => `/Sbcs('${encodeURIComponent(String(name).replace(/'/g, "''"))}')`;
+// Connected: true or false, or null when 3CX did not say
+const sbcUp = (s) => (typeof s?.Connection?.Up === 'boolean' ? s.Connection.Up : typeof s?.HasConnection === 'boolean' ? s.HasConnection : null);
+// An ISO 8601 duration such as P1DT2H5M3.2S, as its two largest parts: "1 d 2 h"
+function durationText(iso) {
+  const m = /^-?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(String(iso ?? ''));
+  if (!m) return iso ? String(iso) : '';
+  const parts = [[m[1], 'd'], [m[2], 'h'], [m[3], 'min'], [Math.floor(Number(m[4] || 0)), 's']].filter(([v]) => Number(v) > 0).map(([v, u]) => `${Number(v)} ${u}`);
+  return parts.slice(0, 2).join(' ') || 'less than a second';
+}
+// One line about a router's connection, for the title of its badge
+function sbcSummary(s) {
+  const c = s?.Connection || {};
+  return [c.ElapsedTime && `connected for ${durationText(c.ElapsedTime)}`, c.Latency != null && `latency ${c.Latency} ms`,
+    c.RegisteredPhones != null && `${plural(Number(c.RegisteredPhones), 'phone')} registered`, c.Calls != null && plural(Number(c.Calls), 'call'),
+    s?.PublicIP && `public IP ${s.PublicIP}`, s?.Version && `version ${s.Version}`].filter(Boolean).join(', ');
+}
 const isSbcProv = (v) => String(v ?? '').toUpperCase() === 'SBC';
 // Only phones that 3CX provisions (they have a MAC address) can get a router; a router phone can't go behind another
 const canMove = (d) => !d.router && !!macKey(d.mac) && d.userId != null;
@@ -26,11 +47,12 @@ function routerGroups(devices, sbcs = []) {
     g.sbc = g.sbc || sbc || '';
     return g;
   };
-  for (const s of sbcs) if (s.Name) group(s.Name, s.DisplayName || s.Name, s.Name);
+  for (const s of sbcs) if (s.Name) group(s.Name, s.DisplayName || s.Name, s.Name).info = s;
   for (const d of devices) if (d.provType === 'SBC' && !d.router) group(d.sbcName || d.sbcLabel || '?', d.sbcLabel || 'Unknown router', d.sbcName).phones.push(d);
   for (const d of devices.filter((x) => x.router)) {
     const all = [...groups.values()];
-    (all.find((g) => d.sbcName && g.key === d.sbcName)
+    (all.find((g) => g.info?.PhoneMAC && d.mac && macKey(g.info.PhoneMAC) === macKey(d.mac))
+      || all.find((g) => d.sbcName && g.key === d.sbcName)
       || all.find((g) => /\((\d+)\)\s*$/.exec(g.label)?.[1] === d.number)
       || all.find((g) => d.mac && g.routers.some((r) => r.mac === d.mac))
       || group(d.sbcName || 'router:' + d.key, `${d.model} (${d.number})`, d.sbcName)).routers.push(d);
@@ -51,7 +73,7 @@ function mountRouters(root, ctx) {
       </label>${SHOW_FILTER()}`,
     tools: `<button data-r="expand">Expand all</button><button data-r="collapse">Collapse all</button><span class="tx-sep"></span>
       <button data-r="none">Uncheck all</button><button data-r="move">Move to router</button>
-      <span class="tx-muted">Click a router to fold it, tick phones to move them</span>`,
+      <span class="tx-muted">Click a router to fold it, tick phones to move them, Connection information for the details of a router</span>`,
     render: () => render(), load,
     buttons: () => {
       const n = selPhones().length;
@@ -93,7 +115,7 @@ function mountRouters(root, ctx) {
   async function load() {
     status('Loading phones...');
     try {
-      const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), getAll(SBC_QUERY).catch(() => [])]);
+      const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), firstWorking(SBC_QUERIES).catch(() => [])]);
       devices = rows.map(sipDevice);
       data = routerGroups(devices, sbcs);
       feats = { registrar: rows.some((x) => x.Registrar), depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)), online: rows.some((x) => typeof x.Online === 'boolean') };
@@ -103,8 +125,10 @@ function mountRouters(root, ctx) {
       kit.able('online', feats.online);
       kit.note(rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '');
       render();
-      const behind = data.groups.reduce((n, g) => n + g.phones.length, 0);
-      status(`${plural(data.groups.length, 'router')} with ${plural(behind, 'phone')} behind them. ${plural(data.rest.length, 'phone')} not behind a router.`);
+      const behind = data.groups.reduce((n, g) => n + g.phones.length, 0), known = data.groups.filter((g) => sbcUp(g.info) !== null);
+      const down = known.filter((g) => !sbcUp(g.info)).length;
+      status(`${plural(data.groups.length, 'router')}${known.length ? ` (${down ? `${down} not connected` : 'all connected'})` : ''} with ${plural(behind, 'phone')} behind them. ` +
+        `${plural(data.rest.length, 'phone')} not behind a router.`);
       return '';
     } catch (e) {
       status('Error: ' + errorText(e));
@@ -132,12 +156,60 @@ function mountRouters(root, ctx) {
       const router = g.routers.map((r) => `${onlineDot(r.online)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
       const about = g.rest ? '' : router ? `Router phone: ${router}`
         : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
-      const on = g.phones.filter((d) => d.online === true).length;
+      const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info);
+      const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
       groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
-        html: `<b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
-          <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>` });
+        html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
+          <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
+          ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
     }
     L.draw(groups.flatMap((g) => g.rows), devices.length, groups);
+  }
+
+  // --- Connection information of a router: read again, so it is the state now ---
+  $('list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-conn]');
+    if (b && !kit.busy) showConnection(data.groups.find((g) => g.key === b.dataset.conn));
+  });
+  async function showConnection(g) {
+    if (!g?.info) return;
+    status(`Reading ${g.label}...`);
+    let s = g.info, problem = '';
+    try { s = { ...g.info, ...stripOdata(await api(sbcPath(g.info.Name))) }; } catch (e) { problem = errorText(e); }
+    status('');
+    const c = s.Connection || {}, up = sbcUp(s), has = (v) => v != null && v !== '';
+    const rows = [
+      ['Status', up === true ? 'Connected' : up === false ? 'Not connected' : 'Not known'],
+      ['Connected for', up ? durationText(c.ElapsedTime) : ''],
+      ['Latency', has(c.Latency) ? `${c.Latency} ms` : ''],
+      ['Registered phones', c.RegisteredPhones],
+      ['Calls now', c.Calls],
+      ['CPU', c.Cpu], ['Memory', c.Memory], ['Disk', c.Disk],
+      ['UDP', typeof c.UdpActive === 'boolean' ? (c.UdpActive ? 'Active' : 'Not active') : ''],
+      ['Public IP', s.PublicIP], ['Local IP', s.LocalIPv4], ['Version', s.Version],
+      ['Router phone', g.routers.map((r) => `${r.number} ${r.name} · ${r.model} · ${r.mac}`).join('\n')],
+      ['Name in 3CX', s.Name],
+      ['Provisioning link', s.ProvisionLink, 'copy'],
+      ['Authentication key', s.Password, 'secret'],
+    ].filter(([, v]) => has(v));
+    const plain = rows.filter(([, , how]) => how !== 'secret');
+    const html = (problem ? `<div class="tx-dnote tx-warn">⚠ 3CX did not answer just now (${esc(problem)}), so these are the values from when the list was loaded.</div>` : '') +
+      `<dl class="tx-kv">${rows.map(([k, v, how], i) => `<dt>${esc(k)}</dt><dd data-v="${i}">${how === 'secret' ? '••••••••' : esc(v)}</dd>` +
+        `<div>${how === 'secret' ? `<button class="tx-b" data-show="${i}">Show</button>` : ''}${how ? `<button class="tx-b" data-copy="${i}">Copy</button>` : ''}</div>`).join('')}</dl>` +
+      (rows.some(([, , how]) => how === 'secret') ? '<div class="tx-dnote tx-muted">The authentication key and the provisioning link connect a router to this PBX: share them only with whoever sets up the router.</div>' : '');
+    await openDialog({
+      title: `Connection information: ${g.label}`, html,
+      buttons: [{ label: 'Copy all', run: async (b) => { b.textContent = (await copyText(plain.map(([k, v]) => `${k}: ${v}`).join('\n'))) ? 'Copied (without the key)' : 'Copying failed'; } },
+        { gap: true }, { label: 'Close', value: true, cls: 'tx-primary', focus: true }],
+      wire: (el) => el.addEventListener('click', async (e) => {
+        const show = e.target.closest('[data-show]'), copy = e.target.closest('[data-copy]');
+        if (show) {
+          const dd = el.querySelector(`[data-v="${show.dataset.show}"]`), hidden = show.textContent === 'Show';
+          dd.textContent = hidden ? rows[show.dataset.show][1] : '••••••••';
+          show.textContent = hidden ? 'Hide' : 'Show';
+        } else if (copy) copy.textContent = (await copyText(String(rows[copy.dataset.copy][1]))) ? 'Copied' : 'Copying failed';
+      }),
+    });
   }
 
   // --- Move phones to another router ---

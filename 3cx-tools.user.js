@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         3CX Tools
 // @namespace    https://github.com/78wesley/3cx-tools-script
-// @version      4.8.0
+// @version      4.9.0
 // @description  Adds missing admin features to the 3CX V20 console: bulk queue/ring group members, user memberships with login status per queue, edit users in a sheet, copy settings from a template user, BLF keys, renumber and duplicate extensions, phone settings, firmware and RPS, phones per router phone, queue and ring group settings side by side, DID ranges, routing and names, office hours and holidays, outbound rules and emergency numbers manager, outbound rule tester, health check, where an extension is used, delete unused users, queues, ring groups and receptionists, audio files (usage, bulk upload, download, rename, delete unused), snapshot and compare. A preview before every bulk change, results, and undo
 // @author       @78wesley
 // @license      MIT
@@ -27,7 +27,7 @@
   'use strict';
   if (window.top !== window.self) return; // never inside iframes
 
-  const VERSION = '4.8.0';
+  const VERSION = '4.9.0';
   const API = '/xapi/v1';
 
   // =====================================================================
@@ -442,6 +442,11 @@
     #tx-overlay .tx-dialog h3{margin:0;padding:14px 18px;font-size:15px;border-bottom:1px solid var(--tx-border);flex:none}
     .tx-dbody{overflow:auto;min-height:0;padding:6px 0}
     .tx-dnote{padding:6px 18px;white-space:pre-line;overflow-wrap:anywhere}
+    .tx-kv{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:6px 14px;align-items:center;margin:0;padding:6px 18px}
+    .tx-kv dt{color:var(--tx-muted)}
+    .tx-kv dd{margin:0;white-space:pre-line;overflow-wrap:anywhere;user-select:text}
+    .tx-kv > div{display:flex;gap:6px}
+    #tx-overlay .tx-kv button.tx-b{padding:2px 10px;font-size:12px}
     .tx-preview{margin-top:6px;border-top:1px solid var(--tx-border)}
     .tx-list.tx-preview .tx-r > div{white-space:normal;overflow-wrap:anywhere}
     .tx-list.tx-preview .tx-r > div:first-child{padding-left:18px}
@@ -1495,16 +1500,19 @@
   // Priorities in use: those of the outbound rules and of the emergency rules, as 3CX has them now
   const takenPriorities = async () => new Set([...(await getAll('/OutboundRules?$select=Id,Priority')), ...(await loadEmergency().catch(() => []))]
     .map((r) => Number(r.Priority)).filter(Number.isFinite));
-  // Put the rules in this order, one move at a time; progress(i, count, id, up) before each move
-  async function applyOrder(want, progress = () => {}) {
-    const now = (await rulePriorities()).map((r) => r.Id);
+  // The rules of one list in their order, as 3CX has them now: the emergency numbers or the outbound rules
+  const orderOf = (emergency) => (emergency ? loadEmergency : rulePriorities);
+  // Put the rules of a list in this order, one move at a time; progress(i, count, id, up) before each move. The console
+  // moves emergency numbers with the same call as outbound rules (Pbx.MoveUpDown), each within its own list.
+  async function applyOrder(want, progress = () => {}, current = rulePriorities) {
+    const now = (await current()).map((r) => r.Id);
     if (now.length !== want.length || now.some((id) => !want.includes(id))) throw new Error('rules were added or deleted in 3CX in the meantime, so nothing was moved');
     const steps = moveSteps(now, want);
     for (let i = 0; i < steps.length; i++) {
       progress(i, steps.length, steps[i].id, steps[i].up);
       await api('/OutboundRules/Pbx.MoveUpDown', { method: 'POST', body: JSON.stringify({ up: steps[i].up, id: steps[i].id }) });
     }
-    if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('3CX did not keep the new order');
+    if ((await current()).map((r) => r.Id).join() !== want.join()) throw new Error('3CX did not keep the new order');
   }
   // Undo of creating a rule: delete it, unless it was changed after that
   const undoCreate = (id, rule) => async () => {
@@ -1512,20 +1520,14 @@
     if (RULE_KEYS.some((k) => !sameRule(rule[k], now[k], k))) throw new Error('changed in 3CX after this run, so it is left as it is');
     await api(`/OutboundRules(${id})`, { method: 'DELETE' });
   };
-  // Undo of deleting an emergency rule: create it again with its priority, so in its old place, unless that is taken now
-  const undoDeleteEmergency = (rule) => async () => {
-    const taken = await takenPriorities(), old = Number(rule.Priority);
-    const free = Number.isFinite(old) && !taken.has(old);
-    await createRule(rule, free ? old : Math.max(0, ...taken) + 1);
-    return free ? '' : 'created again at the bottom of the emergency numbers, because its place was taken';
-  };
-  // Undo of deleting a rule: create it again, right below the nearest rule that was above it. above: ids, from the top
+  // Undo of deleting a rule: create it again at the bottom of its list (with a priority no rule has), then move it right
+  // below the nearest rule that was above it. above: ids of its list, from the top
   const undoDelete = (rule, above) => async () => {
-    const list = await rulePriorities();
-    const id = await createRule(rule, Math.max(0, ...list.map((r) => Number(r.Priority) || 0)) + 1);
+    const current = orderOf(rule.EmergencyRule), list = await current();
+    const id = await createRule(rule, Math.max(0, ...(await takenPriorities())) + 1);
     const ids = list.map((r) => r.Id), under = above.filter((x) => ids.includes(x)).pop();
     ids.splice(under == null ? 0 : ids.indexOf(under) + 1, 0, id);
-    await applyOrder(ids);
+    await applyOrder(ids, undefined, current);
   };
 
   function mountOutbound(root, ctx) {
@@ -1536,7 +1538,7 @@
       top: `<label>Rules<select data-r="kind"><option value="out">Outbound rules</option><option value="sos">Emergency numbers</option></select></label>
         ${SEARCH_FILTER('name, number, trunk, department')}${SHOW_FILTER()}`,
       tools: `<button data-r="new">New</button><button data-r="multi">Edit</button><button data-r="dup">Duplicate</button><button data-r="del" class="tx-danger">Delete</button>
-        <span class="tx-sep" data-r="ordersep"></span>
+        <span class="tx-sep"></span>
         <button data-r="up" title="Move selected up" aria-label="Move selected up">↑</button><button data-r="down" title="Move selected down" aria-label="Move selected down">↓</button>
         <span class="tx-sep"></span>
         <button data-r="export" title="To a file that you can import here or in another 3CX">Export</button><button data-r="import">Import</button><button data-r="test">Test</button>`,
@@ -1547,8 +1549,6 @@
         $('multi').textContent = n > 1 ? `Edit ${n} ${sos() ? 'numbers' : 'rules'}` : 'Edit';
         $('export').textContent = n ? 'Export selected' : 'Export all';
         for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n;
-        // Emergency numbers keep the order 3CX has: how its console moves them is not known
-        for (const r of ['up', 'down', 'ordersep']) $(r).style.display = sos() ? 'none' : '';
         for (const r of ['up', 'down']) $(r).disabled = !n || !canMove();
         for (const r of ['resetorder', 'saveorder']) $(r).style.display = orderDirty() ? '' : 'none';
       },
@@ -1569,18 +1569,22 @@
     const isSel = (id) => selected.has(String(id));
     const selRules = () => order.filter(isSel).map(byId);
     const orderDirty = () => order.join() !== savedOrder.join();
-    // Only the whole list of outbound rules can be put in order
-    const canMove = () => !sos() && !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
+    // Only the whole list can be put in order
+    const canMove = () => !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
     const label = (n) => plural(n, sos() ? 'emergency number' : 'rule');
-    // An emergency rule 3CX never gets to: one above it has the same number and is for everyone
-    const shadowedBy = (r) => (!r.EmergencyRule ? null
-      : (lists.sos || []).slice(0, (lists.sos || []).findIndex((x) => x.Id === r.Id)).find((x) => sameNumber(x, r) && forEveryone(x)) || null);
-    const shadowText = (x) => `"${x.Name}" above it has the same number and is for everyone, so 3CX never gets to this one. Move it below in 3CX (System › Emergency).`;
+    // An emergency rule 3CX never gets to: one above it has the same number and is for everyone. In the order shown, so a
+    // move that is not saved yet shows its effect
+    const shadowedBy = (r) => {
+      if (!r.EmergencyRule) return null;
+      const list = sos() ? order.map(byId) : lists.sos || [];
+      return list.slice(0, list.findIndex((x) => x?.Id === r.Id)).find((x) => x && sameNumber(x, r) && forEveryone(x)) || null;
+    };
+    const shadowText = (x) => `"${x.Name}" above it has the same number and is for everyone, so 3CX never gets to this one. Move this one above it, or that one to the bottom.`;
     // What to know before creating emergency rules (plan: the new rules, which come at the bottom)
     const sosWarnings = (plan) => {
       const list = plan.filter((c) => c.EmergencyRule), out = [];
       const below = list.filter((c) => (lists.sos || []).some((x) => sameNumber(x, c) && forEveryone(x)));
-      if (below.length) out.push(`${plural(below.length, 'new emergency number')} (${few(below.map((c) => c.Name), 5)}) ${below.length === 1 ? 'comes' : 'come'} below one for everyone with the same number, so 3CX would never use ${below.length === 1 ? 'it' : 'them'}. Move that one to the bottom in 3CX (System › Emergency) afterwards.`);
+      if (below.length) out.push(`${plural(below.length, 'new emergency number')} (${few(below.map((c) => c.Name), 5)}) ${below.length === 1 ? 'comes' : 'come'} below one for everyone with the same number, so 3CX would never use ${below.length === 1 ? 'it' : 'them'}. Drag that one to the bottom afterwards and click Save order.`);
       // Extensions that two emergency rules share (3CX refuses a new one whose extensions overlap those of another, per the forum)
       const spans = (r) => (r.DNRanges || []).map((x) => [Number(x.From), Number(x.To || x.From)]).filter(([f, t]) => Number.isFinite(f) && Number.isFinite(t));
       const overlap = (a, b) => spans(a).some(([f1, t1]) => spans(b).some(([f2, t2]) => f1 <= t2 && f2 <= t1));
@@ -1667,12 +1671,12 @@
       selected = new Set([...selected].filter((id) => rules.some((r) => String(r.Id) === id)));
       $('kind').value = kind;
       kit.note(sos() ? 'Emergency numbers are the System › Emergency page of 3CX. 3CX checks them before the outbound rules, from the top: the first one with the ' +
-        'number that is for the caller (extension or department; neither means everyone) is used, so put one for everyone at the bottom. Change their order in 3CX. ' +
+        'number that is for the caller (extension or department; neither means everyone) is used, so put one for everyone at the bottom. ' +
         'After a change, check that emergency calls still go out; ask your provider how to test.' : '');
     }
     function loaded() {
       const hidden = sos() ? rules.filter(shadowedBy).length : 0;
-      status(sos() ? `${label(rules.length)}${hidden ? `, ${hidden} never used` : ''}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Double-click to edit.`
+      status(sos() ? `${label(rules.length)}${hidden ? `, ${hidden} never used` : ''}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`
         : `${label(rules.length)}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
     }
     $('kind').onchange = () => {
@@ -1699,20 +1703,23 @@
     $('resetorder').onclick = () => { order = [...savedOrder]; render(); };
     $('saveorder').onclick = async () => {
       const want = [...order], old = [...savedOrder], names = new Map(rules.map((r) => [r.Id, r.Name]));
+      // The list this order is of, also for an undo when the other list is shown
+      const em = sos(), current = orderOf(em), what = em ? 'Order of the emergency numbers' : 'Order of the rules';
       const steps = moveSteps(old, want);
       if (!(await preview({
-        title: 'Save the new order', note: `3CX moves rules one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${plural(new Set(steps.map((x) => x.id)).size, 'rule')}.`,
+        title: `Save the new order${em ? ' of the emergency numbers' : ''}`, note: `3CX moves ${em ? 'them' : 'rules'} one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${label(new Set(steps.map((x) => x.id)).size)}.`,
+        warn: [em && 'Emergency calls use the first emergency number in this order that is for the caller: check that the order is right.'],
         head: ['Rule', 'Now', 'New'], rows: want.filter((id, i) => old[i] !== id).map((id) => [names.get(id), `${old.indexOf(id) + 1}`, `${want.indexOf(id) + 1}`]), action: 'Save order', file: 'rule-order',
       }))) return;
       const progress = (i, n, id, up) => status(`Saving order, move ${i + 1}/${n}: ${names.get(id)} ${up ? 'up' : 'down'}`);
       await kit.batch({
-        title: 'Order of the rules', items: [want], noun: 'order', label: () => 'Order of the outbound rules',
+        title: what, items: [want], noun: 'order', label: () => em ? 'Order of the emergency numbers' : 'Order of the outbound rules',
         fn: async (_, undo) => {
-          undo.add({ label: 'Order of the rules', rows: old.filter((id, i) => want[i] !== id).map((id) => [names.get(id), `${want.indexOf(id) + 1}`, `${old.indexOf(id) + 1}`]), fn: async () => {
-            if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('the order was changed in 3CX after this run, so it is left as it is');
-            await applyOrder(old);
+          undo.add({ label: what, rows: old.filter((id, i) => want[i] !== id).map((id) => [names.get(id), `${want.indexOf(id) + 1}`, `${old.indexOf(id) + 1}`]), fn: async () => {
+            if ((await current()).map((r) => r.Id).join() !== want.join()) throw new Error('the order was changed in 3CX after this run, so it is left as it is');
+            await applyOrder(old, undefined, current);
           } });
-          await applyOrder(want, progress);
+          await applyOrder(want, progress, current);
         },
       });
     };
@@ -2113,7 +2120,7 @@
         fn: async (r, undo) => {
           await api(`/OutboundRules(${r.Id})`, { method: 'DELETE' });
           undo.add({ label: r.Name, rows: [[r.EmergencyRule ? 'Emergency number' : 'Rule', 'deleted', 'created again, in its old place']],
-            fn: r.EmergencyRule ? undoDeleteEmergency(r) : undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
+            fn: undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
         },
       });
     };
@@ -3307,13 +3314,34 @@
   // SbcDisplayName of that router; for a router phone the display name reads "<model> (<extension>)". The router
   // phone itself has IsRouter. It goes to the group with its own SbcName, else to the group whose display name ends in
   // its extension, else to the group of another row of the same phone. A group without a router phone is an SBC that
-  // is not a phone, or a router phone that could not be matched. Sbcs (only Name and DisplayName), if this 3CX has
-  // it, adds the routers that no phone is behind yet.
+  // is not a phone, or a router phone that could not be matched. Sbcs, if this 3CX has it, adds the routers that no phone
+  // is behind yet, matches a router phone by its MAC address (PhoneMAC), and gives each router's connection: Connection is
+  // its live state (up, latency, uptime, CPU, memory, disk, registered phones, calls), next to PublicIP, LocalIPv4 and
+  // Version. Connection information reads the router again, with its provisioning link and authentication key (Password),
+  // which the tool only shows when asked and never puts in a file.
   // Moving a phone sets Settings.SbcName of the phone in Users.Phones to the SbcName of the new router, and
   // Settings.ProvisionType to SBC when the phone was not behind a router yet (LocalLan, for example). A phone whose
   // Settings.IsSBC is set is a router itself and is left alone. As in Phone settings, the user's whole phone list goes
   // back; then the tool reads it again to check that 3CX kept the change.
-  const SBC_QUERY = '/Sbcs?$select=Name,DisplayName';
+  const SBC_QUERIES = ['Name,DisplayName,PhoneMAC,HasConnection,Connection,PublicIP,LocalIPv4,Version', 'Name,DisplayName,PhoneMAC', 'Name,DisplayName']
+    .map((x) => '/Sbcs?$select=' + x);
+  const sbcPath = (name) => `/Sbcs('${encodeURIComponent(String(name).replace(/'/g, "''"))}')`;
+  // Connected: true or false, or null when 3CX did not say
+  const sbcUp = (s) => (typeof s?.Connection?.Up === 'boolean' ? s.Connection.Up : typeof s?.HasConnection === 'boolean' ? s.HasConnection : null);
+  // An ISO 8601 duration such as P1DT2H5M3.2S, as its two largest parts: "1 d 2 h"
+  function durationText(iso) {
+    const m = /^-?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/.exec(String(iso ?? ''));
+    if (!m) return iso ? String(iso) : '';
+    const parts = [[m[1], 'd'], [m[2], 'h'], [m[3], 'min'], [Math.floor(Number(m[4] || 0)), 's']].filter(([v]) => Number(v) > 0).map(([v, u]) => `${Number(v)} ${u}`);
+    return parts.slice(0, 2).join(' ') || 'less than a second';
+  }
+  // One line about a router's connection, for the title of its badge
+  function sbcSummary(s) {
+    const c = s?.Connection || {};
+    return [c.ElapsedTime && `connected for ${durationText(c.ElapsedTime)}`, c.Latency != null && `latency ${c.Latency} ms`,
+      c.RegisteredPhones != null && `${plural(Number(c.RegisteredPhones), 'phone')} registered`, c.Calls != null && plural(Number(c.Calls), 'call'),
+      s?.PublicIP && `public IP ${s.PublicIP}`, s?.Version && `version ${s.Version}`].filter(Boolean).join(', ');
+  }
   const isSbcProv = (v) => String(v ?? '').toUpperCase() === 'SBC';
   // Only phones that 3CX provisions (they have a MAC address) can get a router; a router phone can't go behind another
   const canMove = (d) => !d.router && !!macKey(d.mac) && d.userId != null;
@@ -3328,11 +3356,12 @@
       g.sbc = g.sbc || sbc || '';
       return g;
     };
-    for (const s of sbcs) if (s.Name) group(s.Name, s.DisplayName || s.Name, s.Name);
+    for (const s of sbcs) if (s.Name) group(s.Name, s.DisplayName || s.Name, s.Name).info = s;
     for (const d of devices) if (d.provType === 'SBC' && !d.router) group(d.sbcName || d.sbcLabel || '?', d.sbcLabel || 'Unknown router', d.sbcName).phones.push(d);
     for (const d of devices.filter((x) => x.router)) {
       const all = [...groups.values()];
-      (all.find((g) => d.sbcName && g.key === d.sbcName)
+      (all.find((g) => g.info?.PhoneMAC && d.mac && macKey(g.info.PhoneMAC) === macKey(d.mac))
+        || all.find((g) => d.sbcName && g.key === d.sbcName)
         || all.find((g) => /\((\d+)\)\s*$/.exec(g.label)?.[1] === d.number)
         || all.find((g) => d.mac && g.routers.some((r) => r.mac === d.mac))
         || group(d.sbcName || 'router:' + d.key, `${d.model} (${d.number})`, d.sbcName)).routers.push(d);
@@ -3353,7 +3382,7 @@
         </label>${SHOW_FILTER()}`,
       tools: `<button data-r="expand">Expand all</button><button data-r="collapse">Collapse all</button><span class="tx-sep"></span>
         <button data-r="none">Uncheck all</button><button data-r="move">Move to router</button>
-        <span class="tx-muted">Click a router to fold it, tick phones to move them</span>`,
+        <span class="tx-muted">Click a router to fold it, tick phones to move them, Connection information for the details of a router</span>`,
       render: () => render(), load,
       buttons: () => {
         const n = selPhones().length;
@@ -3395,7 +3424,7 @@
     async function load() {
       status('Loading phones...');
       try {
-        const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), getAll(SBC_QUERY).catch(() => [])]);
+        const [rows, sbcs] = await Promise.all([firstWorking(SIP_DEVICES), firstWorking(SBC_QUERIES).catch(() => [])]);
         devices = rows.map(sipDevice);
         data = routerGroups(devices, sbcs);
         feats = { registrar: rows.some((x) => x.Registrar), depts: rows.some((x) => Array.isArray(x.DN?.MemberOf)), online: rows.some((x) => typeof x.Online === 'boolean') };
@@ -3405,8 +3434,10 @@
         kit.able('online', feats.online);
         kit.note(rows.length && !feats.registrar ? 'This 3CX version did not return the details of the phones (Registrar), so it is not known which phones are behind a router.' : '');
         render();
-        const behind = data.groups.reduce((n, g) => n + g.phones.length, 0);
-        status(`${plural(data.groups.length, 'router')} with ${plural(behind, 'phone')} behind them. ${plural(data.rest.length, 'phone')} not behind a router.`);
+        const behind = data.groups.reduce((n, g) => n + g.phones.length, 0), known = data.groups.filter((g) => sbcUp(g.info) !== null);
+        const down = known.filter((g) => !sbcUp(g.info)).length;
+        status(`${plural(data.groups.length, 'router')}${known.length ? ` (${down ? `${down} not connected` : 'all connected'})` : ''} with ${plural(behind, 'phone')} behind them. ` +
+          `${plural(data.rest.length, 'phone')} not behind a router.`);
         return '';
       } catch (e) {
         status('Error: ' + errorText(e));
@@ -3434,12 +3465,60 @@
         const router = g.routers.map((r) => `${onlineDot(r.online)}<b>${esc(r.number)}</b> ${esc(r.name)} · ${esc(r.model)} · ${esc(r.mac)}`).join('; ');
         const about = g.rest ? '' : router ? `Router phone: ${router}`
           : '<span class="tx-faint">No phone in the list is this router: an SBC, or a router phone that could not be matched</span>';
-        const on = g.phones.filter((d) => d.online === true).length;
+        const on = g.phones.filter((d) => d.online === true).length, up = sbcUp(g.info);
+        const state = up === null ? '' : `<span class="tx-badge ${up ? 'new' : 'rem'}" title="${esc(sbcSummary(g.info))}">${up ? 'connected' : 'not connected'}</span>`;
         groups.push({ key: g.key, rows, empty: g.phones.length ? 'No phones match the filters.' : 'No phones behind this router.',
-          html: `<b>${esc(g.label)}</b><span class="tx-gr">${about}</span><span class="sp"></span>
-            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>` });
+          html: `<b>${esc(g.label)}</b>${state}<span class="tx-gr">${about}</span><span class="sp"></span>
+            <span class="tx-gn">${plural(g.phones.length, 'phone')}${feats.online ? `, ${on} online` : ''}${rows.length < g.phones.length ? ` · ${rows.length} shown` : ''}</span>
+            ${g.info ? `<button class="tx-b" data-conn="${esc(g.key)}">Connection information</button>` : ''}` });
       }
       L.draw(groups.flatMap((g) => g.rows), devices.length, groups);
+    }
+
+    // --- Connection information of a router: read again, so it is the state now ---
+    $('list').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-conn]');
+      if (b && !kit.busy) showConnection(data.groups.find((g) => g.key === b.dataset.conn));
+    });
+    async function showConnection(g) {
+      if (!g?.info) return;
+      status(`Reading ${g.label}...`);
+      let s = g.info, problem = '';
+      try { s = { ...g.info, ...stripOdata(await api(sbcPath(g.info.Name))) }; } catch (e) { problem = errorText(e); }
+      status('');
+      const c = s.Connection || {}, up = sbcUp(s), has = (v) => v != null && v !== '';
+      const rows = [
+        ['Status', up === true ? 'Connected' : up === false ? 'Not connected' : 'Not known'],
+        ['Connected for', up ? durationText(c.ElapsedTime) : ''],
+        ['Latency', has(c.Latency) ? `${c.Latency} ms` : ''],
+        ['Registered phones', c.RegisteredPhones],
+        ['Calls now', c.Calls],
+        ['CPU', c.Cpu], ['Memory', c.Memory], ['Disk', c.Disk],
+        ['UDP', typeof c.UdpActive === 'boolean' ? (c.UdpActive ? 'Active' : 'Not active') : ''],
+        ['Public IP', s.PublicIP], ['Local IP', s.LocalIPv4], ['Version', s.Version],
+        ['Router phone', g.routers.map((r) => `${r.number} ${r.name} · ${r.model} · ${r.mac}`).join('\n')],
+        ['Name in 3CX', s.Name],
+        ['Provisioning link', s.ProvisionLink, 'copy'],
+        ['Authentication key', s.Password, 'secret'],
+      ].filter(([, v]) => has(v));
+      const plain = rows.filter(([, , how]) => how !== 'secret');
+      const html = (problem ? `<div class="tx-dnote tx-warn">⚠ 3CX did not answer just now (${esc(problem)}), so these are the values from when the list was loaded.</div>` : '') +
+        `<dl class="tx-kv">${rows.map(([k, v, how], i) => `<dt>${esc(k)}</dt><dd data-v="${i}">${how === 'secret' ? '••••••••' : esc(v)}</dd>` +
+          `<div>${how === 'secret' ? `<button class="tx-b" data-show="${i}">Show</button>` : ''}${how ? `<button class="tx-b" data-copy="${i}">Copy</button>` : ''}</div>`).join('')}</dl>` +
+        (rows.some(([, , how]) => how === 'secret') ? '<div class="tx-dnote tx-muted">The authentication key and the provisioning link connect a router to this PBX: share them only with whoever sets up the router.</div>' : '');
+      await openDialog({
+        title: `Connection information: ${g.label}`, html,
+        buttons: [{ label: 'Copy all', run: async (b) => { b.textContent = (await copyText(plain.map(([k, v]) => `${k}: ${v}`).join('\n'))) ? 'Copied (without the key)' : 'Copying failed'; } },
+          { gap: true }, { label: 'Close', value: true, cls: 'tx-primary', focus: true }],
+        wire: (el) => el.addEventListener('click', async (e) => {
+          const show = e.target.closest('[data-show]'), copy = e.target.closest('[data-copy]');
+          if (show) {
+            const dd = el.querySelector(`[data-v="${show.dataset.show}"]`), hidden = show.textContent === 'Show';
+            dd.textContent = hidden ? rows[show.dataset.show][1] : '••••••••';
+            show.textContent = hidden ? 'Hide' : 'Show';
+          } else if (copy) copy.textContent = (await copyText(String(rows[copy.dataset.copy][1]))) ? 'Copied' : 'Copying failed';
+        }),
+      });
     }
 
     // --- Move phones to another router ---
@@ -7732,7 +7811,7 @@
     { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps,
       about: 'Register phones again with the RPS server of their maker', words: 'yealink redirect provisioning resend' },
     { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters,
-      about: 'Which phones are behind which router phone, and move them', words: 'sbc' },
+      about: 'Which phones are behind which router phone, its connection, and move them', words: 'sbc connection status latency provisioning link key' },
     { id: 'callhandling', group: 'Call routing', icon: 'sliders', title: 'Call handling', mount: mountQueueSettings,
       about: 'Queues, ring groups and digital receptionists: settings, copy, duplicate, renumber, delete', words: 'queue ring group receptionist menu ivr strategy timeout music recording duplicate copy clone renumber delete settings' },
     { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids,

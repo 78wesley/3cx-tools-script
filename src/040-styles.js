@@ -113,6 +113,11 @@ const css = `
   #tx-overlay .tx-dialog h3{margin:0;padding:14px 18px;font-size:15px;border-bottom:1px solid var(--tx-border);flex:none}
   .tx-dbody{overflow:auto;min-height:0;padding:6px 0}
   .tx-dnote{padding:6px 18px;white-space:pre-line;overflow-wrap:anywhere}
+  .tx-kv{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:6px 14px;align-items:center;margin:0;padding:6px 18px}
+  .tx-kv dt{color:var(--tx-muted)}
+  .tx-kv dd{margin:0;white-space:pre-line;overflow-wrap:anywhere;user-select:text}
+  .tx-kv > div{display:flex;gap:6px}
+  #tx-overlay .tx-kv button.tx-b{padding:2px 10px;font-size:12px}
   .tx-preview{margin-top:6px;border-top:1px solid var(--tx-border)}
   .tx-list.tx-preview .tx-r > div{white-space:normal;overflow-wrap:anywhere}
   .tx-list.tx-preview .tx-r > div:first-child{padding-left:18px}

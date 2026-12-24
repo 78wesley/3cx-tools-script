@@ -2,6 +2,16 @@
 
 All notable changes to 3CX Tools. Newest first. Tampermonkey installs a new version when the `@version` on `master` is higher than the installed one (see [Updates](README.md#updates)).
 
+## 4.9.0 – 2026-12-24
+
+### Added
+- **Outbound rules**: emergency numbers can be put in order too: drag a row or use ↑ ↓, then **Save order**, with a preview and undo. This uses the same call as the 3CX console (`Pbx.MoveUpDown`). The **never used** mark follows the order on screen, so you can see the effect before saving.
+
+- **Router phones**: **Connection information** per router: whether it is connected (also on its header), how long, latency, registered phones, calls, CPU, memory, disk, UDP, public and local IP, version, its router phone, and the provisioning link and authentication key (hidden until **Show**). Read from 3CX when the window opens. A router phone is now also matched to its router by its MAC address.
+
+### Changed
+- **Undo last change** after deleting an outbound rule or emergency number creates it again at the bottom and moves it back to its old place, with a priority no rule has.
+
 ## 4.8.0 – 2026-12-24
 
 ### Added

@@ -22,7 +22,7 @@ const TOOLS = [
   { id: 'rps', group: 'Phones', icon: 'refresh', title: 'Phone RPS', mount: mountRps,
     about: 'Register phones again with the RPS server of their maker', words: 'yealink redirect provisioning resend' },
   { id: 'routers', group: 'Phones', icon: 'share', title: 'Router phones', mount: mountRouters,
-    about: 'Which phones are behind which router phone, and move them', words: 'sbc' },
+    about: 'Which phones are behind which router phone, its connection, and move them', words: 'sbc connection status latency provisioning link key' },
   { id: 'callhandling', group: 'Call routing', icon: 'sliders', title: 'Call handling', mount: mountQueueSettings,
     about: 'Queues, ring groups and digital receptionists: settings, copy, duplicate, renumber, delete', words: 'queue ring group receptionist menu ivr strategy timeout music recording duplicate copy clone renumber delete settings' },
   { id: 'dids', group: 'Call routing', icon: 'hash', title: 'DID numbers', mount: mountDids,

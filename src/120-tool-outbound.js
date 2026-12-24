@@ -25,16 +25,19 @@ async function createRule(rule, priority) {
 // Priorities in use: those of the outbound rules and of the emergency rules, as 3CX has them now
 const takenPriorities = async () => new Set([...(await getAll('/OutboundRules?$select=Id,Priority')), ...(await loadEmergency().catch(() => []))]
   .map((r) => Number(r.Priority)).filter(Number.isFinite));
-// Put the rules in this order, one move at a time; progress(i, count, id, up) before each move
-async function applyOrder(want, progress = () => {}) {
-  const now = (await rulePriorities()).map((r) => r.Id);
+// The rules of one list in their order, as 3CX has them now: the emergency numbers or the outbound rules
+const orderOf = (emergency) => (emergency ? loadEmergency : rulePriorities);
+// Put the rules of a list in this order, one move at a time; progress(i, count, id, up) before each move. The console
+// moves emergency numbers with the same call as outbound rules (Pbx.MoveUpDown), each within its own list.
+async function applyOrder(want, progress = () => {}, current = rulePriorities) {
+  const now = (await current()).map((r) => r.Id);
   if (now.length !== want.length || now.some((id) => !want.includes(id))) throw new Error('rules were added or deleted in 3CX in the meantime, so nothing was moved');
   const steps = moveSteps(now, want);
   for (let i = 0; i < steps.length; i++) {
     progress(i, steps.length, steps[i].id, steps[i].up);
     await api('/OutboundRules/Pbx.MoveUpDown', { method: 'POST', body: JSON.stringify({ up: steps[i].up, id: steps[i].id }) });
   }
-  if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('3CX did not keep the new order');
+  if ((await current()).map((r) => r.Id).join() !== want.join()) throw new Error('3CX did not keep the new order');
 }
 // Undo of creating a rule: delete it, unless it was changed after that
 const undoCreate = (id, rule) => async () => {
@@ -42,20 +45,14 @@ const undoCreate = (id, rule) => async () => {
   if (RULE_KEYS.some((k) => !sameRule(rule[k], now[k], k))) throw new Error('changed in 3CX after this run, so it is left as it is');
   await api(`/OutboundRules(${id})`, { method: 'DELETE' });
 };
-// Undo of deleting an emergency rule: create it again with its priority, so in its old place, unless that is taken now
-const undoDeleteEmergency = (rule) => async () => {
-  const taken = await takenPriorities(), old = Number(rule.Priority);
-  const free = Number.isFinite(old) && !taken.has(old);
-  await createRule(rule, free ? old : Math.max(0, ...taken) + 1);
-  return free ? '' : 'created again at the bottom of the emergency numbers, because its place was taken';
-};
-// Undo of deleting a rule: create it again, right below the nearest rule that was above it. above: ids, from the top
+// Undo of deleting a rule: create it again at the bottom of its list (with a priority no rule has), then move it right
+// below the nearest rule that was above it. above: ids of its list, from the top
 const undoDelete = (rule, above) => async () => {
-  const list = await rulePriorities();
-  const id = await createRule(rule, Math.max(0, ...list.map((r) => Number(r.Priority) || 0)) + 1);
+  const current = orderOf(rule.EmergencyRule), list = await current();
+  const id = await createRule(rule, Math.max(0, ...(await takenPriorities())) + 1);
   const ids = list.map((r) => r.Id), under = above.filter((x) => ids.includes(x)).pop();
   ids.splice(under == null ? 0 : ids.indexOf(under) + 1, 0, id);
-  await applyOrder(ids);
+  await applyOrder(ids, undefined, current);
 };
 
 function mountOutbound(root, ctx) {
@@ -66,7 +63,7 @@ function mountOutbound(root, ctx) {
     top: `<label>Rules<select data-r="kind"><option value="out">Outbound rules</option><option value="sos">Emergency numbers</option></select></label>
       ${SEARCH_FILTER('name, number, trunk, department')}${SHOW_FILTER()}`,
     tools: `<button data-r="new">New</button><button data-r="multi">Edit</button><button data-r="dup">Duplicate</button><button data-r="del" class="tx-danger">Delete</button>
-      <span class="tx-sep" data-r="ordersep"></span>
+      <span class="tx-sep"></span>
       <button data-r="up" title="Move selected up" aria-label="Move selected up">↑</button><button data-r="down" title="Move selected down" aria-label="Move selected down">↓</button>
       <span class="tx-sep"></span>
       <button data-r="export" title="To a file that you can import here or in another 3CX">Export</button><button data-r="import">Import</button><button data-r="test">Test</button>`,
@@ -77,8 +74,6 @@ function mountOutbound(root, ctx) {
       $('multi').textContent = n > 1 ? `Edit ${n} ${sos() ? 'numbers' : 'rules'}` : 'Edit';
       $('export').textContent = n ? 'Export selected' : 'Export all';
       for (const r of ['multi', 'dup', 'del']) $(r).disabled = !n;
-      // Emergency numbers keep the order 3CX has: how its console moves them is not known
-      for (const r of ['up', 'down', 'ordersep']) $(r).style.display = sos() ? 'none' : '';
       for (const r of ['up', 'down']) $(r).disabled = !n || !canMove();
       for (const r of ['resetorder', 'saveorder']) $(r).style.display = orderDirty() ? '' : 'none';
     },
@@ -99,18 +94,22 @@ function mountOutbound(root, ctx) {
   const isSel = (id) => selected.has(String(id));
   const selRules = () => order.filter(isSel).map(byId);
   const orderDirty = () => order.join() !== savedOrder.join();
-  // Only the whole list of outbound rules can be put in order
-  const canMove = () => !sos() && !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
+  // Only the whole list can be put in order
+  const canMove = () => !$('search').value.trim() && $('filter').value === 'all' && !kit.busy;
   const label = (n) => plural(n, sos() ? 'emergency number' : 'rule');
-  // An emergency rule 3CX never gets to: one above it has the same number and is for everyone
-  const shadowedBy = (r) => (!r.EmergencyRule ? null
-    : (lists.sos || []).slice(0, (lists.sos || []).findIndex((x) => x.Id === r.Id)).find((x) => sameNumber(x, r) && forEveryone(x)) || null);
-  const shadowText = (x) => `"${x.Name}" above it has the same number and is for everyone, so 3CX never gets to this one. Move it below in 3CX (System › Emergency).`;
+  // An emergency rule 3CX never gets to: one above it has the same number and is for everyone. In the order shown, so a
+  // move that is not saved yet shows its effect
+  const shadowedBy = (r) => {
+    if (!r.EmergencyRule) return null;
+    const list = sos() ? order.map(byId) : lists.sos || [];
+    return list.slice(0, list.findIndex((x) => x?.Id === r.Id)).find((x) => x && sameNumber(x, r) && forEveryone(x)) || null;
+  };
+  const shadowText = (x) => `"${x.Name}" above it has the same number and is for everyone, so 3CX never gets to this one. Move this one above it, or that one to the bottom.`;
   // What to know before creating emergency rules (plan: the new rules, which come at the bottom)
   const sosWarnings = (plan) => {
     const list = plan.filter((c) => c.EmergencyRule), out = [];
     const below = list.filter((c) => (lists.sos || []).some((x) => sameNumber(x, c) && forEveryone(x)));
-    if (below.length) out.push(`${plural(below.length, 'new emergency number')} (${few(below.map((c) => c.Name), 5)}) ${below.length === 1 ? 'comes' : 'come'} below one for everyone with the same number, so 3CX would never use ${below.length === 1 ? 'it' : 'them'}. Move that one to the bottom in 3CX (System › Emergency) afterwards.`);
+    if (below.length) out.push(`${plural(below.length, 'new emergency number')} (${few(below.map((c) => c.Name), 5)}) ${below.length === 1 ? 'comes' : 'come'} below one for everyone with the same number, so 3CX would never use ${below.length === 1 ? 'it' : 'them'}. Drag that one to the bottom afterwards and click Save order.`);
     // Extensions that two emergency rules share (3CX refuses a new one whose extensions overlap those of another, per the forum)
     const spans = (r) => (r.DNRanges || []).map((x) => [Number(x.From), Number(x.To || x.From)]).filter(([f, t]) => Number.isFinite(f) && Number.isFinite(t));
     const overlap = (a, b) => spans(a).some(([f1, t1]) => spans(b).some(([f2, t2]) => f1 <= t2 && f2 <= t1));
@@ -197,12 +196,12 @@ function mountOutbound(root, ctx) {
     selected = new Set([...selected].filter((id) => rules.some((r) => String(r.Id) === id)));
     $('kind').value = kind;
     kit.note(sos() ? 'Emergency numbers are the System › Emergency page of 3CX. 3CX checks them before the outbound rules, from the top: the first one with the ' +
-      'number that is for the caller (extension or department; neither means everyone) is used, so put one for everyone at the bottom. Change their order in 3CX. ' +
+      'number that is for the caller (extension or department; neither means everyone) is used, so put one for everyone at the bottom. ' +
       'After a change, check that emergency calls still go out; ask your provider how to test.' : '');
   }
   function loaded() {
     const hidden = sos() ? rules.filter(shadowedBy).length : 0;
-    status(sos() ? `${label(rules.length)}${hidden ? `, ${hidden} never used` : ''}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Double-click to edit.`
+    status(sos() ? `${label(rules.length)}${hidden ? `, ${hidden} never used` : ''}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`
       : `${label(rules.length)}, ${plural(trunks.filter((t) => !t.ruleOnly).length, 'trunk')}. Drag a row to change the order, double-click to edit.`);
   }
   $('kind').onchange = () => {
@@ -229,20 +228,23 @@ function mountOutbound(root, ctx) {
   $('resetorder').onclick = () => { order = [...savedOrder]; render(); };
   $('saveorder').onclick = async () => {
     const want = [...order], old = [...savedOrder], names = new Map(rules.map((r) => [r.Id, r.Name]));
+    // The list this order is of, also for an undo when the other list is shown
+    const em = sos(), current = orderOf(em), what = em ? 'Order of the emergency numbers' : 'Order of the rules';
     const steps = moveSteps(old, want);
     if (!(await preview({
-      title: 'Save the new order', note: `3CX moves rules one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${plural(new Set(steps.map((x) => x.id)).size, 'rule')}.`,
+      title: `Save the new order${em ? ' of the emergency numbers' : ''}`, note: `3CX moves ${em ? 'them' : 'rules'} one place at a time, as in its own console: ${plural(steps.length, 'move')} of ${label(new Set(steps.map((x) => x.id)).size)}.`,
+      warn: [em && 'Emergency calls use the first emergency number in this order that is for the caller: check that the order is right.'],
       head: ['Rule', 'Now', 'New'], rows: want.filter((id, i) => old[i] !== id).map((id) => [names.get(id), `${old.indexOf(id) + 1}`, `${want.indexOf(id) + 1}`]), action: 'Save order', file: 'rule-order',
     }))) return;
     const progress = (i, n, id, up) => status(`Saving order, move ${i + 1}/${n}: ${names.get(id)} ${up ? 'up' : 'down'}`);
     await kit.batch({
-      title: 'Order of the rules', items: [want], noun: 'order', label: () => 'Order of the outbound rules',
+      title: what, items: [want], noun: 'order', label: () => em ? 'Order of the emergency numbers' : 'Order of the outbound rules',
       fn: async (_, undo) => {
-        undo.add({ label: 'Order of the rules', rows: old.filter((id, i) => want[i] !== id).map((id) => [names.get(id), `${want.indexOf(id) + 1}`, `${old.indexOf(id) + 1}`]), fn: async () => {
-          if ((await rulePriorities()).map((r) => r.Id).join() !== want.join()) throw new Error('the order was changed in 3CX after this run, so it is left as it is');
-          await applyOrder(old);
+        undo.add({ label: what, rows: old.filter((id, i) => want[i] !== id).map((id) => [names.get(id), `${want.indexOf(id) + 1}`, `${old.indexOf(id) + 1}`]), fn: async () => {
+          if ((await current()).map((r) => r.Id).join() !== want.join()) throw new Error('the order was changed in 3CX after this run, so it is left as it is');
+          await applyOrder(old, undefined, current);
         } });
-        await applyOrder(want, progress);
+        await applyOrder(want, progress, current);
       },
     });
   };
@@ -643,7 +645,7 @@ function mountOutbound(root, ctx) {
       fn: async (r, undo) => {
         await api(`/OutboundRules(${r.Id})`, { method: 'DELETE' });
         undo.add({ label: r.Name, rows: [[r.EmergencyRule ? 'Emergency number' : 'Rule', 'deleted', 'created again, in its old place']],
-          fn: r.EmergencyRule ? undoDeleteEmergency(r) : undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
+          fn: undoDelete(r, ids.slice(0, ids.indexOf(r.Id))) });
       },
     });
   };
